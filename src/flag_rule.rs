@@ -1,0 +1,656 @@
+//! `CUBIT_FLAG_RULE=<1 | kinds | none>` (opt-in, default off; with `CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>`):
+//! one end pass behind every stall-moving pass and `settle_reuse`, in front of the encoder, that writes the
+//! yield flag bit alone from the written stall counts (and drops `.reuse` marks on any word it leaves flagless).
+//!
+//! The vendor's rule (read off his sm_120 listings) sets a word flagless (`yield_flag = false`) when it holds:
+//!
+//! 1. **clause (1) — SM120 hardware range:** any word at a stall count of `0` or `12..=15`;
+//! 2. **clause (2) — plain holds:** a **plain** word — no load, store, synchronisation or branch word, and no
+//!    word that arms a read or write barrier — whose kind is enabled by the switch datum, at a stall count of
+//!    `3` or more; and a `NOP` (when `nop` is enabled) standing directly behind a flagless word at stall `15`;
+//! 3. **clause (3) — plain stall of 2 behind ten cycles:** a plain word of an enabled kind at a stall count of
+//!    `2` once `10` cycles of stall counts have run in its text block since the last flagless word ended its
+//!    stall (the counter resets to `0` at every label, behind every branch word, and behind every flagless word;
+//!    a never-executed `@!PT` word adds nothing);
+//! 4. **otherwise:** the word carries the yield flag (`yield_flag = true`).
+//!
+//! The list of plain kinds from which clauses (2) and (3) take the flag off (`alu`, `mma`, `nop`) is a datum of
+//! the switch rather than a constant of the code:
+//!
+//! * unset, empty, or `0` — disabled (default path untouched byte for byte);
+//! * `1` — `alu,mma,nop` (the full vendor rule);
+//! * a comma-separated subset of `alu`, `mma` (alias `qmma`), `nop` — only those plain kinds lose the flag under
+//!   clauses (2) and (3); excluded plain kinds keep the flag at stalls `1..=11`;
+//! * `none` — no plain kind loses the flag under clauses (2) and (3) (only clause (1) clears the flag at `0` and
+//!   `12..=15`; every word at `1..=11` carries the flag).
+//!
+//! Combining `CUBIT_FLAG_RULE` with `CUBIT_YIELD_HOLD` or `CUBIT_TENSOR_YIELD` is refused by name, because this
+//! pass writes the yield flag of every non-frozen word and would overwrite those clauses.
+
+use crate::ir::{Guard, Instruction, Operand};
+use crate::scheduling_pass as sp;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+
+/// The cycle threshold of clause (3): a plain word at stall 2 gives up the flag once this many cycles of
+/// stall counts have elapsed in the block since the last flagless word ended its stall.
+pub const CLAUSE3_CYCLES: u32 = 10;
+
+/// Instruction kind for the flag rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Fixed-latency arithmetic, moves, predicates, uniform-datapath ops, `CS2R`/`CS2UR`, `VOTEU`, `DEPBAR`,
+    /// conversions (when not arming a barrier).
+    Alu,
+    /// Warp/group tensor MMA instructions (`QMMA`, `HMMA`, `IMMA`, `DMMA`, ...).
+    Mma,
+    /// `NOP`.
+    Nop,
+    /// Memory loads, atomics, reductions, and special-register reads (`S2R`/`S2UR`).
+    Load,
+    /// Memory stores and cache-control instructions (`CCTL`).
+    Store,
+    /// Synchronisation, convergence, collective, shuffle, and barrier-event instructions.
+    Sync,
+    /// Branch, call, return, and exit instructions (also reset the clause (3) block counter behind them).
+    Branch,
+}
+
+/// Which plain word kinds may lose the yield flag under clauses (2) and (3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripKinds {
+    pub alu: bool,
+    pub mma: bool,
+    pub nop: bool,
+}
+
+impl StripKinds {
+    /// Full vendor rule (`CUBIT_FLAG_RULE=1`): `alu`, `mma`, and `nop`.
+    pub const ALL: Self = Self { alu: true, mma: true, nop: true };
+    /// Empty strip set (`CUBIT_FLAG_RULE=none`): only clause (1) (`0 | 12+`) clears the flag.
+    pub const NONE: Self = Self { alu: false, mma: false, nop: false };
+
+    /// Returns whether `k` is in the strip set.
+    pub const fn contains(self, k: Kind) -> bool {
+        match k {
+            Kind::Alu => self.alu,
+            Kind::Mma => self.mma,
+            Kind::Nop => self.nop,
+            Kind::Load | Kind::Store | Kind::Sync | Kind::Branch => false,
+        }
+    }
+}
+
+impl fmt::Display for StripKinds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::with_capacity(3);
+        if self.alu {
+            parts.push("alu");
+        }
+        if self.mma {
+            parts.push("mma");
+        }
+        if self.nop {
+            parts.push("nop");
+        }
+        if parts.is_empty() {
+            f.write_str("none")
+        } else {
+            f.write_str(&parts.join(","))
+        }
+    }
+}
+
+/// Which clause decided a word's yield flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clause {
+    /// Clause (1): stall `0` or `>= 12` (flag off).
+    Range,
+    /// Clause (2): enabled plain word at stall `>= 3` (flag off).
+    PlainHold,
+    /// Clause (2n): `NOP` directly behind a flagless word at stall `15` (flag off).
+    NopAfter15,
+    /// Clause (3): enabled plain word at stall `2` with `C >= 10` (flag off).
+    PlainTwoAtTen,
+    /// Flag kept on (`yield_flag = true`).
+    Keep,
+}
+
+impl Clause {
+    /// Whether this clause sets `yield_flag = true`.
+    pub const fn yield_flag(self) -> bool {
+        matches!(self, Self::Keep)
+    }
+}
+
+/// Read-only decision for one instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    pub yield_flag: bool,
+    pub clause: Clause,
+    pub c_before: u32,
+}
+
+/// Tunable rule parameters (defaults equal the vendor rule; non-default values are for ablation tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    pub kinds: StripKinds,
+    pub cycle_threshold: u32,
+    pub reset_at_label: bool,
+    pub reset_after_branch: bool,
+    pub skip_never_executed: bool,
+    pub nop_after_15: bool,
+    pub barrier_keeps_flag: bool,
+    pub clause_one: bool,
+}
+
+impl Options {
+    /// Standard rule options for `kinds`.
+    pub const fn new(kinds: StripKinds) -> Self {
+        Self {
+            kinds,
+            cycle_threshold: CLAUSE3_CYCLES,
+            reset_at_label: true,
+            reset_after_branch: true,
+            skip_never_executed: true,
+            nop_after_15: true,
+            barrier_keeps_flag: true,
+            clause_one: true,
+        }
+    }
+}
+
+/// Summary returned by [`apply`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    /// Words whose yield flag moved from `true` to `false`.
+    pub cleared: usize,
+    /// Words whose yield flag moved from `false` to `true`.
+    pub set: usize,
+    /// Words whose `.reuse` operand mark(s) were dropped because the rule left them flagless.
+    pub reuse_dropped: usize,
+    /// Non-frozen words left flagless by each clause.
+    pub c1: usize,
+    pub c2: usize,
+    pub c2n: usize,
+    pub c3: usize,
+    /// Non-frozen words left flagged.
+    pub kept: usize,
+}
+
+impl Report {
+    /// Total words whose yield flag changed.
+    pub const fn changed(self) -> usize {
+        self.cleared + self.set
+    }
+
+    /// Total non-frozen words left without the yield flag.
+    pub const fn flagless(self) -> usize {
+        self.c1 + self.c2 + self.c2n + self.c3
+    }
+}
+
+/// Parse a `CUBIT_FLAG_RULE` value: `Ok(None)` for empty or `"0"`, `Ok(Some(kinds))` for `"1"`, `"none"`, or a
+/// comma-separated list of distinct plain kinds from `{alu, mma (alias qmma), nop}`, or `Err` naming the problem.
+pub fn parse_value(raw: &str) -> Result<Option<StripKinds>, String> {
+    let v = raw.trim();
+    if v.is_empty() || v == "0" {
+        return Ok(None);
+    }
+    if v == "1" {
+        return Ok(Some(StripKinds::ALL));
+    }
+    if v == "none" {
+        return Ok(Some(StripKinds::NONE));
+    }
+    let mut kinds = StripKinds::NONE;
+    for part in v.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return Err(format!(
+                "CUBIT_FLAG_RULE={raw:?}: empty item in kind list (expected `1`, `none`, or a comma-separated subset of `alu,mma,nop`)"
+            ));
+        }
+        match tok {
+            "alu" => {
+                if kinds.alu {
+                    return Err(format!("CUBIT_FLAG_RULE={raw:?}: kind `alu` listed twice"));
+                }
+                kinds.alu = true;
+            }
+            "mma" | "qmma" => {
+                if kinds.mma {
+                    return Err(format!("CUBIT_FLAG_RULE={raw:?}: kind `mma` listed twice"));
+                }
+                kinds.mma = true;
+            }
+            "nop" => {
+                if kinds.nop {
+                    return Err(format!("CUBIT_FLAG_RULE={raw:?}: kind `nop` listed twice"));
+                }
+                kinds.nop = true;
+            }
+            other => {
+                return Err(format!(
+                    "CUBIT_FLAG_RULE={raw:?}: unknown kind `{other}` (expected `1`, `none`, or a comma-separated subset of `alu,mma,nop`; `qmma` is an alias for `mma`)"
+                ));
+            }
+        }
+    }
+    Ok(Some(kinds))
+}
+
+/// `CUBIT_FLAG_RULE` as read from the environment: `Ok(None)` when unset, empty or `0`.
+pub fn request() -> Result<Option<StripKinds>, String> {
+    match std::env::var("CUBIT_FLAG_RULE") {
+        Err(_) => Ok(None),
+        Ok(v) => parse_value(&v),
+    }
+}
+
+/// Classify an instruction's base opcode for the flag rule.
+///
+/// Note: `CS2R`, `CS2UR`, `VOTEU`, and `DEPBAR` are `Alu` (plain when they arm no barrier); `BSSY`, `BSYNC`,
+/// and `BMOV` are `Sync` (they keep the flag at stalls `1..=11` and do NOT reset the block cycle counter behind
+/// them, unlike `Branch`).
+pub fn kind(insn: &Instruction) -> Kind {
+    match insn.opcode.as_str() {
+        "NOP" => Kind::Nop,
+        "QMMA" | "HMMA" | "IMMA" | "DMMA" | "BMMA" | "OMMA" | "QGMMA" | "HGMMA" | "IGMMA" | "BGMMA"
+        | "UTCMMA" => Kind::Mma,
+        "LDS" | "LDG" | "LDC" | "LDCU" | "LDL" | "LDGSTS" | "LD" | "LDGX" | "LDSM" | "LDTM" | "ATOM"
+        | "ATOMG" | "ATOMS" | "RED" | "REDG" | "REDS" | "REDUX" | "S2R" | "S2UR" | "TEX" | "TLD" | "TXQ"
+        | "UTMALDG" | "UTMAPF" | "UTCATOMSWS" => Kind::Load,
+        "STS" | "STG" | "ST" | "STL" | "STGX" | "STASYNC" | "CCTL" | "CCTLL" | "CCTLT" | "UTMASTG"
+        | "UTMACCTL" => Kind::Store,
+        "WARPSYNC" | "BSSY" | "BSYNC" | "ENDCOLLECTIVE" | "SYNCS" | "YIELD" | "MEMBAR" | "ARRIVES"
+        | "ERRBAR" | "CGAERRBAR" | "FENCE" | "BAR" | "BARRIER" | "NANOSLEEP" | "SHFL" | "BMOV"
+        | "LDGDEPBAR" | "UTMACMDFLUSH" | "ACQBULK" | "RELBULK" | "BBREAK" => Kind::Sync,
+        "BRA" | "BRX" | "BRXU" | "JMP" | "JMX" | "JMXU" | "CALL" | "CAL" | "PRET" | "RET" | "EXIT"
+        | "BPT" | "BREAK" | "CONT" | "KILL" | "TRAP" => Kind::Branch,
+        _ => Kind::Alu,
+    }
+}
+
+/// Whether the instruction arms a read or write scoreboard barrier (`0..6`).
+pub fn arms_barrier(insn: &Instruction) -> bool {
+    (insn.ctrl.read_bar as usize) < sp::NUM_BARRIERS || (insn.ctrl.write_bar as usize) < sp::NUM_BARRIERS
+}
+
+/// Whether the instruction is guarded by `@!PT` (never executed).
+pub fn is_never_executed(insn: &Instruction) -> bool {
+    matches!(insn.guard, Some(Guard { pred: 7, negated: true, uniform: false }))
+}
+
+/// Build the set of instruction addresses that carry a label anchor.
+///
+/// When no instruction was inserted since parsing (`insns.len() == orig_len`), every address in `def_labels`
+/// matches `insn.addr` verbatim (including indirect jump-table targets). If a pass inserted instructions and
+/// shifted addresses, resolved branch targets in `insns` provide the block-start addresses.
+pub fn label_set(
+    def_labels: &BTreeMap<u32, Vec<String>>,
+    insns: &[Instruction],
+    orig_len: usize,
+) -> HashSet<u32> {
+    if insns.len() == orig_len {
+        return def_labels.keys().copied().collect();
+    }
+    let mut set = HashSet::new();
+    for insn in insns {
+        if kind(insn) == Kind::Branch {
+            for op in &insn.operands {
+                match *op {
+                    Operand::BranchTarget(a) => {
+                        set.insert(a);
+                    }
+                    Operand::Imm32(v) if v >= 0 => {
+                        set.insert(v as u32);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    set
+}
+
+/// Evaluate the flag rule read-only on `insns` (including hand-scheduled listings) with standard options.
+pub fn evaluate(insns: &[Instruction], labels: &HashSet<u32>, kinds: StripKinds) -> Vec<Decision> {
+    evaluate_with_options(insns, labels, Options::new(kinds))
+}
+
+/// Evaluate the flag rule read-only on `insns` with explicit [`Options`].
+pub fn evaluate_with_options(
+    insns: &[Instruction],
+    labels: &HashSet<u32>,
+    opts: Options,
+) -> Vec<Decision> {
+    let mut out = Vec::with_capacity(insns.len());
+    let mut c: u32 = 0;
+    let mut prev_yield = true;
+    for (i, insn) in insns.iter().enumerate() {
+        if opts.reset_at_label && labels.contains(&insn.addr) {
+            c = 0;
+        }
+        if opts.reset_after_branch && i > 0 && kind(&insns[i - 1]) == Kind::Branch {
+            c = 0;
+        }
+        let c_before = c;
+        let k = kind(insn);
+        let plain_eligible = opts.kinds.contains(k) && (!opts.barrier_keeps_flag || !arms_barrier(insn));
+        let st = insn.ctrl.stall;
+        let clause = if opts.clause_one && (st == 0 || st >= 12) {
+            Clause::Range
+        } else if plain_eligible && st >= 3 {
+            Clause::PlainHold
+        } else if opts.nop_after_15
+            && opts.kinds.nop
+            && k == Kind::Nop
+            && (!opts.barrier_keeps_flag || !arms_barrier(insn))
+            && i > 0
+            && insns[i - 1].ctrl.stall == 15
+            && !prev_yield
+        {
+            Clause::NopAfter15
+        } else if plain_eligible && st == 2 && c >= opts.cycle_threshold {
+            Clause::PlainTwoAtTen
+        } else {
+            Clause::Keep
+        };
+        let y = clause.yield_flag();
+        out.push(Decision { yield_flag: y, clause, c_before });
+        prev_yield = y;
+        if !y {
+            c = 0;
+        } else if !(opts.skip_never_executed && is_never_executed(insn)) {
+            c = c.saturating_add(st as u32);
+        }
+    }
+    out
+}
+
+/// Drop `.reuse` flags on every register operand of `insn`; returns `true` if at least one mark was dropped.
+fn drop_reuse(insn: &mut Instruction) -> bool {
+    let mut dropped = false;
+    for op in &mut insn.operands {
+        if let Operand::Reg { reuse, .. } | Operand::UReg { reuse, .. } = op {
+            if *reuse {
+                *reuse = false;
+                dropped = true;
+            }
+        }
+    }
+    dropped
+}
+
+/// Apply the flag rule in place to every non-frozen (`!hand_sched`) instruction in `insns`.
+///
+/// Only `ctrl.yield_flag` and `.reuse` operand marks on newly/remaining flagless non-frozen words are written.
+/// Stalls, wait masks, read barriers, write barriers, and `hand_sched` words are never modified.
+pub fn apply(insns: &mut [Instruction], labels: &HashSet<u32>, kinds: StripKinds) -> Report {
+    let mut rep = Report::default();
+    let mut c: u32 = 0;
+    let mut prev_stall: u8 = 0;
+    let mut prev_yield = true;
+    let mut prev_is_branch = false;
+    for (i, insn) in insns.iter_mut().enumerate() {
+        if labels.contains(&insn.addr) {
+            c = 0;
+        }
+        if i > 0 && prev_is_branch {
+            c = 0;
+        }
+        let k = kind(insn);
+        let st = insn.ctrl.stall;
+        let final_yield = if insn.hand_sched {
+            insn.ctrl.yield_flag
+        } else {
+            let plain_eligible = kinds.contains(k) && !arms_barrier(insn);
+            let clause = if st == 0 || st >= 12 {
+                Clause::Range
+            } else if plain_eligible && st >= 3 {
+                Clause::PlainHold
+            } else if kinds.nop
+                && k == Kind::Nop
+                && !arms_barrier(insn)
+                && i > 0
+                && prev_stall == 15
+                && !prev_yield
+            {
+                Clause::NopAfter15
+            } else if plain_eligible && st == 2 && c >= CLAUSE3_CYCLES {
+                Clause::PlainTwoAtTen
+            } else {
+                Clause::Keep
+            };
+            match clause {
+                Clause::Range => rep.c1 += 1,
+                Clause::PlainHold => rep.c2 += 1,
+                Clause::NopAfter15 => rep.c2n += 1,
+                Clause::PlainTwoAtTen => rep.c3 += 1,
+                Clause::Keep => rep.kept += 1,
+            }
+            let want = clause.yield_flag();
+            if insn.ctrl.yield_flag != want {
+                if want {
+                    rep.set += 1;
+                } else {
+                    rep.cleared += 1;
+                }
+                insn.ctrl.yield_flag = want;
+            }
+            if !want && drop_reuse(insn) {
+                rep.reuse_dropped += 1;
+            }
+            want
+        };
+        prev_stall = st;
+        prev_yield = final_yield;
+        prev_is_branch = k == Kind::Branch;
+        if !final_yield {
+            c = 0;
+        } else if !is_never_executed(insn) {
+            c = c.saturating_add(st as u32);
+        }
+    }
+    rep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(src: &str, addr: u32, stall: u8, yield_flag: bool) -> Instruction {
+        let mut i = crate::parse_sass(src, addr).unwrap();
+        i.hand_sched = false;
+        i.ctrl.stall = stall;
+        i.ctrl.yield_flag = yield_flag;
+        i.ctrl.read_bar = 7;
+        i.ctrl.write_bar = 7;
+        i.ctrl.wait_mask = 0;
+        i
+    }
+
+    #[test]
+    fn parse_value_accepts_expected_forms_and_refuses_bad_ones() {
+        assert_eq!(parse_value(""), Ok(None));
+        assert_eq!(parse_value("0"), Ok(None));
+        assert_eq!(parse_value("1"), Ok(Some(StripKinds::ALL)));
+        assert_eq!(parse_value("none"), Ok(Some(StripKinds::NONE)));
+        assert_eq!(
+            parse_value("alu,nop"),
+            Ok(Some(StripKinds { alu: true, mma: false, nop: true }))
+        );
+        assert_eq!(
+            parse_value("qmma"),
+            Ok(Some(StripKinds { alu: false, mma: true, nop: false }))
+        );
+        assert_eq!(parse_value("mma"), parse_value("qmma"));
+        assert_eq!(StripKinds::ALL.to_string(), "alu,mma,nop");
+        assert_eq!(StripKinds::NONE.to_string(), "none");
+        assert_eq!(
+            StripKinds { alu: true, mma: false, nop: true }.to_string(),
+            "alu,nop"
+        );
+        for bad in ["2", "bogus", "load", "store", "sync", "branch", "alu,", ",alu", "alu,alu", "mma,qmma", "none,alu"] {
+            assert!(parse_value(bad).is_err(), "expected refusal for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn evaluate_and_apply_cover_all_clauses_and_hand_sched() {
+        let mut k = vec![
+            mk("MOV R1, R2", 0x00, 1, false),       // S01 -> Y (C: 0 -> 1)
+            mk("@!PT MOV R3, R2", 0x10, 9, true),   // S09 plain hold -> off (clause 2, C -> 0)
+            mk("LDG.E R4, desc[UR8][R2.64]", 0x20, 5, false), // non-plain S05 -> Y (C: 0 -> 5)
+            mk("SYNCS.ARRIVE.TRANS64.A1T0 [R2]", 0x30, 5, false), // sync S05 -> Y (C: 5 -> 10)
+            mk("MOV R5, R2.reuse", 0x40, 2, true),  // plain S02, C=10 -> off (clause 3) + drop reuse
+            mk("IADD3 R6, PT, PT, R1, R2, RZ", 0x50, 15, true), // S15 -> off (clause 1)
+            mk("NOP", 0x60, 1, true),               // NOP behind flagless S15 -> off (clause 2n)
+        ];
+        // A plain opcode that arms a write barrier is NOT plain.
+        let mut f2f = mk("F2F.BF16.F32 R7, R5", 0x70, 4, false);
+        f2f.ctrl.write_bar = 2;
+        k.push(f2f);
+        // A hand-scheduled word stays untouched by apply().
+        let mut frozen = mk("MOV R8, R2", 0x80, 6, true);
+        frozen.hand_sched = true;
+        k.push(frozen);
+
+        let labels = HashSet::new();
+        let dec = evaluate(&k, &labels, StripKinds::ALL);
+        assert_eq!(
+            dec.iter().map(|d| d.clause).collect::<Vec<_>>(),
+            vec![
+                Clause::Keep,
+                Clause::PlainHold,
+                Clause::Keep,
+                Clause::Keep,
+                Clause::PlainTwoAtTen,
+                Clause::Range,
+                Clause::NopAfter15,
+                Clause::Keep,
+                Clause::PlainHold,
+            ]
+        );
+
+        let before_ctrl: Vec<(u8, u8, u8, u8)> = k
+            .iter()
+            .map(|x| (x.ctrl.stall, x.ctrl.read_bar, x.ctrl.write_bar, x.ctrl.wait_mask))
+            .collect();
+        let rep = apply(&mut k, &labels, StripKinds::ALL);
+        assert_eq!(rep.reuse_dropped, 1);
+        assert_eq!(rep.c1, 1);
+        assert_eq!(rep.c2, 1);
+        assert_eq!(rep.c2n, 1);
+        assert_eq!(rep.c3, 1);
+        assert_eq!(rep.kept, 4);
+        assert!(k[8].ctrl.yield_flag, "hand_sched word must remain untouched");
+        assert!(
+            k[4].operands.iter().all(|o| !matches!(o, Operand::Reg { reuse: true, .. })),
+            "flagless word must drop .reuse"
+        );
+        let after_ctrl: Vec<(u8, u8, u8, u8)> = k
+            .iter()
+            .map(|x| (x.ctrl.stall, x.ctrl.read_bar, x.ctrl.write_bar, x.ctrl.wait_mask))
+            .collect();
+        assert_eq!(before_ctrl, after_ctrl, "no non-flag control field may move");
+    }
+
+    #[test]
+    fn check_frozen_listings_from_env_or_embedded_sample() {
+        let embedded = ".entry sample
+    .reg R0-R15
+    [B------:R-:W0:Y:S05] S2R R2, SR_TID.X ;
+    [B0-----:R-:W-:Y:S05] BRA L_end ;
+L_blk:
+    [B------:R-:W-:Y:S01] @!PT MOV R3, R2 ;
+    [B------:R-:W-:Y:S02] MOV R4, R2 ;
+    [B------:R-:W-:-:S15] IADD3 R5, PT, PT, R2, 0x1, RZ ;
+    [B------:R-:W-:-:S01] NOP ;
+L_end:
+    [B------:R-:W-:Y:S05] EXIT ;
+.endentry
+";
+        let sf = crate::sass_file::parse_sass_file_str(embedded).unwrap();
+        let def = &sf.kernels[0];
+        let labels = label_set(&def.labels, &def.instructions, def.instructions.len());
+        let dec = evaluate(&def.instructions, &labels, StripKinds::ALL);
+        for (i, (ins, d)) in def.instructions.iter().zip(&dec).enumerate() {
+            assert_eq!(d.yield_flag, ins.ctrl.yield_flag, "embedded mismatch at [{i}] {}", ins.raw_text);
+        }
+
+        // Optional external acceptance check on frozen vendor listings supplied via env (colon-separated paths).
+        let Ok(paths) = std::env::var("CUBIT_FLAG_RULE_LISTINGS") else {
+            return;
+        };
+        let mut total_words = 0usize;
+        let mut total_bad = 0usize;
+        for path in paths.split(':').filter(|s| !s.is_empty()) {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+            let sf = crate::sass_file::parse_sass_file_str(&text)
+                .unwrap_or_else(|e| panic!("parse {path}: {e}"));
+            assert_eq!(sf.kernels.len(), 1, "expected 1 kernel in {path}");
+            let def = &sf.kernels[0];
+            let labels = label_set(&def.labels, &def.instructions, def.instructions.len());
+            let dec = evaluate(&def.instructions, &labels, StripKinds::ALL);
+            let bad: Vec<usize> = def
+                .instructions
+                .iter()
+                .zip(&dec)
+                .enumerate()
+                .filter_map(|(i, (ins, d))| (d.yield_flag != ins.ctrl.yield_flag).then_some(i))
+                .collect();
+            let (mut c1, mut c2, mut c2n, mut c3, mut keep) = (0, 0, 0, 0, 0);
+            for d in &dec {
+                match d.clause {
+                    Clause::Range => c1 += 1,
+                    Clause::PlainHold => c2 += 1,
+                    Clause::NopAfter15 => c2n += 1,
+                    Clause::PlainTwoAtTen => c3 += 1,
+                    Clause::Keep => keep += 1,
+                }
+            }
+            let ablations = [
+                ("q=9", Options { cycle_threshold: 9, ..Options::new(StripKinds::ALL) }),
+                ("q=11", Options { cycle_threshold: 11, ..Options::new(StripKinds::ALL) }),
+                ("no_label", Options { reset_at_label: false, ..Options::new(StripKinds::ALL) }),
+                ("no_branch", Options { reset_after_branch: false, ..Options::new(StripKinds::ALL) }),
+                ("count_notpt", Options { skip_never_executed: false, ..Options::new(StripKinds::ALL) }),
+                ("no_nop15", Options { nop_after_15: false, ..Options::new(StripKinds::ALL) }),
+                ("bar_plain", Options { barrier_keeps_flag: false, ..Options::new(StripKinds::ALL) }),
+                ("no_c1", Options { clause_one: false, ..Options::new(StripKinds::ALL) }),
+            ];
+            let abl_summary: Vec<String> = ablations
+                .iter()
+                .map(|(name, opts)| {
+                    let ad = evaluate_with_options(&def.instructions, &labels, *opts);
+                    let diff = def
+                        .instructions
+                        .iter()
+                        .zip(&ad)
+                        .filter(|(ins, d)| d.yield_flag != ins.ctrl.yield_flag)
+                        .count();
+                    format!("{name}={diff}")
+                })
+                .collect();
+            eprintln!(
+                "FLAG_RULE_LISTING {path}: words={} matched={} bad={} | c1={} c2={} c2n={} c3={} keep={} | ablations: {}",
+                def.instructions.len(),
+                def.instructions.len() - bad.len(),
+                bad.len(),
+                c1,
+                c2,
+                c2n,
+                c3,
+                keep,
+                abl_summary.join(" ")
+            );
+            total_words += def.instructions.len();
+            total_bad += bad.len();
+            assert!(bad.is_empty(), "{path}: {} mismatches, first {:?}", bad.len(), &bad[..bad.len().min(10)]);
+        }
+        eprintln!("FLAG_RULE_TOTAL: matched {}/{total_words} (bad={total_bad})", total_words - total_bad);
+        assert_eq!(total_bad, 0);
+    }
+}

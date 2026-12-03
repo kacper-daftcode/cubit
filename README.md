@@ -205,6 +205,18 @@ power cap. A `trial` row carries none, and the assembly says that the build is n
 requirement a row changed with the stall of the words between the two before | behind (the table path runs once
 more on a copy with the table without the rows) and the totals. Without the variable nothing moves (opt-in,
 KNOWN_ISSUES A73).
+`CUBIT_FLAG_RULE=<1 | kinds | none>` (with `CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>`): one end pass behind every
+stall-moving pass and `settle_reuse`, in front of the encoder, that writes the yield flag bit alone from the
+written stall counts and drops `.reuse` marks on words it leaves flagless. A word is left flagless when it holds:
+(1) any word at stall `0` or `12..=15`; (2) a plain word (no load, store, synchronisation or branch word, and no
+read or write barrier armed) of an enabled kind at stall `3` or more, and a `NOP` (when `nop` is enabled) directly
+behind a flagless stall of `15`; (3) a plain word of an enabled kind at stall `2` once `10` cycles have elapsed in
+its text block since the last flagless word ended its stall (reset at every label, behind every branch word, and
+behind every flagless word; `@!PT` words add nothing); every other word carries the flag. The value `1` enables
+all three plain kinds (`alu,mma,nop`, the vendor's full rule); a comma-separated subset of `alu`, `mma` (alias
+`qmma`), `nop` takes the flag off only those kinds; `none` clears only clause (1). Refused by name without the
+table path, beside `CUBIT_YIELD_HOLD` or `CUBIT_TENSOR_YIELD`, and on unknown or duplicate kinds. Without the
+variable nothing moves (opt-in, KNOWN_ISSUES A74).
 `CUBIT_DUMP_COLOUR=1` prints the colouring of the scoreboards use by use (stderr, a look).
 `CUBIT_DUMP_STALL=1` (with `CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>`) prints why every stall field has the value it
 has, one `STALL` line a word (stderr, a look; no byte changes): the requirement that is met exactly through the

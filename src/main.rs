@@ -4747,6 +4747,31 @@ fn cmd_asm_directive_format(
         if let Err(e) = cubit::scheduling_pass::sb_kind_request() {
             anyhow::bail!(e);
         }
+        // CUBIT_FLAG_RULE=<1 | kinds | none> (opt-in, with CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>):
+        // one pass behind every stall-moving pass that writes the yield flag bit alone from the written
+        // stall counts (`flag_rule`). Refused without the table path and beside the other opt-in flag
+        // clauses (`CUBIT_YIELD_HOLD`, `CUBIT_TENSOR_YIELD`), which it would overwrite.
+        let flag_rule = match cubit::flag_rule::request() {
+            Err(e) => anyhow::bail!(e),
+            Ok(v) => v,
+        };
+        if flag_rule.is_some() {
+            if dep_table.is_none() {
+                anyhow::bail!(
+                    "CUBIT_FLAG_RULE needs CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>: the rule writes the flag from the table path's written stall counts"
+                );
+            }
+            if std::env::var("CUBIT_YIELD_HOLD").is_ok_and(|v| !v.is_empty() && v != "0") {
+                anyhow::bail!(
+                    "CUBIT_FLAG_RULE cannot be combined with CUBIT_YIELD_HOLD: the flag rule writes the flag of every word and would overwrite CUBIT_YIELD_HOLD"
+                );
+            }
+            if std::env::var("CUBIT_TENSOR_YIELD").is_ok_and(|v| !v.is_empty() && v != "0") {
+                anyhow::bail!(
+                    "CUBIT_FLAG_RULE cannot be combined with CUBIT_TENSOR_YIELD: the flag rule writes the flag of every word and would overwrite CUBIT_TENSOR_YIELD"
+                );
+            }
+        }
         // ... and with the margins gone, the two distances they kept by accident are requirements by
         // name, as under CUBIT_SYNC_CLASSES: what has to have landed in front of `EXIT` and the other
         // settle words (the legaliser's landing rows), and the operand hold of an MMA and of a
@@ -6022,6 +6047,40 @@ fn cmd_asm_directive_format(
             let dropped = cubit::sync_class::settle_reuse(&mut insns_with_ctrl);
             if dropped > 0 {
                 println!("  {}: {} reuse flags dropped (the word's stall is not 1 or 2 in this schedule)", def.name, dropped);
+            }
+        }
+
+        // CUBIT_FLAG_RULE=<1 | kinds | none> (opt-in, with CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>):
+        // one pass behind every stall-moving pass and settle_reuse, in front of the encoder, that
+        // writes the yield flag bit alone from the written stall counts (and drops `.reuse` marks on
+        // words it leaves flagless).
+        if let Some(kinds) = flag_rule {
+            if !fully_frozen {
+                let labels = cubit::flag_rule::label_set(
+                    &def.labels,
+                    &insns_with_ctrl,
+                    def.instructions.len(),
+                );
+                let rep = cubit::flag_rule::apply(&mut insns_with_ctrl, &labels, kinds);
+                if table.target_sm() != 120 {
+                    for insn in insns_with_ctrl.iter_mut().filter(|x| !x.hand_sched) {
+                        cubit::scheduling_pass::opex1_lop3_legalize(&insn.opcode, &mut insn.ctrl);
+                    }
+                }
+                println!(
+                    "  {}: flag rule ({}): {} flag(s) changed (off {} | on {}), {} reuse flag(s) dropped; flagless {} (c1 {} | c2 {} | c2n {} | c3 {})",
+                    def.name,
+                    kinds,
+                    rep.changed(),
+                    rep.cleared,
+                    rep.set,
+                    rep.reuse_dropped,
+                    rep.flagless(),
+                    rep.c1,
+                    rep.c2,
+                    rep.c2n,
+                    rep.c3
+                );
             }
         }
 

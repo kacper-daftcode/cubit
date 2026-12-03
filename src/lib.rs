@@ -33,6 +33,7 @@ pub mod eiattr;
 pub mod elf;
 pub mod elf_builder;
 pub mod encoder;
+pub mod flag_rule;
 pub mod guard_cells;
 pub mod ir;
 pub mod legality;

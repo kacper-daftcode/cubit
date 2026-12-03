@@ -4,6 +4,15 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-03 (`CUBIT_FLAG_RULE=<1 | kinds | none>`, opt-in with `CUBIT_SCHED2_LAT`: one end pass that writes the yield flag bit alone from the written stall counts, with the stripped plain kinds as a datum of the switch)
+
+- **One end pass behind every stall-moving pass and `settle_reuse`, in front of the encoder** (`src/flag_rule.rs`, `docs/KNOWN_ISSUES.md` A74). Without the variable nothing runs and every product stays byte for byte. Under the variable, on every non-frozen word the pass writes only `yield_flag` (and drops `.reuse` marks on words it leaves flagless; stalls, wait masks and barriers stay untouched):
+  - **clause (1):** any word at stall `0` or `12..=15` is flagless;
+  - **clause (2):** a plain word (no load, store, synchronisation or branch word, and no read or write barrier armed) whose kind is enabled by the switch datum at stall `3` or more is flagless, and a `NOP` (when `nop` is enabled) directly behind a flagless word at stall `15` is flagless;
+  - **clause (3):** a plain word of an enabled kind at stall `2` is flagless once `10` cycles of stall counts have elapsed in its text block since the last flagless word ended its stall (counter reset to `0` at every label, behind every branch word, and behind every flagless word; `@!PT` words add nothing);
+  - **otherwise:** the word carries the yield flag.
+- **The stripped plain kinds are a datum of the switch.** `CUBIT_FLAG_RULE=1` enables all three plain kinds (`alu,mma,nop` — the vendor's full rule, returning the vendor's flag on 17 704 of 17 704 words across five sm_120 listings); a comma-separated subset of `alu`, `mma` (alias `qmma`), `nop` strips only those kinds and keeps excluded plain kinds flagged at stalls `1..=11`; `none` strips no plain kind beyond clause (1). Refused by name without `CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>`, beside `CUBIT_YIELD_HOLD` or `CUBIT_TENSOR_YIELD`, and on unknown, empty-item or duplicate kinds (`tests/flag_rule.rs`).
+
 ## Unreleased — 2026-12-03 (`CUBIT_CELL_ROWS=<file>`, opt-in with `CUBIT_SCHED2_LAT`: rows that price requirements of the dependency-latency table for one assembly — a `law` row on probe digests the assembly reads, a `trial` row by name; the table file does not change)
 
 - **A row of the file is a cell for the build that reads it.** `producer`, `consumer`, `role`, `L` as in
