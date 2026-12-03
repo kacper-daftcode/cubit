@@ -1461,6 +1461,17 @@ fn sched2_next_insn_depends(insns: &[Instruction], i: usize) -> bool {
     src_regs(&insns[j]).iter().any(|s| dsts.contains(s))
 }
 
+/// Whether ptxas's drainless MMA discipline is active for `table`:
+/// explicit `CUBIT_MMA_PTXAS=1` enables it; explicit `CUBIT_MMA_PTXAS=0` disables it;
+/// otherwise `CUBIT_SYNC_CLASSES=1` enables it by default on SM120 only.
+pub fn mma_ptxas_enabled(table: Option<&IsaTable>) -> bool {
+    match std::env::var("CUBIT_MMA_PTXAS").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::sync_class::enabled() && table.is_some_and(|t| t.target_sm() == 120),
+    }
+}
+
 /// RULE 3 (branch / back-edge stall). Returns the learned settle stall for a
 /// control-flow instruction, or `None` to leave it at the scheduler baseline.
 ///   forward branch / non-MMA back-edge / BSYNC / EXIT / RET / CALL = 5
@@ -1468,7 +1479,7 @@ fn sched2_next_insn_depends(insns: &[Instruction], i: usize) -> bool {
 ///       = CUBIT_MMA_BACKEDGE (default 11; the PV reference uses 15)
 ///   back-edge whose immediate loop body has a DMMA = 8
 /// Back-edges wait no barrier (handled by the existing drain logic).
-fn sched2_branch_stall(insns: &[Instruction], i: usize) -> Option<u8> {
+fn sched2_branch_stall(insns: &[Instruction], i: usize, mma_ptxas: bool) -> Option<u8> {
     let op = insns[i].opcode.as_str();
     let my_addr = if insns[i].addr > 0 { insns[i].addr } else { (i * 16) as u32 };
     let tgt = branch_target(&insns[i]);
@@ -1498,14 +1509,9 @@ fn sched2_branch_stall(insns: &[Instruction], i: usize) -> Option<u8> {
             if is_d { dmma = true; }
         }
         if low {
-            // `CUBIT_MMA_PTXAS=1` (or `CUBIT_SYNC_CLASSES=1` unless `CUBIT_MMA_PTXAS=0`):
+            // `CUBIT_MMA_PTXAS=1` (or `CUBIT_SYNC_CLASSES=1` on SM120 unless `CUBIT_MMA_PTXAS=0`):
             // the MMA -> consumer distances around the back-edge are the legaliser's (`dep_stall`),
             // so the branch keeps the plain settle stall.
-            let mma_ptxas = match std::env::var("CUBIT_MMA_PTXAS").ok().as_deref() {
-                Some("1") => true,
-                Some("0") => false,
-                _ => crate::sync_class::enabled(),
-            };
             let dflt: u8 = if mma_ptxas { 5 } else { 11 };
             let v: u8 = std::env::var("CUBIT_MMA_BACKEDGE").ok()
                 .and_then(|s| s.parse().ok()).unwrap_or(dflt);
@@ -2984,7 +2990,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
         if st.stage3 {
             if is_control_flow(op) {
                 // RULE 3: branch / back-edge settle stall (overrides the baseline).
-                if let Some(s) = sched2_branch_stall(insns, i) {
+                if let Some(s) = sched2_branch_stall(insns, i, mma_ptxas_enabled(table)) {
                     insns[i].ctrl.stall = s;
                 }
             } else {
@@ -3284,7 +3290,7 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
             let owner = if is_u { ureg_owner.get(reg as usize).copied().flatten() }
                         else { gpr_owner[reg as usize] };
             if let Some((pidx, maybe_wb, pclock)) = owner {
-                if pred_flow.are_predicate_disjoint(pidx, i) {
+                if pred_flow.are_predicate_disjoint(pidx, i, is_u) {
                     continue;
                 }
                 let frozen = insn.hand_sched || insns[pidx].hand_sched;
@@ -5267,12 +5273,12 @@ fn reallocate_barriers_in(
     let ldgsts_consumers = |c: &crate::cfg_flow::Cfg, setters: &[usize]| -> (Vec<usize>, Vec<usize>) {
         let mut waiters: Vec<usize> = Vec::new();
         let mut live_on = vec![false; n];
-        for &s in setters {
-            live_on[s] = true;
-        }
-        let Some(&last) = setters.iter().max() else {
+        let (Some(&first), Some(&last)) = (setters.iter().min(), setters.iter().max()) else {
             return (waiters, Vec::new());
         };
+        // Mark the entire contiguous span `first..=last` live so non-adjacent `LDGSTS` batches
+        // (with intervening non-waiter instructions) leave no hole in `segs`.
+        live_on[first..=last].fill(true);
         let settles = guarded_reader_settles();
         let mut seen = vec![false; n];
         let mut work: Vec<usize> = c.succ[last].clone();
@@ -5306,9 +5312,14 @@ fn reallocate_barriers_in(
         // onto one counting write barrier (`W<bar>`) and wait at the first reachable SMEM reader
         // (`LDS`/`LDSM`/`LD`/`ATOMS`) or CTA/warp sync (`BAR`/`SYNCS`/`MEMBAR`/`WARPSYNC`/`FENCE`).
         if op == "LDGSTS" && !copy_group && !crate::sync_class::never_executes(&insns[i]) && can_wb[i] && !insns[i].hand_sched {
+            let c = cfg.as_ref().or(ldgsts_cfg.as_ref()).expect("CFG built when direct LDGSTS present");
             let mut group = vec![i];
             let mut j = i + 1;
             while j < n {
+                // Do not merge across a CFG branch target (e.g. prologue LDGSTS before a loop header).
+                if c.pred[j].iter().any(|&p| p != j - 1) {
+                    break;
+                }
                 let opj = insns[j].opcode.as_str();
                 if is_control_flow(opj) || is_ldgsts_waiter(&insns[j]) {
                     break;
@@ -5323,7 +5334,6 @@ fn reallocate_barriers_in(
                 j += 1;
             }
             let last = *group.last().unwrap();
-            let c = cfg.as_ref().or(ldgsts_cfg.as_ref()).expect("CFG built when direct LDGSTS present");
             let (waiters, on) = ldgsts_consumers(c, &group);
             if !waiters.is_empty() {
                 let settles = guarded_reader_settles();
@@ -6560,47 +6570,82 @@ fn reallocate_barriers_in(
                 // gets its wait right before reaching `w`.
                 let lb = use_.setters.iter().copied().filter(|&s| s < w).max().unwrap_or(earliest_setter);
                 let mut placed = false;
+                let mut cfg_attempted = false;
                 if let Some(c) = cfg.as_ref().or(ldgsts_cfg.as_ref()) {
                     let in_segs = |x: usize| use_.segs.iter().any(|&(a, e)| a <= x && x <= e);
                     let live_preds: Vec<usize> = c.pred[w]
                         .iter()
                         .copied()
-                        .filter(|&p| in_segs(p) && !use_.setters.contains(&p))
+                        .filter(|&p| in_segs(p))
                         .collect();
                     let non_fallthrough = !live_preds.is_empty()
                         && (live_preds.len() > 1 || !live_preds.contains(&w.saturating_sub(1)) || insns[w].opcode == "BAR");
                     if non_fallthrough {
-                        let mut parked_any = false;
+                        cfg_attempted = true;
+                        let mut park_on: Vec<usize> = Vec::new();
+                        let mut all_parked = true;
                         let mut visited = vec![false; n];
-                        let mut stack = live_preds;
-                        while let Some(p) = stack.pop() {
-                            if visited[p] || use_.setters.contains(&p) {
-                                continue;
+                        let mut stack: Vec<usize> = Vec::new();
+                        for &p in &live_preds {
+                            if use_.setters.contains(&p) {
+                                // Direct edge `setter -> !can_wait waiter`: no waitable slot on this path.
+                                all_parked = false;
+                            } else if !visited[p] {
+                                visited[p] = true;
+                                stack.push(p);
                             }
-                            visited[p] = true;
+                        }
+                        while let Some(p) = stack.pop() {
                             if can_wait[p] {
-                                inject_wait[p] |= 1 << b;
-                                parked_any = true;
-                                if drained.is_some() {
-                                    written_for.push(crate::wait_drained::Written { word: p, sb: b, setters: use_.setters.clone() });
-                                }
-                                if !quiet && std::env::var("CUBIT_DUMP_USES").is_ok() {
-                                    eprintln!("PARKED b={b} {} waiter={w} on={p} setters={:?}", if use_.is_rb { "rb" } else { "wb" }, use_.setters);
-                                }
+                                park_on.push(p);
                             } else {
+                                let mut had_live_pred = false;
                                 for &q in &c.pred[p] {
-                                    if in_segs(q) && !use_.setters.contains(&q) && !visited[q] {
+                                    if !in_segs(q) {
+                                        continue;
+                                    }
+                                    had_live_pred = true;
+                                    if use_.setters.contains(&q) {
+                                        // Reached a setter without passing any waitable instruction.
+                                        all_parked = false;
+                                    } else if !visited[q] {
+                                        visited[q] = true;
                                         stack.push(q);
                                     }
                                 }
+                                if !had_live_pred {
+                                    all_parked = false;
+                                }
                             }
                         }
-                        if parked_any {
+                        park_on.sort_unstable();
+                        for &p in &park_on {
+                            inject_wait[p] |= 1 << b;
+                            if drained.is_some() {
+                                written_for.push(crate::wait_drained::Written { word: p, sb: b, setters: use_.setters.clone() });
+                            }
+                            if !quiet && std::env::var("CUBIT_DUMP_USES").is_ok() {
+                                eprintln!(
+                                    "PARKED{} b={b} {} waiter={w} on={p} setters={:?}",
+                                    if all_parked { "" } else { "(partial)" },
+                                    if use_.is_rb { "rb" } else { "wb" },
+                                    use_.setters
+                                );
+                            }
+                        }
+                        if all_parked && !park_on.is_empty() {
                             placed = true;
+                        } else if !quiet {
+                            eprintln!(
+                                "WARNING: cannot park wait for barrier {b} ({}) before unwaitable waiter [{w}] {} on all live CFG paths (setters {:?})",
+                                if use_.is_rb { "rb" } else { "wb" },
+                                insns[w].opcode_full,
+                                use_.setters
+                            );
                         }
                     }
                 }
-                if !placed {
+                if !placed && !cfg_attempted {
                     let mut k = w;
                     while k > lb + 1 { k -= 1; if can_wait[k] { inject_wait[k] |= 1 << b; placed = true; break; } }
                     if placed {

@@ -247,10 +247,10 @@ impl Walker<'_> {
                 return None;
             }
             let ins = &insns[i];
-            if waits(ins) & (1 << wb) != 0 {
+            let runs = executes(ins, f) && !crate::sync_class::never_executes(ins);
+            if runs && waits(ins) & (1 << wb) != 0 {
                 continue;
             }
-            let runs = executes(ins, f) && !crate::sync_class::never_executes(ins);
             if runs && crate::sync_class::is_ldgsts_sync_barrier(ins) {
                 let e = hits.found.entry((i, 0)).or_insert(d);
                 *e = (*e).min(d);

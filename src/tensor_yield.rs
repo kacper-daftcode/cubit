@@ -274,10 +274,20 @@ fn is_hmma_alu_word(w: &Instruction) -> bool {
     !has_reuse
 }
 
+/// Drop `.reuse` flags on every register operand of `w` (SM120 OPEX forbids `.reuse` with `Y=0`).
+fn clear_reuse(w: &mut Instruction) {
+    for op in &mut w.operands {
+        if let Operand::Reg { reuse, .. } | Operand::UReg { reuse, .. } = op {
+            *reuse = false;
+        }
+    }
+}
+
 /// `CUBIT_TENSOR_YIELD=hmma` on a finished schedule: set `Y=1` on warp tensor instructions
 /// (`HMMA`, `QMMA`, `IMMA`, `DMMA`) at stall `1 ..= 11` that do not immediately precede a
-/// barrier or control-flow transition (clearing `Y=0` on pre-transition / stall-12..15 tensor
-/// words), and clear `Y=0` on non-tensor fixed-latency ALU instructions.
+/// barrier or control-flow transition and do not set a scoreboard barrier (clearing `Y=0` and
+/// any `.reuse` marks on pre-transition / stall-12..15 non-setter tensor words), and clear `Y=0`
+/// on non-tensor fixed-latency ALU instructions.
 ///
 /// Returns `(tensor_flags_set, alu_flags_cleared)`. Kernels without warp tensor instructions
 /// and hand-scheduled (`hand_sched`) words are not touched. No stall, wait, or barrier moves.
@@ -299,6 +309,11 @@ pub fn apply_hmma(insns: &mut [Instruction], keep: &[bool]) -> (usize, usize) {
             continue;
         }
         if sp::is_warp_mma(w.opcode.as_str()) {
+            let sets_bar = (w.ctrl.write_bar as usize) < sp::NUM_BARRIERS
+                || (w.ctrl.read_bar as usize) < sp::NUM_BARRIERS;
+            if sets_bar {
+                continue;
+            }
             let safe_yield = (1..=11).contains(&w.ctrl.stall) && !before_transition[i];
             if safe_yield {
                 if !w.ctrl.yield_flag {
@@ -307,9 +322,11 @@ pub fn apply_hmma(insns: &mut [Instruction], keep: &[bool]) -> (usize, usize) {
                 }
             } else if w.ctrl.yield_flag {
                 w.ctrl.yield_flag = false;
+                clear_reuse(w);
             }
         } else if is_hmma_alu_word(w) && w.ctrl.yield_flag {
             w.ctrl.yield_flag = false;
+            clear_reuse(w);
             alu_cleared += 1;
         }
     }
@@ -496,5 +513,44 @@ mod tests {
         let mut no_tensor = vec![word("MOV R4, R5", 0x00, 1, true), word("EXIT", 0x10, 5, true)];
         assert_eq!(apply_hmma(&mut no_tensor, &[]), (0, 0));
         assert_eq!(flags(&no_tensor), [true, true]);
+    }
+
+    #[test]
+    fn hmma_mode_strips_reuse_when_clearing_tensor_yield() {
+        let mut k = vec![
+            word("HMMA.16816.F32 R28, R12.reuse, R16, R28", 0x00, 4, true),
+            word("BAR.SYNC.DEFER_BLOCKING 0x0", 0x10, 6, true),
+            word("HMMA.16816.F32 R32, R12.reuse, R16, R32", 0x20, 14, true),
+            word("EXIT", 0x30, 5, true),
+        ];
+        apply_hmma(&mut k, &[]);
+        assert_eq!(flags(&k), [false, true, false, true]);
+        for idx in [0, 2] {
+            assert!(
+                k[idx].operands.iter().all(|o| !matches!(
+                    o,
+                    Operand::Reg { reuse: true, .. } | Operand::UReg { reuse: true, .. }
+                )),
+                "word [{idx}] cleared to Y=0 must strip .reuse (SM120 OPEX): {:?}",
+                k[idx].operands
+            );
+        }
+    }
+
+    #[test]
+    fn hmma_mode_excludes_barrier_setting_tensor_words_from_yield() {
+        let mut k = vec![
+            word("HMMA.16816.F32 R24, R12, R16, R24", 0x00, 1, false),
+            word("MOV R4, R5", 0x10, 1, false),
+            word("HMMA.16816.F32 R28, R12, R16, R28", 0x20, 1, false),
+            word("MOV R6, R7", 0x30, 1, false),
+            word("EXIT", 0x40, 5, true),
+        ];
+        k[0].ctrl.write_bar = 2;
+        k[2].ctrl.read_bar = 1;
+        let (t_set, _) = apply_hmma(&mut k, &[]);
+        assert_eq!(t_set, 0, "barrier-setting tensor words must NOT take Y=1");
+        assert!(!k[0].ctrl.yield_flag, "write_bar tensor word at S01 must keep Y=0");
+        assert!(!k[2].ctrl.yield_flag, "read_bar tensor word at S01 must keep Y=0");
     }
 }

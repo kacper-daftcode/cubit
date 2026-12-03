@@ -245,3 +245,52 @@ L_END:
         "reassigned P0 hazard must be caught by CUBIT_VERIFY_FLOW:\n{log}"
     );
 }
+
+#[test]
+fn vector_pred_does_not_suppress_uniform_register_raw_hazard() {
+    // Vector predicates P0..P6 are per-thread, whereas uniform registers UR are shared warp-wide:
+    // inside a diverged warp, Thread 0 (!P0) writing UR8 on W3 and Thread 16 (P0) reading UR8
+    // without waiting B3 STILL race. Only uniform predicates (UP0..UP6) make UR accesses disjoint.
+    let vec_pred_ur = "\
+.entry ws_vec_pred_ur_race
+    .reg R0-R15
+    .param u64 d_tr
+    [B------:R-:W5:-:S02] S2R R7, SR_TID.X ;
+    [B-----5:R-:W-:-:S14] ISETP.LT.AND P0, PT, R7, 0x10, PT ;
+    [B------:R-:W-:-:S06] @P0 BRA L_READ ;
+    [B------:R-:W3:-:S02] S2UR UR8, SR_TID.X ;
+    [B------:R-:W-:-:S06] BRA L_END ;
+L_READ:
+    [B------:R-:W-:-:S02] UMOV UR9, UR8 ;
+L_END:
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let log_vec = run_asm(vec_pred_ur, &[("CUBIT_HAZ", "1")]);
+    assert!(
+        log_vec.contains("HAZ RAW") && log_vec.contains("UMOV") && log_vec.contains("reads UR8"),
+        "vector P0 must NOT suppress warp-wide UR RAW hazard:\n{log_vec}"
+    );
+
+    // Control: uniform predicate UP0 IS warp-wide, so !UP0 writing UR8 and UP0 reading UR8 are disjoint.
+    let upred_ur = "\
+.entry ws_upred_ur_disjoint
+    .reg R0-R15
+    .param u64 d_tr
+    [B------:R-:W5:-:S02] S2UR UR6, SR_TID.X ;
+    [B-----5:R-:W-:-:S14] UISETP.LT.AND UP0, UPT, UR6, 0x100, UPT ;
+    [B------:R-:W-:-:S06] BRA.U UP0, L_READ ;
+    [B------:R-:W3:-:S02] S2UR UR8, SR_TID.X ;
+    [B------:R-:W-:-:S06] BRA L_END ;
+L_READ:
+    [B------:R-:W-:-:S02] UMOV UR9, UR8 ;
+L_END:
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let log_up = run_asm(upred_ur, &[("CUBIT_HAZ", "1")]);
+    assert!(
+        !log_up.contains("HAZ RAW"),
+        "uniform UP0 disjoint roles must produce 0 HAZ RAW on UR:\n{log_up}"
+    );
+}

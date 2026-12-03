@@ -140,3 +140,50 @@ fn explicit_mma_ptxas_zero_opts_back_into_legacy_drains() {
         "CUBIT_MMA_PTXAS=0 must allow opting back into legacy drains:\n{frozen}"
     );
 }
+
+#[test]
+fn sm103a_sync_classes_keeps_mma_backedge_stall_11_and_drains() {
+    const TABLE_103A: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tables/sm103a.json.gz");
+    let dir = std::env::temp_dir().join(format!(
+        "hmma_sm103a_{}_{}",
+        std::process::id(),
+        SCRATCH.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, out) = (dir.join("k.sass"), dir.join("k.cubin"));
+    std::fs::write(&src, EXL3_HMMA_KERNEL).unwrap();
+    let env = &[("CUBIT_SYNC_CLASSES", "1"), ("CUBIT_SCHED2", "1")];
+    let o = Command::new(env!("CARGO_BIN_EXE_cubit"))
+        .args(["asm", "-t", TABLE_103A, src.to_str().unwrap(), "-o", out.to_str().unwrap()])
+        .env_clear()
+        .envs(env.iter().copied())
+        .output()
+        .expect("run cubit asm sm103a");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(o.status.success(), "sm103a asm failed:\n{log}");
+    let d = Command::new(env!("CARGO_BIN_EXE_cubit"))
+        .args(["disassemble", "-t", TABLE_103A, "--frozen", out.to_str().unwrap()])
+        .env_clear()
+        .output()
+        .expect("run cubit disassemble sm103a");
+    let frozen = String::from_utf8_lossy(&d.stdout).into_owned();
+    assert!(d.status.success(), "sm103a disassemble failed:\n{frozen}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        frozen.lines().any(|l| l.contains("@!UPT UIADD3")),
+        "sm_103a under CUBIT_SYNC_CLASSES=1 must keep legacy @!UPT UIADD3 drains:\n{frozen}"
+    );
+    let backedge = frozen
+        .lines()
+        .find(|l| l.contains("@P0 BRA"))
+        .unwrap_or_else(|| panic!("back-edge @P0 BRA not found:\n{frozen}"));
+    assert!(
+        backedge.contains(":S11]"),
+        "sm_103a under CUBIT_SYNC_CLASSES=1 must keep MMA back-edge stall S11 (not drop to S05):\n{backedge}\n{frozen}"
+    );
+}

@@ -50,6 +50,7 @@
 
 use crate::ir::Instruction;
 use crate::scheduling_pass as sp;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
@@ -220,6 +221,15 @@ pub(crate) fn pred_dests(ins: &Instruction) -> u16 {
                 m |= 1u16 << (NPRED + up);
             }
         }
+    } else {
+        // Fail-closed: unknown predicate-bearing opcode may write any Pred/UPred operand (`num < 7`).
+        for o in &ins.operands {
+            match o {
+                crate::ir::Operand::Pred { num, .. } if *num < NPRED => m |= 1u16 << *num,
+                crate::ir::Operand::UPred { num, .. } if *num < NPRED => m |= 1u16 << (NPRED + *num),
+                _ => {}
+            }
+        }
     }
     if let Some((u, p)) = crate::sync_class::result_pred(ins) {
         if p < NPRED {
@@ -229,29 +239,13 @@ pub(crate) fn pred_dests(ins: &Instruction) -> u16 {
     match ins.opcode.as_str() {
         "R2P" => m |= (1u16 << NPRED) - 1,
         "UR2UP" => m |= ((1u16 << NPRED) - 1) << NPRED,
-        "DSETP" | "HSETP2" | "PSETP" | "UFSETP" | "UPLOP3" | "UIMNMX" | "UVIMNMX" | "R2UR" => {
-            for o in ins.operands.iter().take(2) {
-                match o {
-                    crate::ir::Operand::Pred { num, .. } if *num < NPRED => m |= 1u16 << *num,
-                    crate::ir::Operand::UPred { num, .. } if *num < NPRED => m |= 1u16 << (NPRED + *num),
-                    _ => {}
-                }
-            }
-        }
-        _ => {
-            // Fail-safe for any other instruction whose operand 0 is a destination predicate
-            // (not BRA/EXIT/LDGSTS/stores).
-            if !matches!(ins.opcode.as_str(), "BRA" | "EXIT" | "LDGSTS" | "STG" | "STS" | "STL" | "ST") {
-                match ins.operands.first() {
-                    Some(crate::ir::Operand::Pred { num, .. }) if *num < NPRED => m |= 1u16 << *num,
-                    Some(crate::ir::Operand::UPred { num, .. }) if *num < NPRED => m |= 1u16 << (NPRED + *num),
-                    _ => {}
-                }
-            }
-        }
+        _ => {}
     }
     m
 }
+
+/// Bitmask selecting uniform predicates `UP0..UP6` (bits `7..14`).
+const UPRED_MASK: u16 = ((1u16 << NPRED) - 1) << NPRED;
 
 pub(crate) struct Flow<'a> {
     insns: &'a [Instruction],
@@ -263,6 +257,8 @@ pub(crate) struct Flow<'a> {
     /// Must-hold predicate facts on entry to each instruction (forward intersection from entry 0).
     /// Unreachable instructions hold `Facts::default()`.
     must: Vec<Facts>,
+    /// Memoized predicate-kill mask reachable from producer `pidx` (`None` = hit `FACT_STATE_BUDGET`).
+    written_cache: RefCell<HashMap<usize, Option<u16>>>,
 }
 
 impl<'a> Flow<'a> {
@@ -273,7 +269,13 @@ impl<'a> Flow<'a> {
             addr2idx.entry(a).or_insert(i);
         }
         let indirect = crate::cfg_flow::Cfg::build(insns).indirect_targets;
-        let mut flow = Flow { insns, addr2idx, indirect, must: vec![Facts::default(); insns.len()] };
+        let mut flow = Flow {
+            insns,
+            addr2idx,
+            indirect,
+            must: vec![Facts::default(); insns.len()],
+            written_cache: RefCell::new(HashMap::new()),
+        };
         flow.compute_must_facts();
         flow
     }
@@ -320,48 +322,66 @@ impl<'a> Flow<'a> {
         f
     }
 
-    /// Sound invariant-predicate disjointness test: returns `true` iff `pidx` and `cidx` require
-    /// opposite values of some predicate `k` (`P0..P6` or `UP0..UP6`) that is NEVER written by
-    /// `pidx` or any instruction reachable from `pidx` under correlated control flow.
-    /// When `true`, no warp execution can execute `pidx` and later reach `cidx`.
-    pub(crate) fn are_predicate_disjoint(&self, pidx: usize, cidx: usize) -> bool {
-        if pidx >= self.insns.len() || cidx >= self.insns.len() {
-            return false;
+    /// Bitmask of all predicate bits (`P0..P6` and `UP0..UP6`) written by `pidx` or any instruction
+    /// reachable from `pidx` under correlated control flow starting from `entry_facts_for(pidx)`.
+    /// Memoized per `pidx`; returns `None` (fail-closed) if the correlated DFS exceeds `FACT_STATE_BUDGET`.
+    fn written_after(&self, pidx: usize) -> Option<u16> {
+        if let Some(&cached) = self.written_cache.borrow().get(&pidx) {
+            return cached;
         }
         let fp = self.entry_facts_for(pidx);
-        let fc = self.entry_facts_for(cidx);
-        let contra = fp.contradicting_mask(fc);
-        if contra == 0 {
-            return false;
-        }
         let mut written = pred_dests(&self.insns[pidx]);
-        if (contra & !written) == 0 {
-            return false;
-        }
-        // Walk correlated paths from `pidx` starting with `fp` to check whether any contradicting
-        // predicate bit can ever be rewritten after `pidx` executes.
         let mut seen: HashSet<(usize, Facts)> = HashSet::new();
         let mut work: Vec<(usize, Facts)> = self.succ(pidx, fp, true);
-        while let Some((j, f)) = work.pop() {
+        let res = loop {
+            let Some((j, f)) = work.pop() else {
+                break Some(written);
+            };
             if !seen.insert((j, f)) {
                 continue;
             }
             if seen.len() > FACT_STATE_BUDGET {
-                // Fail-closed: cannot prove disjointness within state budget.
-                return false;
+                break None;
             }
             if executes(&self.insns[j], f) && !crate::sync_class::never_executes(&self.insns[j]) {
                 written |= pred_dests(&self.insns[j]);
-                if (contra & !written) == 0 {
-                    return false;
-                }
             }
             for next in self.succ(j, f, true) {
                 if !seen.contains(&next) {
                     work.push(next);
                 }
             }
+        };
+        self.written_cache.borrow_mut().insert(pidx, res);
+        res
+    }
+
+    /// Sound invariant-predicate disjointness test: returns `true` iff `pidx` and `cidx` require
+    /// opposite values of some predicate `k` that is NEVER written by `pidx` or any instruction
+    /// reachable from `pidx` under correlated control flow.
+    ///
+    /// When `uniform_only` is `true` (for warp-shared uniform registers `UR`), only uniform
+    /// predicates `UP0..UP6` (bits `7..14`) are considered: per-thread vector predicates `P0..P6`
+    /// do not prevent intra-warp `UR` races under divergence.
+    pub(crate) fn are_predicate_disjoint(&self, pidx: usize, cidx: usize, uniform_only: bool) -> bool {
+        if pidx >= self.insns.len() || cidx >= self.insns.len() {
+            return false;
         }
+        let fp = self.entry_facts_for(pidx);
+        let fc = self.entry_facts_for(cidx);
+        let mut contra = fp.contradicting_mask(fc);
+        if uniform_only {
+            contra &= UPRED_MASK;
+        }
+        if contra == 0 {
+            return false;
+        }
+        if (contra & !pred_dests(&self.insns[pidx])) == 0 {
+            return false;
+        }
+        let Some(written) = self.written_after(pidx) else {
+            return false;
+        };
         (contra & !written) != 0
     }
 
@@ -376,6 +396,16 @@ impl<'a> Flow<'a> {
         let mut out = Vec::with_capacity(2);
         match op {
             "BRA" | "EXIT" => {
+                // Constant-false guard (`@!PT` / `@!UPT`) or `BRA.U !UPT`: never taken / never exits.
+                let never_taken = ins.guard.as_ref().is_some_and(|g| g.pred >= NPRED && g.negated)
+                    || (op == "BRA"
+                        && ins.operands.iter().any(|o| {
+                            matches!(o, crate::ir::Operand::UPred { num, neg } if *num >= NPRED && *neg)
+                        }));
+                if never_taken {
+                    out.extend(next.map(|j| (j, facts)));
+                    return out;
+                }
                 let target = if op == "BRA" {
                     sp::branch_target(ins).and_then(|t| self.addr2idx.get(&t).copied())
                 } else {
@@ -388,11 +418,16 @@ impl<'a> Flow<'a> {
                         matches!(
                             o,
                             crate::ir::Operand::Pred { .. }
-                                | crate::ir::Operand::UPred { .. }
                                 | crate::ir::Operand::Reg { .. }
                                 | crate::ir::Operand::UReg { .. }
                         )
-                    });
+                    })
+                    || ins
+                        .operands
+                        .iter()
+                        .filter(|o| matches!(o, crate::ir::Operand::UPred { num, .. } if *num < NPRED))
+                        .count()
+                        > 1;
                 match branch_pred_need(ins) {
                     Some((n, need)) if correlate => {
                         if facts.get(n).is_none_or(|v| v == need) {
@@ -411,12 +446,8 @@ impl<'a> Flow<'a> {
                         out.extend(next.map(|j| (j, facts)));
                     }
                     None => {
-                        // unconditional: the target only (EXIT: the path ends). `@!PT` / `@!UPT` never runs.
-                        if ins.guard.as_ref().is_some_and(|g| g.pred >= NPRED && g.negated) {
-                            out.extend(next.map(|j| (j, facts)));
-                        } else {
-                            out.extend(target.map(|t| (t, facts)));
-                        }
+                        // unconditional: the target only (EXIT: the path ends).
+                        out.extend(target.map(|t| (t, facts)));
                     }
                 }
             }
@@ -2312,5 +2343,83 @@ mod tests {
         let m = sl([None, Some(7), None], [false; 3]);
         assert_eq!(reuse(&k, &[a(5, true), m, NO, m, a(5, false), NO]), [(0, 0, 5, 1, 4, 8)]);
         assert!(reuse_apart(&k, &[a(5, true), m, NO, m, a(5, false), NO]).is_empty());
+    }
+
+    #[test]
+    fn bra_u_not_upt_is_never_taken() {
+        let k = kernel(&[
+            "    [B------:R-:W-:-:S05] BRA.U !UPT, L_tgt ;",
+            "    [B------:R-:W-:-:S01] MOV R4, RZ ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            "L_tgt:",
+            "    [B------:R-:W-:-:S01] MOV R5, RZ ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+        ]);
+        let flow = Flow::new(&k);
+        let s_corr: Vec<usize> = flow.succ(0, Facts::default(), true).into_iter().map(|(i, _)| i).collect();
+        let s_uncorr: Vec<usize> = flow.succ(0, Facts::default(), false).into_iter().map(|(i, _)| i).collect();
+        assert_eq!(
+            s_corr,
+            vec![1],
+            "BRA.U !UPT must fall through (never taken) under correlated flow"
+        );
+        assert_eq!(
+            s_uncorr,
+            vec![1],
+            "BRA.U !UPT must fall through (never taken) under uncorrelated flow"
+        );
+    }
+
+    #[test]
+    fn pred_dests_unknown_opcode_kills_all_pred_operands() {
+        let vimnmx = crate::parse_sass("VIMNMX.S32 R2, P2, P3, R4, R5, P4", 0).unwrap();
+        assert!(
+            !crate::pred_liveness::pred_xfer(&vimnmx, crate::pred_liveness::XferMode::Strict).known,
+            "multi-pred VIMNMX must be unknown to pred_liveness(Strict)"
+        );
+        let mask = pred_dests(&vimnmx);
+        for p in [2u8, 3, 4] {
+            assert_ne!(
+                mask & (1u16 << p),
+                0,
+                "unknown opcode must fail-closed and kill P{p} (mask={mask:#x})"
+            );
+        }
+
+        let usel = crate::parse_sass("USEL UR4, UR5, UR6, UP3", 0).unwrap();
+        assert!(
+            !crate::pred_liveness::pred_xfer(&usel, crate::pred_liveness::XferMode::Strict).known,
+            "USEL must be unknown to pred_liveness(Strict)"
+        );
+        let umask = pred_dests(&usel);
+        assert_ne!(
+            umask & (1u16 << (NPRED + 3)),
+            0,
+            "unknown opcode must fail-closed and kill UP3 (mask={umask:#x})"
+        );
+    }
+
+    #[test]
+    fn written_after_is_memoized_per_producer() {
+        let k = kernel(&[
+            "    [B------:R-:W-:-:S06] @P0 BRA L_b ;",
+            "    [B------:R-:W-:-:S01] MOV R4, RZ ;",
+            "    [B------:R-:W-:-:S05] BRA L_end ;",
+            "L_b:",
+            "    [B------:R-:W-:-:S01] MOV R5, R4 ;",
+            "    [B------:R-:W-:-:S01] MOV R6, R4 ;",
+            "L_end:",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+        ]);
+        let flow = Flow::new(&k);
+        assert!(flow.written_cache.borrow().is_empty());
+        assert!(flow.are_predicate_disjoint(1, 3, false));
+        assert_eq!(flow.written_cache.borrow().len(), 1);
+        assert!(flow.written_cache.borrow().contains_key(&1));
+        // Second query from the same producer hits the memoized entry without re-inserting.
+        assert!(flow.are_predicate_disjoint(1, 4, false));
+        assert_eq!(flow.written_cache.borrow().len(), 1);
+        // Uniform register query must NOT treat vector P0 as disjoint.
+        assert!(!flow.are_predicate_disjoint(1, 3, true));
     }
 }

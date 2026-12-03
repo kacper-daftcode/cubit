@@ -4674,7 +4674,6 @@ fn cmd_asm_directive_format(
         // scheme stays unchanged byte-for-byte unless CUBIT_MMA_PTXAS=1 is set explicitly.
         let mma_ptxas_env = std::env::var("CUBIT_MMA_PTXAS").ok();
         let explicit_mma_ptxas = mma_ptxas_env.as_deref() == Some("1");
-        let disable_mma_ptxas = mma_ptxas_env.as_deref() == Some("0");
         let mut dep_table = cubit::dep_stall::DepLatTable::from_env()?;
         if dep_table.is_some() && std::env::var("CUBIT_SCHED2").is_err() {
             anyhow::bail!("CUBIT_SCHED2_LAT needs CUBIT_SCHED2=1 (the table replaces SCHED2's per-opcode latencies)");
@@ -4682,8 +4681,7 @@ fn cmd_asm_directive_format(
         if explicit_mma_ptxas && dep_table.is_none() {
             anyhow::bail!("CUBIT_MMA_PTXAS=1 needs CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>: without the legaliser nothing keeps the MMA distances");
         }
-        let mma_ptxas = explicit_mma_ptxas
-            || (!disable_mma_ptxas && sync_classes && table.target_sm() == 120);
+        let mma_ptxas = cubit::scheduling_pass::mma_ptxas_enabled(Some(table));
         // Under ptxas's MMA discipline the MMA keeps its input wait_mask directly (no pre-drain UIADD3).
         let mma_wait = mma_wait || mma_ptxas;
         // When `mma_ptxas` is enabled via `CUBIT_SYNC_CLASSES=1` on SM120 without an explicit

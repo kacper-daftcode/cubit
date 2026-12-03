@@ -22,9 +22,9 @@ const TABLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tables/sm120.json.gz")
 #[derive(Debug, Clone)]
 struct Line {
     wait: u8,
-    #[allow(dead_code)]
     rb: Option<u8>,
     wb: Option<u8>,
+    stall: u8,
     text: String,
 }
 
@@ -50,10 +50,12 @@ fn parse_line(l: &str) -> Option<Line> {
         .filter_map(|c| c.to_digit(10))
         .fold(0u8, |m, b| m | (1 << b));
     let bar = |s: &str| s[1..].parse::<u8>().ok();
+    let stall = f[4][1..].parse::<u8>().ok()?;
     Some(Line {
         wait,
         rb: bar(f[1]),
         wb: bar(f[2]),
+        stall,
         text: rest[close + 1..].trim().trim_end_matches(';').trim().to_string(),
     })
 }
@@ -292,5 +294,169 @@ fn verify_flow_catches_unwaited_ldgsts_wb_reaching_bar_sync() {
     assert!(
         log_ok.contains("CUBIT_VERIFY_FLOW: 0 unprotected RAW, 0 broken WAR, 0 recycle-stale"),
         "waited LDGSTS before BAR.SYNC must be clean:\n{log_ok}"
+    );
+}
+
+#[test]
+fn non_adjacent_ldgsts_covers_interior_instructions_in_live_segments() {
+    // 5 live LDGs from distinct bases occupy 5 of the 6 scoreboards across the LDGSTS region,
+    // forcing the remaining scoreboard onto the non-adjacent LDGSTS pair [LDGSTS #0, LDGSTS #1].
+    // An interior STS + overwriter sits strictly between the two LDGSTS; if live_on leaves a hole
+    // between first and last LDGSTS, the colorer reuses the LDGSTS write barrier for STS's rb.
+    let src = "\
+.entry ldgsts_nonadj_hole
+    .reg R0-R55
+    .bar B0-B0
+    .param u64 d_a
+    .shared .align 16 smem[16384]
+    LDCU.64 UR4, c[0x0][0x358] ;
+    LDC.64 R10, c[0x0][0x380] ;
+    MOV R12, R10 ;
+    MOV R13, R11 ;
+    MOV R14, R10 ;
+    MOV R15, R11 ;
+    MOV R16, R10 ;
+    MOV R17, R11 ;
+    MOV R18, R10 ;
+    MOV R19, R11 ;
+    MOV R40, 0x2000 ;
+    MOV R4, RZ ;
+    MOV R20, 0x1 ;
+    MOV R21, 0x2 ;
+    MOV R22, 0x3 ;
+    MOV R23, 0x4 ;
+    LDG.E R30, desc[UR4][R10.64+0x0] ;
+    LDG.E R31, desc[UR4][R12.64+0x100] ;
+    LDG.E R32, desc[UR4][R14.64+0x200] ;
+    LDG.E R33, desc[UR4][R16.64+0x300] ;
+    LDG.E R34, desc[UR4][R18.64+0x400] ;
+    LDGSTS.E.BYPASS.128 [R40+0x0], desc[UR4][R10.64+0x0] ;
+    STS.128 [R4+0x0], R20 ;
+    MOV R20, RZ ;
+    LDGSTS.E.BYPASS.128 [R40+0x800], desc[UR4][R10.64+0x200] ;
+    BAR.SYNC.DEFER_BLOCKING 0x0 ;
+    IADD3 R30, PT, PT, R30, R31, R32 ;
+    IADD3 R30, PT, PT, R30, R33, R34 ;
+    STG.E desc[UR4][R10.64], R30 ;
+    EXIT ;
+.endentry
+";
+    let (lines, _) = build(src, &[("CUBIT_SYNC_CLASSES", "1"), ("CUBIT_SCHED2", "1")]);
+    let c0 = lines.iter().position(|l| l.text.contains("LDGSTS") && !l.text.contains("0x800")).unwrap();
+    let sts = lines.iter().position(|l| l.text.starts_with("STS.128")).unwrap();
+    let mov = lines.iter().position(|l| l.text == "MOV R20, RZ").unwrap();
+    let c1 = lines.iter().position(|l| l.text.contains("LDGSTS") && l.text.contains("0x800")).unwrap();
+    let wb0 = lines[c0].wb.expect("LDGSTS #0 sets wb");
+    let wb1 = lines[c1].wb.expect("LDGSTS #1 sets wb");
+    assert_eq!(wb0, wb1, "both LDGSTS share one batch wb:\n{lines:#?}");
+    assert_ne!(
+        lines[sts].rb,
+        Some(wb0),
+        "interior STS must NOT alias the live LDGSTS batch barrier wb{wb0} across the non-adjacent hole:\n{lines:#?}"
+    );
+    assert!(
+        !lines[mov].waits(wb0),
+        "interior overwriter MOV must NOT prematurely wait LDGSTS batch barrier wb{wb0}:\n{lines:#?}"
+    );
+}
+
+#[test]
+fn ldgsts_batching_breaks_at_cfg_branch_target() {
+    // A prologue LDGSTS immediately before a loop header `L_LOOP:` containing a loop-body LDGSTS
+    // must NOT merge into one batch across the CFG branch target.
+    let src = "\
+.entry ldgsts_cfg_target_split
+    .reg R0-R47
+    .bar B0-B0
+    .param u64 d_a
+    .shared .align 16 smem[16384]
+    LDCU.64 UR4, c[0x0][0x358] ;
+    LDC.64 R14, c[0x0][0x380] ;
+    MOV R40, 0x2000 ;
+    MOV R20, 0x4 ;
+    LDGSTS.E.BYPASS.128 [R40+0x0], desc[UR4][R14.64+0x0] ;
+L_LOOP:
+    LDGSTS.E.BYPASS.128 [R40+0x800], desc[UR4][R14.64+0x200] ;
+    BAR.SYNC.DEFER_BLOCKING 0x0 ;
+    IADD3 R20, PT, PT, R20, -0x1, RZ ;
+    ISETP.GT.AND P0, PT, R20, RZ, PT ;
+    @P0 BRA L_LOOP ;
+    EXIT ;
+.endentry
+";
+    let (lines, _) = build(src, &[("CUBIT_SYNC_CLASSES", "1"), ("CUBIT_SCHED2", "1")]);
+    let c_pro = lines.iter().position(|l| l.text.contains("LDGSTS") && !l.text.contains("0x800")).unwrap();
+    let c_body = lines.iter().position(|l| l.text.contains("LDGSTS") && l.text.contains("0x800")).unwrap();
+    let wb_pro = lines[c_pro].wb.expect("prologue LDGSTS sets wb");
+    let wb_body = lines[c_body].wb.expect("loop-body LDGSTS sets wb");
+    assert_ne!(
+        wb_pro, wb_body,
+        "prologue LDGSTS before L_LOOP must NOT batch onto the same barrier as loop-body LDGSTS:\n{lines:#?}"
+    );
+}
+
+#[test]
+fn verify_flow_ignores_dead_wait_before_bar_sync() {
+    let dead_wait = "\
+.entry ldgsts_dead_wait_bar
+    .reg R0-R47
+    .bar B0-B0
+    .param u64 d_a
+    .shared .align 16 smem[4096]
+    [B------:R-:W4:-:S02] LDCU.64 UR4, c[0x0][0x358] ;
+    [B------:R-:W3:-:S02] LDC.64 R14, c[0x0][0x380] ;
+    [B------:R-:W-:-:S02] MOV R40, RZ ;
+    [B---34-:R-:W0:-:S02] LDGSTS.E.BYPASS.128 [R40+0x0], desc[UR4][R14.64+0x0] ;
+    [B0-----:R-:W-:-:S06] @!PT MOV R0, RZ ;
+    [B------:R-:W-:Y:S06] BAR.SYNC.DEFER_BLOCKING 0x0 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let (_, log) = build(dead_wait, &[("CUBIT_VERIFY", "1"), ("CUBIT_VERIFY_FLOW", "1")]);
+    assert!(
+        log.contains("FLOW RAW:") && log.contains("BAR.SYNC.DEFER_BLOCKING") && log.contains("LDGSTS"),
+        "a dead @!PT wait must NOT mask an unwaited LDGSTS reaching BAR.SYNC:\n{log}"
+    );
+}
+
+#[test]
+fn cfg_parking_requires_all_live_predecessor_paths_to_park() {
+    // Under CUBIT_SYNC_CLASSES=1, FENCE.VIEW.ASYNC.S cannot carry a wait mask (`never_waits`).
+    // `@P1 FENCE` is guarded so `ldgsts_consumers` continues past it around `@P0 BRA L_FENCE`:
+    // `L_FENCE` has TWO live predecessors in `use_.segs`:
+    //   1. the waitable back-edge `@P0 BRA L_FENCE` (`can_wait == true`), AND
+    //   2. the direct fallthrough edge `LDGSTS -> @P1 FENCE` (a setter, no waitable slot between).
+    // CFG parking must NOT silently drop the direct setter edge and claim `placed = true` — it
+    // must warn and keep `placed = false` so the producer latch fallback raises LDGSTS stall >= 6.
+    let src = "\
+.entry ldgsts_unparkable_branch
+    .reg R0-R47
+    .bar B0-B0
+    .param u64 d_a
+    .shared .align 16 smem[4096]
+    LDCU.64 UR4, c[0x0][0x358] ;
+    LDC.64 R14, c[0x0][0x380] ;
+    S2R R7, SR_TID.X ;
+    ISETP.LT.AND P0, PT, R7, 0x10, PT ;
+    ISETP.LT.AND P1, PT, R7, 0x8, PT ;
+    MOV R40, RZ ;
+    LDGSTS.E.BYPASS.128 [R40+0x0], desc[UR4][R14.64+0x0] ;
+L_FENCE:
+    @P1 FENCE.VIEW.ASYNC.S ;
+    MOV R0, RZ ;
+    @P0 BRA L_FENCE ;
+    EXIT ;
+.endentry
+";
+    let (lines, log) = build(src, &[("CUBIT_SYNC_CLASSES", "1"), ("CUBIT_SCHED2", "1")]);
+    let copy = lines.iter().find(|l| l.text.contains("LDGSTS")).unwrap();
+    assert!(
+        log.contains("WARNING: cannot park wait"),
+        "partial CFG parking with an unparkable direct setter->!can_wait path must warn:\n{log}\n{lines:#?}"
+    );
+    assert!(
+        copy.stall >= 6,
+        "when not all live CFG paths can park, LDGSTS must keep placed=false and take latch stall >= 6 (got S{:02}):\n{lines:#?}",
+        copy.stall
     );
 }
