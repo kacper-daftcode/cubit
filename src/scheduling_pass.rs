@@ -1498,9 +1498,15 @@ fn sched2_branch_stall(insns: &[Instruction], i: usize) -> Option<u8> {
             if is_d { dmma = true; }
         }
         if low {
-            // `CUBIT_MMA_PTXAS=1`: the MMA -> consumer distances around the back-edge are the
-            // legaliser's (dep_stall), so the branch keeps the plain settle stall.
-            let dflt: u8 = if std::env::var("CUBIT_MMA_PTXAS").ok().as_deref() == Some("1") { 5 } else { 11 };
+            // `CUBIT_MMA_PTXAS=1` (or `CUBIT_SYNC_CLASSES=1` unless `CUBIT_MMA_PTXAS=0`):
+            // the MMA -> consumer distances around the back-edge are the legaliser's (`dep_stall`),
+            // so the branch keeps the plain settle stall.
+            let mma_ptxas = match std::env::var("CUBIT_MMA_PTXAS").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => crate::sync_class::enabled(),
+            };
+            let dflt: u8 = if mma_ptxas { 5 } else { 11 };
             let v: u8 = std::env::var("CUBIT_MMA_BACKEDGE").ok()
                 .and_then(|s| s.parse().ok()).unwrap_or(dflt);
             return Some(v);

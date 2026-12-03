@@ -4662,22 +4662,39 @@ fn cmd_asm_directive_format(
         let mma_wait = (std::env::var("CUBIT_MMA_WAIT").is_ok()
             || std::env::var("CUBIT_SCHED2").is_ok())
             && std::env::var("CUBIT_NO_MMA_WAIT").is_err();
-        // CUBIT_MMA_PTXAS=1 (opt-in, with CUBIT_SCHED2 + CUBIT_SCHED2_LAT): ptxas's discipline for the
-        // warp-cooperative MMA chain as the sm_120 census shows it on 39 624 HMMA / QMMA -- the MMA
-        // waits its input barriers itself and issues at S01, NO `@!UPT UIADD3` drain follows it, and
-        // the result is synchronised by issue distance alone: two MMAs never closer than 16, the
-        // accumulate operand of the next MMA of a chain 29 after the previous one, any other reader
-        // 28 (the `mma` rows of the dependency-latency table; `dep_stall::apply` enforces them on
-        // every path). Two directly adjacent MMAs get one NOP between them to carry the 16 cycles
-        // (ptxas: `HMMA S15; NOP S01; HMMA`). Default: the drain scheme below, unchanged.
-        let mma_ptxas = std::env::var("CUBIT_MMA_PTXAS").ok().as_deref() == Some("1");
+        // CUBIT_MMA_PTXAS=1 (opt-in on legacy paths; default ON under CUBIT_SYNC_CLASSES=1 on
+        // SM120 unless CUBIT_MMA_PTXAS=0): ptxas's discipline for the warp-cooperative MMA chain
+        // as the sm_120 census shows it on 39 624 HMMA / QMMA -- the MMA waits its input barriers
+        // itself and issues at S01, NO `@!UPT UIADD3` drain follows it, and the result is
+        // synchronised by issue distance alone: two MMAs never closer than 16, the accumulate
+        // operand of the next MMA of a chain 29 after the previous one, any other reader 28 (the
+        // `mma` rows of the dependency-latency table; `dep_stall::apply` enforces them on every
+        // path). Two directly adjacent MMAs get one NOP between them to carry the 16 cycles
+        // (ptxas: `HMMA S15; NOP S01; HMMA`). Without CUBIT_SYNC_CLASSES=1 the legacy drain
+        // scheme stays unchanged byte-for-byte unless CUBIT_MMA_PTXAS=1 is set explicitly.
+        let mma_ptxas_env = std::env::var("CUBIT_MMA_PTXAS").ok();
+        let explicit_mma_ptxas = mma_ptxas_env.as_deref() == Some("1");
+        let disable_mma_ptxas = mma_ptxas_env.as_deref() == Some("0");
         let mut dep_table = cubit::dep_stall::DepLatTable::from_env()?;
         if dep_table.is_some() && std::env::var("CUBIT_SCHED2").is_err() {
             anyhow::bail!("CUBIT_SCHED2_LAT needs CUBIT_SCHED2=1 (the table replaces SCHED2's per-opcode latencies)");
         }
-        if mma_ptxas && dep_table.is_none() {
+        if explicit_mma_ptxas && dep_table.is_none() {
             anyhow::bail!("CUBIT_MMA_PTXAS=1 needs CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>: without the legaliser nothing keeps the MMA distances");
         }
+        let mma_ptxas = explicit_mma_ptxas
+            || (!disable_mma_ptxas && sync_classes && table.target_sm() == 120);
+        // Under ptxas's MMA discipline the MMA keeps its input wait_mask directly (no pre-drain UIADD3).
+        let mma_wait = mma_wait || mma_ptxas;
+        // When `mma_ptxas` is enabled via `CUBIT_SYNC_CLASSES=1` on SM120 without an explicit
+        // `CUBIT_SCHED2_LAT` table, enforce the SM120 MMA distances (16/28/29 + 14 landing)
+        // via `DepLatTable::mma_and_barriers_sm120` so no MMA consumer can be under-stalled.
+        let mma_fallback_table: Option<cubit::dep_stall::DepLatTable> = if dep_table.is_none() && mma_ptxas {
+            let arm = if std::env::var("CUBIT_SCHED2").is_ok() && std::env::var("CUBIT_SCHED2_NOARM").is_err() { 2 } else { 0 };
+            Some(cubit::dep_stall::DepLatTable::mma_and_barriers_sm120(arm))
+        } else {
+            None
+        };
         // CUBIT_SCHED2_MEMSTALL=table (opt-in, with CUBIT_SCHED2 + CUBIT_SCHED2_LAT): schedule() wrote
         // neither of its own margins behind a memory word (4 on every load and store, 10 on a
         // "loop-carried" load); the table's rows hold the memory words apart, on every path, in the
@@ -5343,13 +5360,14 @@ fn cmd_asm_directive_format(
                         }
                     }
                 }
-                if let Some(dt) = &dep_table {
-                    // CUBIT_SCHED2_LAT: a pad where one stall field cannot carry a row of the table
-                    // between two text-adjacent instructions -- two MMAs back to back (16), an MMA
-                    // right in front of a reader of its result (28 / 29). With CUBIT_MMA_PTXAS no
-                    // writeback drain stands there (ptxas: `HMMA S15; NOP S01; HMMA`); with the drains
-                    // kept it only fires where none was inserted. "drain" in the text marks the pad
-                    // as an inserted instruction for the branch-target fixup below.
+                if let Some(dt) = dep_table.as_ref().or(mma_fallback_table.as_ref()) {
+                    // CUBIT_SCHED2_LAT (or SM120 MMA fallback under CUBIT_SYNC_CLASSES=1): a pad
+                    // where one stall field cannot carry a row of the table between two text-adjacent
+                    // instructions -- two MMAs back to back (16), an MMA right in front of a reader
+                    // of its result (28 / 29). With drainless MMA no writeback drain stands there
+                    // (ptxas: `HMMA S15; NOP S01; HMMA`); with drains kept it only fires where none
+                    // was inserted. "drain" in the text marks the pad as an inserted instruction for
+                    // the branch-target fixup below.
                     for (idx, k) in cubit::dep_stall::pads_needed(&insns_with_ctrl, dt).into_iter().rev() {
                         for _ in 0..k {
                             let mut nop = cubit::parse_sass("NOP", 0)?;
@@ -5651,7 +5669,18 @@ fn cmd_asm_directive_format(
             }
             // CUBIT_SCHED2_LAT: the dependency-latency legaliser, on the final instruction list and
             // the final barriers (a producer the allocator scoreboarded is not a fixed-latency one).
-            if dep_table.is_none() && std::env::var("CUBIT_SCHED2").is_ok() && std::env::var("CUBIT_SCHED2_NOARM").is_err() {
+            let has_warp_mma = insns_with_ctrl
+                .iter()
+                .any(|x| matches!(x.opcode.as_str(), "QMMA" | "HMMA" | "IMMA" | "DMMA"));
+            if let Some(mt) = mma_fallback_table.as_ref().filter(|_| has_warp_mma) {
+                let rep = cubit::dep_stall::apply(&mut insns_with_ctrl, mt);
+                if rep.raised > 0 {
+                    println!(
+                        "  {}: sm120 MMA distance legalisation: {} stalls raised by {} cycles in {} rounds",
+                        def.name, rep.raised, rep.added_cycles, rep.rounds
+                    );
+                }
+            } else if dep_table.is_none() && std::env::var("CUBIT_SCHED2").is_ok() && std::env::var("CUBIT_SCHED2_NOARM").is_err() {
                 // Plain CUBIT_SCHED2: the scoreboard arming rule (a waiter never one cycle behind the
                 // instruction that set its barrier) -- RULE 2 put the yield flag on `MUFU [W:S01]` in
                 // front of its waiter and the waiter read the stale register on silicon.

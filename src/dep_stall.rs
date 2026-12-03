@@ -258,6 +258,44 @@ impl DepLatTable {
         }
     }
 
+    /// SM120 MMA distance rows (`16` between two MMAs, `29` accumulate chain, `28` to any other
+    /// consumer, plus `settle_need` `14` before `BRA`) and optional scoreboard arming, without
+    /// altering non-MMA ALU latencies. Used when `CUBIT_SYNC_CLASSES=1` runs on SM120 without
+    /// `CUBIT_SCHED2_LAT=sm120` so `HMMA`/`QMMA` avoids legacy `@!UPT UIADD3` drains while
+    /// keeping every SM120 MMA distance legal.
+    pub fn mma_and_barriers_sm120(arm_cycles: u8) -> Self {
+        let mma_classes = vec!["HMMA".into(), "QMMA".into(), "IMMA".into(), "DMMA".into()];
+        Self {
+            arch: "sm_120".into(),
+            cells: HashMap::new(),
+            any_role: HashMap::new(),
+            cells_high: HashMap::new(),
+            result_high: None,
+            producer_forms: Vec::new(),
+            defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, pred_operand: 0, uniform: 0 },
+            mma: MmaJson {
+                classes: mma_classes.clone(),
+                to_mma_accumulate: 29,
+                to_data: 28,
+            },
+            resources: vec![ResourceJson {
+                name: "mma".into(),
+                members: mma_classes,
+                spacing: Some(16),
+                spacing_by_first: None,
+                then: None,
+            }],
+            variable: HashSet::new(),
+            barrier_arm: arm_cycles,
+            only_barriers: false,
+            margin: 0,
+            edition: None,
+            resource_pairs: HashMap::new(),
+            edition_holds: Vec::new(),
+            landing_rows: false,
+        }
+    }
+
     /// `CUBIT_SCHED2_LAT`: unset / empty / `0` = off; `sm120` = the bundled table;
     /// `sm120-silicon` = the bundled table under its 'silicon' edition (`dep_edition`: opt-in by
     /// this name only); anything else = the path of a table file. `CUBIT_SCHED2_MARGIN` adds to
@@ -1009,6 +1047,9 @@ pub(crate) fn needs_of(
         }
         if sem[c].uses.contains(&key) {
             let (l, dflt) = t.latency(prod, cons, key);
+            if l == 0 {
+                continue;
+            }
             // a defaulted pair is worth naming only where the default could bind (within 16 cycles of it)
             if dflt && e.2 < l.saturating_add(16) {
                 if let Some(set) = defaulted.as_deref_mut() {
