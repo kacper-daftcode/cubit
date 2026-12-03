@@ -126,8 +126,14 @@ impl FlowReport {
     }
 }
 
-/// The register as it is printed: `R12`, `P3`, `UR4`, `UP1`.
+/// Sentinel register key for asynchronous shared-memory completion (`LDGSTS` write barrier).
+pub const SMEM_REG_KEY: (bool, u16) = (false, 0x1ff);
+
+/// The register as it is printed: `R12`, `P3`, `UR4`, `UP1`, or `SMEM`.
 pub fn reg_name(reg: (bool, u16)) -> String {
+    if reg == SMEM_REG_KEY {
+        return "SMEM".to_string();
+    }
     match reg {
         (false, k) if k >= sp::PRED_KEY => format!("P{}", k - sp::PRED_KEY),
         (false, k) => format!("R{k}"),
@@ -215,6 +221,48 @@ impl Walker<'_> {
             for (j, g) in self.flow.succ(i, f, correlate) {
                 if !seen.contains(&(j, g, lost2)) {
                     heap.push(Reverse((d2, j, g, lost2)));
+                }
+            }
+        }
+        Some(hits)
+    }
+
+    /// From direct-write-barrier `LDGSTS` `p` on write barrier `wb`: any CTA barrier
+    /// (`BAR` / `BARRIER`) reached on a path with no wait on `wb`.
+    fn ldgsts_barriers(&self, p: usize, wb: u8, correlate: bool) -> Option<Hits> {
+        let insns = self.insns;
+        let start = guard_need(&insns[p]).map_or(Facts::default(), |(n, need)| Facts::default().with(n, need));
+        let mut hits = Hits { found: BTreeMap::new(), ended: false };
+        let mut seen: HashSet<(usize, Facts)> = HashSet::new();
+        let mut heap: BinaryHeap<Reverse<(u32, usize, Facts)>> = BinaryHeap::new();
+        let d0 = insns[p].ctrl.stall as u32;
+        for (j, f) in self.flow.succ(p, start, correlate) {
+            heap.push(Reverse((d0, j, f)));
+        }
+        while let Some(Reverse((d, i, f))) = heap.pop() {
+            if !seen.insert((i, f)) {
+                continue;
+            }
+            if correlate && seen.len() > FACT_STATE_BUDGET {
+                return None;
+            }
+            let ins = &insns[i];
+            if waits(ins) & (1 << wb) != 0 {
+                continue;
+            }
+            let runs = executes(ins, f) && !crate::sync_class::never_executes(ins);
+            if runs && crate::sync_class::is_ldgsts_sync_barrier(ins) {
+                let e = hits.found.entry((i, 0)).or_insert(d);
+                *e = (*e).min(d);
+                continue;
+            }
+            if leaves_the_text(ins) {
+                hits.ended = true;
+            }
+            let d2 = d + ins.ctrl.stall as u32;
+            for (j, g) in self.flow.succ(i, f, correlate) {
+                if !seen.contains(&(j, g)) {
+                    heap.push(Reverse((d2, j, g)));
                 }
             }
         }
@@ -358,6 +406,21 @@ pub fn walk(insns: &[Instruction], table: Option<&IsaTable>, rb_probe: bool) -> 
                 rep.ends += hits.ended as usize;
                 for ((at, kind), d) in hits.found {
                     rep.findings.push(FlowFinding { kind: kind_name(kind), at, other: i, reg, barrier: Some(wb), distance: d });
+                }
+            }
+            // direct-write-barrier `LDGSTS`: writes shared memory (no GPR destination); must be
+            // waited before any CTA barrier (`BAR.SYNC` / `BAR.SYNC.DEFER_BLOCKING`).
+            if ins.opcode == "LDGSTS" {
+                let hits = match w.ldgsts_barriers(i, wb, true) {
+                    Some(h) => h,
+                    None => {
+                        rep.uncorrelated += 1;
+                        w.ldgsts_barriers(i, wb, false).expect("the walk without correlation has one state per word")
+                    }
+                };
+                rep.ends += hits.ended as usize;
+                for ((at, kind), d) in hits.found {
+                    rep.findings.push(FlowFinding { kind: kind_name(kind), at, other: i, reg: SMEM_REG_KEY, barrier: Some(wb), distance: d });
                 }
             }
         }

@@ -5106,6 +5106,13 @@ fn reallocate_barriers_in(
     // text: nvcc's layout keeps slow paths behind the last EXIT that return with a backward
     // `BRA` (not loops), `BRA.DIV` falls through, `BRX` dispatches through a table.
     let cfg = if sync_on { Some(crate::cfg_flow::Cfg::build(insns)) } else { None };
+    let copy_group = crate::sync_class::uses_copy_group(insns);
+    let has_direct_ldgsts = !copy_group && insns.iter().any(|x| x.opcode == "LDGSTS" && !crate::sync_class::never_executes(x));
+    let ldgsts_cfg = if cfg.is_none() && has_direct_ldgsts {
+        Some(crate::cfg_flow::Cfg::build(insns))
+    } else {
+        None
+    };
     let mut can_wait: Vec<bool> = insns.iter().map(|x| insn_can_set_wait_mask(x, table)).collect();
     let can_wb: Vec<bool> = insns.iter().map(|x| insn_can_set_write_bar(x, table)).collect();
     // A consumer is "guarded" if it executes under a non-PT predicate (may be skipped) —
@@ -5168,10 +5175,95 @@ fn reallocate_barriers_in(
     };
     let mut topped: Vec<(usize, crate::load_top::Cover)> = Vec::new();
 
+    // First SMEM readers / CTA barriers reachable from a direct-write-barrier `LDGSTS` group.
+    // Under `CUBIT_WAIT_POLICY=1` (nvcc overlap policy), double-buffered loops overlap `LDGSTS`
+    // into one SMEM stage with `LDS` from another and synchronize at CTA barriers or copy-group
+    // commits (`LDGDEPBAR` / `ARRIVES.LDGSTSBAR`), so only CTA/sync barriers act as consumers there.
+    let is_ldgsts_waiter = |ins: &Instruction| -> bool {
+        if policy {
+            crate::sync_class::is_ldgsts_sync_barrier(ins)
+        } else {
+            crate::sync_class::is_ldgsts_smem_consumer(ins)
+        }
+    };
+    let ldgsts_consumers = |c: &crate::cfg_flow::Cfg, setters: &[usize]| -> (Vec<usize>, Vec<usize>) {
+        let mut waiters: Vec<usize> = Vec::new();
+        let mut live_on = vec![false; n];
+        for &s in setters {
+            live_on[s] = true;
+        }
+        let Some(&last) = setters.iter().max() else {
+            return (waiters, Vec::new());
+        };
+        let settles = guarded_reader_settles();
+        let mut seen = vec![false; n];
+        let mut work: Vec<usize> = c.succ[last].clone();
+        while let Some(j) = work.pop() {
+            if setters.contains(&j) || seen[j] {
+                continue;
+            }
+            seen[j] = true;
+            live_on[j] = true;
+            if is_ldgsts_waiter(&insns[j]) {
+                if !waiters.contains(&j) {
+                    waiters.push(j);
+                }
+                if !guarded[j] || settles {
+                    continue;
+                }
+            }
+            work.extend(c.succ[j].iter().copied());
+        }
+        waiters.sort_unstable();
+        let on: Vec<usize> = (0..n).filter(|&k| live_on[k]).collect();
+        (waiters, on)
+    };
+
     // ---- RAW: variable-latency producers (loads batched, MMA excluded) ----
     let mut i = 0usize;
     while i < n {
         let op = insns[i].opcode.as_str();
+        // Direct async global->shared copy (`LDGSTS` without `LDGDEPBAR` / `ARRIVES.LDGSTSBAR`):
+        // writes SMEM (no GPR destination), so `dest_regs` is empty. Batch consecutive `LDGSTS`
+        // onto one counting write barrier (`W<bar>`) and wait at the first reachable SMEM reader
+        // (`LDS`/`LDSM`/`LD`/`ATOMS`) or CTA/warp sync (`BAR`/`SYNCS`/`MEMBAR`/`WARPSYNC`/`FENCE`).
+        if op == "LDGSTS" && !copy_group && !crate::sync_class::never_executes(&insns[i]) && can_wb[i] && !insns[i].hand_sched {
+            let mut group = vec![i];
+            let mut j = i + 1;
+            while j < n {
+                let opj = insns[j].opcode.as_str();
+                if is_control_flow(opj) || is_ldgsts_waiter(&insns[j]) {
+                    break;
+                }
+                if opj == "LDGSTS" {
+                    if !crate::sync_class::never_executes(&insns[j]) && can_wb[j] && !insns[j].hand_sched {
+                        group.push(j);
+                    }
+                } else if insn_needs_write_bar(&insns[j], table, true) && !is_warp_mma(opj) && can_wb[j] && !insns[j].hand_sched {
+                    break;
+                }
+                j += 1;
+            }
+            let last = *group.last().unwrap();
+            let c = cfg.as_ref().or(ldgsts_cfg.as_ref()).expect("CFG built when direct LDGSTS present");
+            let (waiters, on) = ldgsts_consumers(c, &group);
+            if !waiters.is_empty() {
+                let settles = guarded_reader_settles();
+                let stops: Vec<usize> = waiters.iter().copied().filter(|&w| settles || !guarded[w]).collect();
+                for &g in &group {
+                    raw_stop[g] = stops.clone();
+                }
+                uses.push(BarUse {
+                    setters: group,
+                    waiters,
+                    is_rb: false,
+                    segs: crate::cfg_flow::runs(&on),
+                });
+                pin_of.push(None);
+            }
+            i = last + 1;
+            continue;
+        }
         // EXPERIMENT (CUBIT_MMA_WB): also scoreboard the MMA so its loop-carried accumulator
         // writeback is deterministic (consumers wait it) instead of distance/phasing-based.
         let mma_wb = std::env::var("CUBIT_MMA_WB").is_ok();
@@ -5586,6 +5678,20 @@ fn reallocate_barriers_in(
         if !insn_needs_write_bar(&insns[i], table, true) { continue; }
         let gd = writes[i].clone();
         if gd.is_empty() {
+            if insns[i].opcode == "LDGSTS" && !copy_group && !crate::sync_class::never_executes(&insns[i]) {
+                let c = cfg.as_ref().or(ldgsts_cfg.as_ref()).expect("CFG built when direct LDGSTS present");
+                let (waiters, on) = ldgsts_consumers(c, &[i]);
+                let auto_waiters: Vec<usize> = waiters.into_iter().filter(|&w| !insns[w].hand_sched).collect();
+                if !auto_waiters.is_empty() {
+                    uses.push(BarUse {
+                        setters: vec![i],
+                        waiters: auto_waiters,
+                        is_rb: false,
+                        segs: crate::cfg_flow::runs(&on),
+                    });
+                    pin_of.push(Some(b));
+                }
+            }
             continue;
         }
         let (waiters, live_on) = match &cfg {
@@ -6362,24 +6468,73 @@ fn reallocate_barriers_in(
                     written_for.push(crate::wait_drained::Written { word: w, sb: b, setters: use_.setters.clone() });
                 }
             } else {
-                // The dependent instruction can't encode a wait (e.g. IADD3+RZ). Place the
-                // wait on the LATEST waitable instruction strictly between the producer and
-                // the dependent — that still drains the barrier before the dependent runs
-                // (over-waits, but correct). Never push it before the producer (which sets the
-                // barrier) — that wait would target a stale/previous use of the scoreboard.
+                // The dependent instruction can't encode a wait (e.g. IADD3+RZ or BAR without
+                // CUBIT_SYNC_CLASSES). Place the wait on the LATEST waitable instruction strictly
+                // between the producer and the dependent — that still drains the barrier before
+                // the dependent runs (over-waits, but correct). Never push it before the producer
+                // (which sets the barrier) — that wait would target a stale/previous use of the
+                // scoreboard.
+                //
+                // When the waiter is reached over a non-fallthrough CFG edge (e.g. `BRA L_BAR`
+                // jumping over another warp role's block to `L_BAR: BAR.SYNC`), walking `w - 1`
+                // in text order would park the wait on the WRONG branch! Walk CFG predecessors
+                // inside `use_.segs` instead so every incoming path carrying the in-flight barrier
+                // gets its wait right before reaching `w`.
                 let lb = use_.setters.iter().copied().filter(|&s| s < w).max().unwrap_or(earliest_setter);
                 let mut placed = false;
-                let mut k = w;
-                while k > lb + 1 { k -= 1; if can_wait[k] { inject_wait[k] |= 1 << b; placed = true; break; } }
-                if placed {
-                    // CUBIT_WAIT_DRAINED: the parked bit is written for this use like any other --
-                    // the word that carries it may be a waiter of another use on the same
-                    // scoreboard, and the rule judges a bit by every use it was written for
-                    if drained.is_some() {
-                        written_for.push(crate::wait_drained::Written { word: k, sb: b, setters: use_.setters.clone() });
+                if let Some(c) = cfg.as_ref().or(ldgsts_cfg.as_ref()) {
+                    let in_segs = |x: usize| use_.segs.iter().any(|&(a, e)| a <= x && x <= e);
+                    let live_preds: Vec<usize> = c.pred[w]
+                        .iter()
+                        .copied()
+                        .filter(|&p| in_segs(p) && !use_.setters.contains(&p))
+                        .collect();
+                    let non_fallthrough = !live_preds.is_empty()
+                        && (live_preds.len() > 1 || !live_preds.contains(&w.saturating_sub(1)) || insns[w].opcode == "BAR");
+                    if non_fallthrough {
+                        let mut parked_any = false;
+                        let mut visited = vec![false; n];
+                        let mut stack = live_preds;
+                        while let Some(p) = stack.pop() {
+                            if visited[p] || use_.setters.contains(&p) {
+                                continue;
+                            }
+                            visited[p] = true;
+                            if can_wait[p] {
+                                inject_wait[p] |= 1 << b;
+                                parked_any = true;
+                                if drained.is_some() {
+                                    written_for.push(crate::wait_drained::Written { word: p, sb: b, setters: use_.setters.clone() });
+                                }
+                                if !quiet && std::env::var("CUBIT_DUMP_USES").is_ok() {
+                                    eprintln!("PARKED b={b} {} waiter={w} on={p} setters={:?}", if use_.is_rb { "rb" } else { "wb" }, use_.setters);
+                                }
+                            } else {
+                                for &q in &c.pred[p] {
+                                    if in_segs(q) && !use_.setters.contains(&q) && !visited[q] {
+                                        stack.push(q);
+                                    }
+                                }
+                            }
+                        }
+                        if parked_any {
+                            placed = true;
+                        }
                     }
-                    if !quiet && std::env::var("CUBIT_DUMP_USES").is_ok() {
-                        eprintln!("PARKED b={b} {} waiter={w} on={k} setters={:?}", if use_.is_rb { "rb" } else { "wb" }, use_.setters);
+                }
+                if !placed {
+                    let mut k = w;
+                    while k > lb + 1 { k -= 1; if can_wait[k] { inject_wait[k] |= 1 << b; placed = true; break; } }
+                    if placed {
+                        // CUBIT_WAIT_DRAINED: the parked bit is written for this use like any other --
+                        // the word that carries it may be a waiter of another use on the same
+                        // scoreboard, and the rule judges a bit by every use it was written for
+                        if drained.is_some() {
+                            written_for.push(crate::wait_drained::Written { word: k, sb: b, setters: use_.setters.clone() });
+                        }
+                        if !quiet && std::env::var("CUBIT_DUMP_USES").is_ok() {
+                            eprintln!("PARKED b={b} {} waiter={w} on={k} setters={:?}", if use_.is_rb { "rb" } else { "wb" }, use_.setters);
+                        }
                     }
                 }
                 if !placed {

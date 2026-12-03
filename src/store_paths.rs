@@ -393,7 +393,10 @@ pub fn unwaited_store_overwrites(insns: &[Instruction], bare_too: bool) -> Vec<S
         if read_bar.is_none() && !bare_too {
             continue;
         }
-        let barriers = read_bar.map_or(0, |b| 1u8 << b);
+        let mut barriers = read_bar.map_or(0, |b| 1u8 << b);
+        if is_copy && ins.ctrl.write_bar < sp::NUM_BARRIERS as u8 {
+            barriers |= 1u8 << ins.ctrl.write_bar;
+        }
         let (addr, data) = if is_copy {
             let (global, shared) = copy_addr_gprs(ins);
             (global.into_iter().chain(shared).collect(), Vec::new())

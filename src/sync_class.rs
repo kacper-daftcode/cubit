@@ -881,6 +881,37 @@ pub fn commits_group(insn: &Instruction) -> bool {
     matches!(insn.opcode.as_str(), "LDGDEPBAR" | "UTMACMDFLUSH")
 }
 
+/// True when the kernel uses the async copy-group / mbarrier protocol for `LDGSTS`
+/// (`LDGDEPBAR` -> `DEPBAR.LE SB0`, or `ARRIVES.LDGSTSBAR` -> `SYNCS.PHASECHK`).
+/// When false, `LDGSTS` carries a direct hardware write barrier (`W<bar>`) waited by the
+/// first reachable shared-memory consumer or CTA/warp synchronization barrier.
+pub fn uses_copy_group(insns: &[Instruction]) -> bool {
+    insns.iter().any(|x| {
+        x.opcode == "LDGDEPBAR" || (x.opcode == "ARRIVES" && has(x, "LDGSTSBAR"))
+    })
+}
+
+/// Shared-memory readers and CTA/warp synchronization words that consume or publish the
+/// shared-memory data written asynchronously by a direct-barrier `LDGSTS`.
+/// `STS`/`STSM`/`STG`/`LDG`/`LDGSTS` are deliberately excluded so async copies overlap
+/// with disjoint shared stores and back-to-back copies batch onto one counting scoreboard.
+pub fn is_ldgsts_smem_consumer(insn: &Instruction) -> bool {
+    if never_executes(insn) {
+        return false;
+    }
+    matches!(
+        insn.opcode.as_str(),
+        "LDS" | "LDSM" | "LD" | "ATOMS" | "ATOM"
+            | "BAR" | "BARRIER" | "SYNCS" | "MEMBAR" | "WARPSYNC" | "FENCE"
+    )
+}
+
+/// CTA barrier instructions that must not execute while a direct-write-barrier `LDGSTS`
+/// is still in flight on the reaching path (`sb_flow` verification).
+pub fn is_ldgsts_sync_barrier(insn: &Instruction) -> bool {
+    !never_executes(insn) && matches!(insn.opcode.as_str(), "BAR" | "BARRIER")
+}
+
 /// `BAR.SYNC` (and the other `BAR` forms) drain the mbarrier tokens: ptxas waits the init's /
 /// `SYNCS.CCTL.IVALL`'s barrier on the `__syncthreads` behind it.
 pub fn token_reads(insn: &Instruction) -> Vec<u16> {
