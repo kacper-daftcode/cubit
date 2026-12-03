@@ -4,6 +4,17 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-03 (engine unit E1/X3a: F2FP E2M1 selectors beside `.reuse` and `F16.E2M1.UNPACK_B`)
+
+- `op_f2fp_ra_sel` accepts one E2M1 source byte selector (`B0..B3`) and one `.reuse` flag in either order;
+  an omitted selector remains `B0`, and repeated or unknown suffixes are refused (`src/encoder.rs`). SM103a
+  and SM100a gain the measured `F16.E2M1.UNPACK_B` row from blackwell-isa `007545b5`; its F16-before-E2M1
+  print order follows the row type and the `F2FP_R_R` key (`src/printer.rs`).
+- `tests/hidden_b300_f2fp_bf16_e2m1_reuse_selector.rs` (188 production words, 4,534 controlled positives per
+  target), `tests/hidden_b300_f2fp_f16_e2m1_unpackb.rs` (264 production, 2,524 positives per target), and
+  `tests/f2fp_e2m1_selector_sm120.rs` (sm_120 production shapes, `.reuse` ordering, and suffix refusals).
+  CPU/SASS evidence only; no GPU or silicon claim (`docs/KNOWN_ISSUES.md` A71).
+
 ## Unreleased — 2026-11-20 (`CUBIT_SB_NEAR=1`, opt-in with `CUBIT_WAIT_POLICY=1`: in a loop that holds a copy word, a near result and the read barrier of a copy word stand alone on their scoreboards)
 
 - **The result of a constant load or of a register read whose scoreboard a near word waits for another use takes
