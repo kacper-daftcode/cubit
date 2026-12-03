@@ -90,6 +90,15 @@ WRITTEN_CELLS = [
                 "IADD.64 and the result into MOV not right at 1 .. 5, right from 6; a write barrier on the "
                 "word and a wait on its reader change no count -- the cell is the floor itself, without a "
                 "margin"},
+    {"producer": "ISETP", "consumer": "LDGSTS", "role": "p", "L": 13,
+     "basis": "silicon law: LDGSTS trailing predicate operand is read at the guard stage (13), not pred_operand (6)",
+     "silicon": "floor 13 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
+                "400-W limit, 13 | 13 | 13, six occupancies: <13 >= 99.22% not-good, >=13 100.00% good, stale "
+                "control 100.00% not-good)"},
+    {"producer": "LOP3", "consumer": "LDGSTS", "role": "p", "L": 13,
+     "basis": "silicon law: LDGSTS trailing predicate operand is read at the guard stage (13), not pred_operand (6)",
+     "silicon": "floor 13 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
+                "400-W limit, 13 | 13 | 13, six occupancies: 100.00% cliff 12->13, stale control 100.00% not-good)"},
 ]
 # cells on a measured floor: ptxas's census MINIMUM of a pair that the dense-cell rule leaves to a default (fewer than MIN_AT
 # pairs at the minimum) or clamps (a minimum below 4), where a probe measured the pair's floor at or below that minimum on

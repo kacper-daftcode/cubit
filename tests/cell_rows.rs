@@ -269,6 +269,9 @@ fn a_row_that_raises_or_undercuts_what_is_measured_is_refused_by_name() {
     refused(r#""kind":"trial","producer":"MOV","consumer":"IADD","role":"r1","L":7"#, "not below today's 6");
     // a cell of the table that carries a silicon note
     refused(r#""kind":"trial","producer":"MOV","consumer":"IADD3","role":"r1","L":4"#, "silicon note");
+    refused(r#""kind":"trial","producer":"ISETP","consumer":"LDGSTS","role":"p","L":12"#, "silicon note");
+    refused(r#""kind":"trial","producer":"LOP3","consumer":"LDGSTS","role":"p","L":12"#, "silicon note");
+    refused(r#""kind":"trial","producer":"PRMT","consumer":"LOP3","role":"r1","L":3"#, "silicon note");
     // a producer form's own number
     refused(r#""kind":"trial","producer":"CS2UR","consumer":"IMAD","role":"r1","L":5"#, "producer form");
     // the row's own floor: a law the table does not hold

@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-03 (SM120 dependency soundness fix: `LDGSTS` trailing predicate latency = 13 guard stage)
+
+- **Raise `LDGSTS` trailing predicate operand (`role == "p"`) from 6 to 13 cycles** (`tables/dep_latency_sm120.json`, `tools/stallfloor/gen_dep_latency.py`, `src/dep_stall.rs`, `tests/ldgsts_pred_latency.rs`, `docs/KNOWN_ISSUES.md` A76):
+  three-column silicon measurement across Server Edition, Workstation Edition uncapped, and Workstation Edition at 400 W cap proved a razor-sharp `12 -> 13` cliff for both `LOP3.LUT P2 -> LDGSTS ..., P2` (100.00% not-good below 13) and `ISETP P2 -> LDGSTS ..., P2` (>= 99.22% not-good below 13). Previously `tables/dep_latency_sm120.json` carried no `(producer, LDGSTS, p)` cells and `dep_stall` priced `role == "p"` with `defaults.pred_operand` (6), 7 cycles below silicon law. Both cells now stand at `L = 13` with silicon notes, `PRMT -> LOP3 r1 = 4` carries its three-column floor note, and `DepLatTable::latency_at` / `class_number` default any uncelled `(producer, LDGSTS, p)` to `defaults.guard` (13). Non-`LDGSTS` predicate operands and the default path without `CUBIT_SCHED2_LAT` stay byte for byte unchanged.
+
 ## Unreleased — 2026-12-03 (`CUBIT_YIELD_HOLD=<n>n:nodiv`: skip non-tensor loops whose exclusive body holds `BRA.DIV`)
 
 - **Divergent-loop filter for `CUBIT_YIELD_HOLD`** (`src/scheduling_pass.rs`, `src/main.rs`, `tests/yield_hold.rs`, `docs/KNOWN_ISSUES.md` A75):
