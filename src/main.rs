@@ -5947,16 +5947,34 @@ fn cmd_asm_directive_format(
             }
         }
 
-        // CUBIT_TENSOR_YIELD=holds: in the text range of a tensor loop a datapath word that holds (a stall
-        // of 3 ..= 11 without the flag) takes the yield flag (`tensor_yield`). No stall, wait or barrier
-        // moves and no flag is taken off; behind the clause above (its words stand outside the tensor
-        // loops), in front of the OPEX law.
-        if cubit::tensor_yield::request().map_err(anyhow::Error::msg)? && !fully_frozen {
-            // the place of an exception to the clause: the words that keep their flag as it stands
-            let keep: Vec<bool> = Vec::new();
-            let set = cubit::tensor_yield::apply(&mut insns_with_ctrl, &keep);
-            if set > 0 {
-                println!("  {}: tensor yield: {} hold(s) of the tensor loops take the yield flag (stall 3 ..= 11)", def.name, set);
+        // CUBIT_TENSOR_YIELD=holds | hmma:
+        // - `holds`: in the text range of a tensor loop a datapath word that holds (a stall of
+        //   3 ..= 11 without the flag) takes the yield flag (`tensor_yield::apply`).
+        // - `hmma`: SM120 warp-specialized mode — warp tensor words at stall 1 ..= 11 (not
+        //   immediately preceding a barrier/branch) take Y=1 while non-tensor ALU words clear Y=0
+        //   (`tensor_yield::apply_hmma`).
+        // Behind CUBIT_YIELD_HOLD, in front of the OPEX law.
+        if let Some(ty_mode) = cubit::tensor_yield::mode().map_err(anyhow::Error::msg)? {
+            if !fully_frozen {
+                // the place of an exception to the clause: the words that keep their flag as it stands
+                let keep: Vec<bool> = Vec::new();
+                match ty_mode {
+                    cubit::tensor_yield::Mode::Holds => {
+                        let set = cubit::tensor_yield::apply(&mut insns_with_ctrl, &keep);
+                        if set > 0 {
+                            println!("  {}: tensor yield: {} hold(s) of the tensor loops take the yield flag (stall 3 ..= 11)", def.name, set);
+                        }
+                    }
+                    cubit::tensor_yield::Mode::Hmma => {
+                        let (t_set, a_clr) = cubit::tensor_yield::apply_hmma(&mut insns_with_ctrl, &keep);
+                        if t_set > 0 || a_clr > 0 {
+                            println!(
+                                "  {}: tensor yield (hmma): {} tensor word(s) take Y=1, {} ALU word(s) clear Y=0",
+                                def.name, t_set, a_clr
+                            );
+                        }
+                    }
+                }
             }
         }
 

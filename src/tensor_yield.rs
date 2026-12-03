@@ -1,5 +1,15 @@
-//! `CUBIT_TENSOR_YIELD=holds` (opt-in, honoured only together with `CUBIT_SYNC_CLASSES=1`): in a
-//! tensor loop every hold of the fixed-latency datapath yields.
+//! `CUBIT_TENSOR_YIELD=holds | hmma` (opt-in, honoured only together with `CUBIT_SYNC_CLASSES=1`):
+//!
+//! * **`holds`** — in a tensor loop every hold of the fixed-latency datapath (stall 3 ..= 11, no
+//!   barrier set/waited, not a first reader behind a wait) takes the yield flag.
+//! * **`hmma`** — SM120 warp-specialized mode (corroborated by SM120 T3 quadrant-sharing silicon
+//!   probes, `pair_8+4` and `pair_8+8` `HMMA.16816.F32 x EXL3-ALU`): warp tensor instructions
+//!   (`HMMA`, `QMMA`, `IMMA`, `DMMA`) at stall `1 ..= 11` that do NOT immediately precede a
+//!   barrier or control-flow transition take `Y=1`, while non-tensor fixed-latency ALU
+//!   instructions (excluding barrier setters and `.reuse` words) keep `Y=0`. A tensor instruction
+//!   at stall `>= 12` (reserved SM120 OPEX, e.g. stall-14 branch landing) or directly preceding a
+//!   barrier/branch keeps `Y=0`. No stall, wait, or barrier moves; hand-scheduled words and
+//!   kernels without tensor instructions are untouched.
 //!
 //! The scheduler takes the yield flag off a stall that carries a dependency (`dep_stall::apply`:
 //! a datapath word at a stall of 3 or more that binds a requirement carries none), and so does
@@ -18,26 +28,42 @@
 //! more than a hint for: a waiter one cycle behind a setter that carries the flag does not see
 //! the barrier, and the first reader behind a wait is the word the wait releases.
 //!
-//! No stall, no wait and no barrier moves and no flag is taken off: a word at a stall of 1 or 2
-//! in front of a hold keeps its flag (a card read its giving up as a cost). A word at a stall
-//! of 12 ..= 15 is never given the flag (a reserved code); the tensor words keep their own
-//! flags; a hand-scheduled word is not touched; a kernel without a tensor loop is not touched.
+//! No stall, no wait and no barrier moves and no flag is taken off under `holds`: a word at a
+//! stall of 1 or 2 in front of a hold keeps its flag (a card read its giving up as a cost). A
+//! word at a stall of 12 ..= 15 is never given the flag (a reserved code); a hand-scheduled word
+//! is not touched; a kernel without a tensor word is not touched.
 
 use crate::ir::{Instruction, Operand};
 use crate::scheduling_pass as sp;
 
-/// `CUBIT_TENSOR_YIELD` as written: `Ok(false)` when unset, empty or `0`, and when
-/// `CUBIT_SYNC_CLASSES=1` is not set (the clause is honoured only with it); `Ok(true)` for
-/// `holds`; the message of the refusal for any other value.
-pub fn request() -> Result<bool, String> {
+/// Selected `CUBIT_TENSOR_YIELD` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// `CUBIT_TENSOR_YIELD=holds`: fixed-latency datapath holds (stall 3..=11) in tensor loops take `Y=1`.
+    Holds,
+    /// `CUBIT_TENSOR_YIELD=hmma`: warp tensor words (stall 1..=11, not immediately before a
+    /// barrier/branch transition) take `Y=1` while non-tensor fixed-latency ALU words take `Y=0`.
+    Hmma,
+}
+
+/// `CUBIT_TENSOR_YIELD` as written: `Ok(None)` when unset, empty or `0`, and when
+/// `CUBIT_SYNC_CLASSES=1` is not set (the clause is honoured only with it); `Ok(Some(Mode))` for
+/// `holds` or `hmma`; the message of the refusal for any other value.
+pub fn mode() -> Result<Option<Mode>, String> {
     match std::env::var("CUBIT_TENSOR_YIELD") {
-        Err(_) => Ok(false),
-        Ok(v) if v.is_empty() || v == "0" => Ok(false),
-        Ok(v) if v == "holds" => Ok(crate::sync_class::enabled()),
+        Err(_) => Ok(None),
+        Ok(v) if v.is_empty() || v == "0" => Ok(None),
+        Ok(v) if v == "holds" => Ok(crate::sync_class::enabled().then_some(Mode::Holds)),
+        Ok(v) if v == "hmma" => Ok(crate::sync_class::enabled().then_some(Mode::Hmma)),
         Ok(v) => Err(format!(
-            "CUBIT_TENSOR_YIELD={v}: the only value is `holds` (in a tensor loop a datapath word that holds at a stall of 3 ..= 11 takes the yield flag); unset = the flags as the scheduler writes them"
+            "CUBIT_TENSOR_YIELD={v}: expected `holds` or `hmma` (`holds`: in a tensor loop a datapath word that holds at a stall of 3 ..= 11 takes the yield flag; `hmma`: warp tensor words at stall 1 ..= 11 not preceding a barrier/branch take Y=1 while non-tensor ALU words take Y=0); unset = the flags as the scheduler writes them"
         )),
     }
+}
+
+/// Backwards-compatible boolean query for `CUBIT_TENSOR_YIELD=holds`.
+pub fn request() -> Result<bool, String> {
+    Ok(mode()? == Some(Mode::Holds))
 }
 
 /// The scoreboards a word waits: its wait mask, and the one a `DEPBAR` drains (operand 0).
@@ -203,6 +229,93 @@ pub fn apply(insns: &mut [Instruction], keep: &[bool]) -> usize {
     h.len()
 }
 
+/// Words that end a tensor run into a synchronization or control-flow transition: the final
+/// warp tensor instruction immediately preceding one keeps `Y=0`.
+fn is_transition_word(w: &Instruction) -> bool {
+    matches!(
+        w.opcode.as_str(),
+        "BAR" | "BARRIER" | "SYNCS" | "MEMBAR" | "WARPSYNC"
+            | "BRA" | "BRX" | "BRXU" | "JMP" | "JMX" | "JMXU"
+            | "EXIT" | "RET" | "CALL" | "BSYNC" | "ENDCOLLECTIVE"
+    )
+}
+
+/// Non-tensor fixed-latency ALU words whose yield flag is cleared (`Y=0`) under
+/// `CUBIT_TENSOR_YIELD=hmma`. Excludes barrier setters (clearing `Y` changes barrier arming),
+/// `.reuse` words (SM120 requires `Y=1` with `.reuse`), tensor instructions, memory ops,
+/// control flow, and synchronization words.
+fn is_hmma_alu_word(w: &Instruction) -> bool {
+    let op = w.opcode.as_str();
+    if sp::is_warp_mma(op)
+        || sp::is_control_flow(op)
+        || sp::is_long_latency(op)
+        || sp::is_store(op)
+        || crate::sync_class::classify(w).is_some()
+        || matches!(
+            op,
+            "BAR" | "BARRIER" | "MEMBAR" | "DEPBAR" | "LDGDEPBAR" | "FENCE" | "NOP"
+                | "CCTL" | "ARRIVES" | "ERRBAR" | "CGAERRBAR"
+                | "UTMACMDFLUSH" | "UTMALDG" | "UTMASTG" | "UBLKCP" | "USETMAXREG"
+                | "WARPSYNC" | "ENDCOLLECTIVE" | "YIELD" | "NANOSLEEP"
+                | "KILL" | "BPT" | "BREAK" | "PREEXIT"
+        )
+    {
+        return false;
+    }
+    let sets = (w.ctrl.write_bar as usize) < sp::NUM_BARRIERS
+        || (w.ctrl.read_bar as usize) < sp::NUM_BARRIERS;
+    if sets {
+        return false;
+    }
+    let has_reuse = w
+        .operands
+        .iter()
+        .any(|o| matches!(o, Operand::Reg { reuse: true, .. } | Operand::UReg { reuse: true, .. }));
+    !has_reuse
+}
+
+/// `CUBIT_TENSOR_YIELD=hmma` on a finished schedule: set `Y=1` on warp tensor instructions
+/// (`HMMA`, `QMMA`, `IMMA`, `DMMA`) at stall `1 ..= 11` that do not immediately precede a
+/// barrier or control-flow transition (clearing `Y=0` on pre-transition / stall-12..15 tensor
+/// words), and clear `Y=0` on non-tensor fixed-latency ALU instructions.
+///
+/// Returns `(tensor_flags_set, alu_flags_cleared)`. Kernels without warp tensor instructions
+/// and hand-scheduled (`hand_sched`) words are not touched. No stall, wait, or barrier moves.
+pub fn apply_hmma(insns: &mut [Instruction], keep: &[bool]) -> (usize, usize) {
+    if !insns.iter().any(|w| sp::is_warp_mma(w.opcode.as_str())) {
+        return (0, 0);
+    }
+    let cfg = crate::cfg_flow::Cfg::build(insns);
+    let before_transition: Vec<bool> = (0..insns.len())
+        .map(|i| {
+            cfg.succ[i].iter().any(|&s| is_transition_word(&insns[s]))
+                || insns.get(i + 1).is_some_and(is_transition_word)
+        })
+        .collect();
+    let mut tensor_set = 0usize;
+    let mut alu_cleared = 0usize;
+    for (i, w) in insns.iter_mut().enumerate() {
+        if w.hand_sched || keep.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        if sp::is_warp_mma(w.opcode.as_str()) {
+            let safe_yield = (1..=11).contains(&w.ctrl.stall) && !before_transition[i];
+            if safe_yield {
+                if !w.ctrl.yield_flag {
+                    w.ctrl.yield_flag = true;
+                    tensor_set += 1;
+                }
+            } else if w.ctrl.yield_flag {
+                w.ctrl.yield_flag = false;
+            }
+        } else if is_hmma_alu_word(w) && w.ctrl.yield_flag {
+            w.ctrl.yield_flag = false;
+            alu_cleared += 1;
+        }
+    }
+    (tensor_set, alu_cleared)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +450,51 @@ mod tests {
         let mut k = vec![word("MOV R4, R5", 0x00, 4, false), word("IADD3 R6, PT, PT, R4, 0x40, RZ", 0x10, 5, false), word("BRA 0x0", 0x20, 5, true)];
         assert_eq!(apply(&mut k, &[]), 0);
         assert_eq!(flags(&k), [false, false, true]);
+    }
+
+    #[test]
+    fn hmma_mode_sets_yield_on_interior_tensor_and_clears_alu_and_pre_barrier_tensor() {
+        let mut k = vec![
+            word("SGXT.U32 R16, R8, 0x10", 0x00, 1, true),
+            word("IDP.4A.U8.U8 R16, R16, R6, R33", 0x10, 2, true),
+            word("HMMA.16816.F32 R24, R12, R16, R24", 0x20, 4, false),
+            word("IADD3 R20, PT, PT, R20, 0x1, RZ", 0x30, 1, true),
+            word("HMMA.16816.F32 R28, R12, R16, R28", 0x40, 4, true),
+            word("BAR.SYNC.DEFER_BLOCKING 0x0", 0x50, 6, true),
+            word("HMMA.16816.F32 R32, R12, R16, R32", 0x60, 14, true),
+            word("MOV R4, R5", 0x70, 2, true),
+        ];
+        let before = rest(&k);
+        let (t_set, a_clr) = apply_hmma(&mut k, &[]);
+        assert_eq!((t_set, a_clr), (1, 4));
+        // [0] SGXT -> false, [1] IDP -> false, [2] interior HMMA S04 -> true,
+        // [3] IADD3 -> false, [4] pre-BAR HMMA -> false, [5] BAR -> unchanged true,
+        // [6] stall-14 HMMA -> false, [7] MOV -> false.
+        assert_eq!(flags(&k), [false, false, true, false, false, true, false, false]);
+        assert_eq!(rest(&k), before, "no stall, wait, or barrier moves");
+    }
+
+    #[test]
+    fn hmma_mode_preserves_hand_scheduled_setters_reuse_and_no_tensor_kernels() {
+        let mut k = vec![
+            word("MOV R4, R5", 0x00, 1, true),
+            word("IADD3 R6, PT, PT, R4, 0x1, RZ", 0x10, 1, true),
+            word("MOV R7, R4.reuse", 0x20, 1, true),
+            word("HMMA.16816.F32 R24, R12, R16, R24", 0x30, 4, false),
+            word("HMMA.16816.F32 R28, R12, R16, R28", 0x40, 4, false),
+            word("EXIT", 0x50, 5, true),
+        ];
+        k[0].hand_sched = true;
+        k[1].ctrl.write_bar = 1; // barrier setter keeps Y
+        k[3].hand_sched = true;
+        let (t_set, a_clr) = apply_hmma(&mut k, &[]);
+        assert_eq!((t_set, a_clr), (0, 0));
+        // [0] hand_sched kept, [1] setter kept, [2] .reuse kept,
+        // [3] hand_sched HMMA kept, [4] pre-EXIT HMMA stays false, [5] EXIT kept.
+        assert_eq!(flags(&k), [true, true, true, false, false, true]);
+
+        let mut no_tensor = vec![word("MOV R4, R5", 0x00, 1, true), word("EXIT", 0x10, 5, true)];
+        assert_eq!(apply_hmma(&mut no_tensor, &[]), (0, 0));
+        assert_eq!(flags(&no_tensor), [true, true]);
     }
 }

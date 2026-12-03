@@ -282,7 +282,10 @@ fn another_value_is_refused_by_name() {
     for v in ["hold", "holds+fronts", "1"] {
         let (ok, _, log) = try_build(KERNEL, &recipe(&[("CUBIT_TENSOR_YIELD", v)]));
         assert!(!ok, "`CUBIT_TENSOR_YIELD={v}` is no value of the switch:\n{log}");
-        assert!(log.contains(&format!("CUBIT_TENSOR_YIELD={v}")) && log.contains("the only value is `holds`"), "the refusal names the value:\n{log}");
+        assert!(
+            log.contains(&format!("CUBIT_TENSOR_YIELD={v}")) && log.contains("holds") && log.contains("hmma"),
+            "the refusal names the value and valid modes:\n{log}"
+        );
     }
     // unset, empty and `0` are the schedule without the clause
     let (base, _) = build(KERNEL, &recipe(&[]));
@@ -296,7 +299,96 @@ fn another_value_is_refused_by_name() {
 fn without_the_sync_classes_the_switch_changes_nothing() {
     // the control of the default path: the variable alone, on the default scheduler
     let (base, _) = build(KERNEL, &[]);
-    let (same, log) = build(KERNEL, &[HOLDS]);
-    assert_eq!(same, base, "{HOLDS:?} without CUBIT_SYNC_CLASSES=1");
-    assert!(!log.contains("tensor yield"), "{log}");
+    for mode in [HOLDS, ("CUBIT_TENSOR_YIELD", "hmma")] {
+        let (same, log) = build(KERNEL, &[mode]);
+        assert_eq!(same, base, "{mode:?} without CUBIT_SYNC_CLASSES=1");
+        assert!(!log.contains("tensor yield"), "{log}");
+    }
+}
+
+/// EXL3-style kernel with HMMA + EXL3 ALU (`SGXT`/`SHF`/`IMAD`/`IDP`/`PRMT`/`HFMA2`) and a final
+/// HMMA before `BAR.SYNC.DEFER_BLOCKING`: under `CUBIT_TENSOR_YIELD=hmma`, interior tensor words
+/// at stall 1..=11 carry `Y=1`, final tensor words before a barrier or at stall >= 12 stay `Y=0`,
+/// and non-tensor ALU words carry `Y=0` (matching SM120 T3 silicon probe results).
+const WS_HMMA_ALU: &str = "\
+.entry tensor_yield_hmma
+    .reg R0-R47
+    .bar B0-B0
+    .param ptr out
+    LDCU.64 UR4, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    MOV R6, 0x01010101 ;
+    MOV R32, 0x1eee1eee ;
+    MOV R33, 0x6400 ;
+    MOV R35, 0xc931c931 ;
+    MOV R8, RZ ;
+    MOV R12, RZ ;
+    MOV R13, RZ ;
+    MOV R14, RZ ;
+    MOV R15, RZ ;
+    MOV R16, RZ ;
+    MOV R17, RZ ;
+    MOV R24, RZ ;
+    MOV R25, RZ ;
+    MOV R26, RZ ;
+    MOV R27, RZ ;
+    MOV R28, RZ ;
+    MOV R29, RZ ;
+    MOV R30, RZ ;
+    MOV R31, RZ ;
+    MOV R20, RZ ;
+L_loop:
+    SGXT.U32 R18, R8, 0x10 ;
+    SHF.R.U32.HI R19, RZ, 0x3, R8 ;
+    IMAD R18, R18, 0x83dcd12d, RZ ;
+    IDP.4A.U8.U8 R18, R18, R6, R33 ;
+    PRMT R22, R19, 0x5410, R18 ;
+    HFMA2 R22, R22, R32, R35 ;
+    HMMA.16816.F32 R24, R12, R16, R24 ;
+    IADD3 R8, PT, PT, R8, 0x1, RZ ;
+    IADD3 R20, PT, PT, R20, 0x1, RZ ;
+    ISETP.NE.AND P0, PT, R20, 0x4, PT ;
+    HMMA.16816.F32 R28, R12, R16, R28 ;
+    BAR.SYNC.DEFER_BLOCKING 0x0 ;
+    @P0 BRA L_loop ;
+    FADD R24, R24, R28 ;
+    STG.E desc[UR4][R2.64], R24 ;
+    EXIT ;
+.endentry
+";
+
+#[test]
+fn hmma_mode_sets_yield_on_interior_hmma_and_clears_on_alu_and_pre_barrier_hmma() {
+    let (under, log) = build(
+        WS_HMMA_ALU,
+        &recipe(&[
+            ("CUBIT_TENSOR_YIELD", "hmma"),
+            ("CUBIT_VERIFY", "1"),
+            ("CUBIT_VERIFY_TENSOR", "1"),
+        ]),
+    );
+    let hmmas: Vec<usize> = under
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.opcode() == "HMMA")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(hmmas.len(), 2, "expected 2 HMMAs:\n{under:#?}");
+    // Interior HMMA (followed by IADD3, stall <= 11): Y=1
+    let first = &under[hmmas[0]];
+    assert!(first.stall >= 1 && first.stall <= 11, "interior HMMA stall:\n{first:?}");
+    assert!(first.flag, "interior HMMA must carry Y=1 under CUBIT_TENSOR_YIELD=hmma:\n{under:#?}");
+    // Final HMMA right before BAR.SYNC.DEFER_BLOCKING: Y=0
+    let last = &under[hmmas[1]];
+    assert!(!last.flag, "HMMA immediately preceding BAR.SYNC must stay Y=0:\n{under:#?}");
+    // Every EXL3 ALU op must carry Y=0
+    for w in &under {
+        if matches!(w.opcode(), "SGXT" | "SHF" | "IMAD" | "IDP" | "PRMT" | "HFMA2" | "IADD3" | "MOV" | "FADD") && w.wb == "-" && w.rb == "-" {
+            assert!(!w.flag, "ALU `{}` must carry Y=0 under CUBIT_TENSOR_YIELD=hmma: {w:?}", w.text);
+        }
+    }
+    assert!(
+        log.contains("CUBIT_VERIFY_TENSOR: 0 source register(s) of a tensor instruction rewritten by a fixed-latency word closer than 8 issue cycles behind it, 0 branch(es) closer than 14"),
+        "tensor laws must pass:\n{log}"
+    );
 }
