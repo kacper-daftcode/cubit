@@ -4,6 +4,33 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-03 (`CUBIT_CELL_ROWS=<file>`, opt-in with `CUBIT_SCHED2_LAT`: rows that price requirements of the dependency-latency table for one assembly — a `law` row on probe digests the assembly reads, a `trial` row by name; the table file does not change)
+
+- **A row of the file is a cell for the build that reads it.** `producer`, `consumer`, `role`, `L` as in
+  `tables/dep_latency_sm120.json`: the row prices a requirement in the role it names, a role `<r>h` without a cell
+  of its own by the row of `<r>`, and the role the scan cannot resolve (`*`) by the largest number the pair then
+  holds — what a table with that cell does (`tests/cell_rows.rs` holds the two builds byte for byte). The table
+  file is not touched; without the variable no line of the path runs and every product is what it was.
+- **A row acts on the forms it names.** `consumer_forms` and `producer_forms` list the words a row was read at,
+  each as the opcode with its modifiers and the kinds of its sources (`IADD.64 R,R`, `IADD.64 R,imm`, `MOV RZ`).
+  A requirement whose consumer is of another form keeps today's number. One whose producer alone is of another
+  form keeps it too, unless `CUBIT_CELL_ROWS_HIS=<file>` — the read-only dump `CUBIT_DEP_CELLS` of the vendor's
+  own text of the kernel — shows the same requirement at the same two words at the row's `L` or nearer.
+- **A row only lowers, and never below what is measured.** Refused by name, the assembly fails: a row at or above
+  today's number, a row on a cell that carries a silicon note, a row below the number of a producer form, a row
+  below its own `floor` (a law the table does not hold), a key twice, an unknown kind, role or field. A `law` row
+  names its probe digests (`evidence`: file, sha256, request) and the assembly reads them — the request with the
+  row's own key, complete, a binding floor at or below `L`, a wrong rung below the floor in every condition, a
+  stale control where the digest holds one, and three runs: the Server Edition card, the Workstation Edition card
+  at a fast clock and under its power cap. A `trial` row carries none; the assembly names the trial rows and says
+  that the build is no law.
+- **The assembly prints what the file did.** One line a row (today's number and the row's, the requirements it
+  prices by the consumer's form), one line a requirement whose need a row changed and that stands nearer than its
+  old need — the two words, the class, the need before and behind, every word between them whose stall moved with
+  its stall before | behind, and whether the row stands there on its forms or on the vendor's distance — and the
+  totals. "Before" is measured: the table path runs once more on a copy of the same words with the table without
+  the rows. `src/cell_rows.rs`; `docs/KNOWN_ISSUES.md` A73.
+
 ## Unreleased — 2026-12-03 (engine unit E2/L1a: FP32x2 source shapes of `FADD2` / `FMUL2` / `FFMA2`)
 
 - On SM100a and SM103a (gated on `is_sm103a_encoding_family`; SM120 and SM121a tables and print/encode

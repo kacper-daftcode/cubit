@@ -4693,6 +4693,18 @@ fn cmd_asm_directive_format(
         } else {
             None
         };
+        // CUBIT_CELL_ROWS=<file> (opt-in, with CUBIT_SCHED2 + CUBIT_SCHED2_LAT): the rows of the file price
+        // requirements of the table for this assembly as cells of the table would, where the forms a row
+        // names hold the two words (`cell_rows`); the table file is not touched. The table without the
+        // rows is kept for the report: what every word carries without the file.
+        let mut cell_rows_plain: Option<cubit::dep_stall::DepLatTable> = None;
+        if let Some(path) = cubit::cell_rows::request() {
+            let Some(plain) = dep_table.take() else {
+                anyhow::bail!("CUBIT_CELL_ROWS needs CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>: a row prices a requirement of the legaliser's table");
+            };
+            dep_table = Some(cubit::cell_rows::load(plain.clone(), &path)?);
+            cell_rows_plain = Some(plain);
+        }
         // CUBIT_SCHED2_MEMSTALL=table (opt-in, with CUBIT_SCHED2 + CUBIT_SCHED2_LAT): schedule() wrote
         // neither of its own margins behind a memory word (4 on every load and store, 10 on a
         // "loop-carried" load); the table's rows hold the memory words apart, on every path, in the
@@ -4741,6 +4753,10 @@ fn cmd_asm_directive_format(
         // uniform-datapath reader (`sync_class::hold_operands`, further down).
         let mem_table = cubit::scheduling_pass::mem_stall_from_table();
         if let Some(dt) = dep_table.as_mut() {
+            dt.landing_rows = mem_table;
+        }
+        if let Some(dt) = cell_rows_plain.as_mut() {
+            // CUBIT_CELL_ROWS: the table without the rows is the same table in everything else
             dt.landing_rows = mem_table;
         }
         if lower_stalls && !mem_table {
@@ -5689,6 +5705,8 @@ fn cmd_asm_directive_format(
                 }
             }
             if let Some(dt) = &dep_table {
+                // CUBIT_CELL_ROWS: the words as they stand in front of the table path, for the report's own run
+                let cell_rows_before = cell_rows_plain.as_ref().map(|_| insns_with_ctrl.clone());
                 // CUBIT_DUMP_STALL=1 (a look): the stalls in front of the pacing, and in front of the legaliser below
                 let dump_unpaced = std::env::var("CUBIT_DUMP_STALL").is_ok().then(|| cubit::stall_lower::snapshot(&insns_with_ctrl));
                 // CUBIT_SCHED2_PACE=tensor: the floor of the paced unit, in front of the legaliser and of
@@ -5754,6 +5772,13 @@ fn cmd_asm_directive_format(
                             None => String::new(),
                         }
                     );
+                }
+                // CUBIT_CELL_ROWS: the file, its rows, every requirement a row changed with the stall of the
+                // words between the two before | behind, and the totals against the assembly without the file
+                if let (Some(plain), Some(mut shadow)) = (&cell_rows_plain, cell_rows_before) {
+                    for line in cubit::cell_rows::report(&def.name, &mut shadow, &insns_with_ctrl, plain, dt, table, (pace_unit, lower_stalls))? {
+                        println!("{line}");
+                    }
                 }
             }
             // CUBIT_SCHED2: the model charges a stall where a consumer needs it, so a producer or a

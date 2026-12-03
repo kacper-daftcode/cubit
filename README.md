@@ -189,6 +189,22 @@ copy word keeps its bit and no longer waits the copy word's operand read, and th
 arming distance between the two — the vendor's practice at such words, measured at one warp an SM on one card
 model, no further. The switch needs neither `CUBIT_LOAD_TOP` nor `CUBIT_SB_APART`; a build under it is a
 candidate only after its own text has been read on both card models (opt-in, KNOWN_ISSUES A70).
+`CUBIT_CELL_ROWS=<file>` (with `CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>`): rows that price requirements of the
+dependency-latency table for one assembly, below a default or a census cell, without changing the table. A row is
+a cell for the build that reads it — the role it names, `<r>h` by the row of `<r>`, the unresolved role `*` by the
+largest number the pair then holds — where the forms it names hold the two words (`consumer_forms` |
+`producer_forms`: the opcode with its modifiers and the kinds of its sources, `IADD.64 R,R`). A requirement outside
+them keeps today's number, unless the producer alone is of another form and the vendor's own text of the kernel
+(`CUBIT_CELL_ROWS_HIS=<file>`: the read-only dump `CUBIT_DEP_CELLS` of that text) holds the same requirement at
+the same two words at the row's number or nearer. A row only lowers and never undercuts what is measured — refused
+by name: a row at or above today's number, on a cell with a silicon note, below a producer form, below its own
+`floor`. A `law` row names the probe digests it stands on and the assembly reads them: the request with the row's
+key, a binding floor at or below the row's number, a wrong rung below it in every condition, a stale control where
+the digest holds one — on the Server Edition card, on the Workstation Edition card at a fast clock and under its
+power cap. A `trial` row carries none, and the assembly says that the build is no law. The assembly prints every
+requirement a row changed with the stall of the words between the two before | behind (the table path runs once
+more on a copy with the table without the rows) and the totals. Without the variable nothing moves (opt-in,
+KNOWN_ISSUES A73).
 `CUBIT_DUMP_COLOUR=1` prints the colouring of the scoreboards use by use (stderr, a look).
 `CUBIT_DUMP_STALL=1` (with `CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>`) prints why every stall field has the value it
 has, one `STALL` line a word (stderr, a look; no byte changes): the requirement that is met exactly through the

@@ -22,6 +22,7 @@
 #![allow(clippy::needless_range_loop)]
 #![allow(clippy::collapsible_match)]
 
+pub mod cell_rows;
 pub mod cfg_flow;
 pub mod ctrl_class;
 pub mod decoder;

@@ -52,6 +52,10 @@ struct CellJson {
     role: String,
     #[serde(rename = "L")]
     l: u8,
+    /// The cell's silicon note, where a probe measured the pair (kept for `cell_rows`: a row of
+    /// `CUBIT_CELL_ROWS` never undercuts such a cell; nothing else reads it).
+    #[serde(default)]
+    silicon: Option<String>,
 }
 
 /// The upper register of a multi-register result, priced apart for the producers named here: the
@@ -194,6 +198,11 @@ pub struct DepLatTable {
     /// distances by accident, and without the margins nothing else does. `false` everywhere
     /// else -- the default path.
     pub landing_rows: bool,
+    /// The cells of `cells` that carry a silicon note (`cell_rows`: what a row never undercuts).
+    measured: HashSet<(String, String, String)>,
+    /// The rows of `CUBIT_CELL_ROWS` (`cell_rows`); `None` without the variable -- the default
+    /// path, on which `latency` asks nothing of them.
+    rows: Option<std::sync::Arc<crate::cell_rows::Rows>>,
 }
 
 /// The bundled sm_120 table (ptxas census + silicon floors; see its `provenance`).
@@ -204,7 +213,11 @@ impl DepLatTable {
         let j: TableJson = serde_json::from_str(text)?;
         let mut cells = HashMap::new();
         let mut any_role: HashMap<(String, String), u8> = HashMap::new();
+        let mut measured = HashSet::new();
         for c in &j.cells {
+            if c.silicon.is_some() {
+                measured.insert((c.producer.clone(), c.consumer.clone(), c.role.clone()));
+            }
             cells.insert((c.producer.clone(), c.consumer.clone(), c.role.clone()), c.l);
             let e = any_role.entry((c.producer.clone(), c.consumer.clone())).or_insert(0);
             *e = (*e).max(c.l);
@@ -231,6 +244,8 @@ impl DepLatTable {
             resource_pairs: HashMap::new(),
             edition_holds: Vec::new(),
             landing_rows: false,
+            measured,
+            rows: None,
         })
     }
 
@@ -255,6 +270,8 @@ impl DepLatTable {
             resource_pairs: HashMap::new(),
             edition_holds: Vec::new(),
             landing_rows: false,
+            measured: HashSet::new(),
+            rows: None,
         }
     }
 
@@ -293,6 +310,8 @@ impl DepLatTable {
             resource_pairs: HashMap::new(),
             edition_holds: Vec::new(),
             landing_rows: false,
+            measured: HashSet::new(),
+            rows: None,
         }
     }
 
@@ -355,10 +374,83 @@ impl DepLatTable {
     /// What the read-only checks print for the table: its `arch`, and behind it the edition
     /// when one is applied (never for the default table: that text does not change).
     pub fn label(&self) -> String {
-        match &self.edition {
+        let base = match &self.edition {
             None => self.arch.clone(),
             Some((name, n)) => format!("{} edition {name} ({n} entries)", self.arch),
+        };
+        match &self.rows {
+            None => base,
+            Some(r) => format!("{base} + cell rows {} ({} rows)", r.name, r.rows.len()),
         }
+    }
+
+    /// The rows of `CUBIT_CELL_ROWS` this table carries (`None` without the variable).
+    pub fn rows(&self) -> Option<&crate::cell_rows::Rows> {
+        self.rows.as_deref()
+    }
+
+    /// `cell_rows::load`: the table takes the rows of a file it has accepted.
+    pub(crate) fn set_rows(&mut self, rows: crate::cell_rows::Rows) {
+        self.rows = Some(std::sync::Arc::new(rows));
+    }
+
+    /// Today's number of a class as `latency` reads it for one role: the cell | for `<r>h` the cell
+    /// of `<r>` | for `*` the largest cell of the pair | the default by the role's kind.
+    pub(crate) fn class_number(&self, producer: &str, consumer: &str, role: &str) -> u8 {
+        let key = |r: &str| (producer.to_string(), consumer.to_string(), r.to_string());
+        if let Some(l) = self.cells.get(&key(role)) {
+            *l
+        } else if let Some(l) = role.strip_suffix('h').and_then(|r| self.cells.get(&key(r))) {
+            *l
+        } else if let Some(l) = self.any_role.get(&(producer.to_string(), consumer.to_string())).filter(|_| role == "*") {
+            *l
+        } else if self.is_mma_class(consumer) {
+            self.defaults.mma_input
+        } else if role == "g" || role == "gc" {
+            self.defaults.guard
+        } else if role == "p" {
+            self.defaults.pred_operand
+        } else if role.starts_with('u') {
+            self.defaults.uniform
+        } else {
+            self.defaults.data
+        }
+    }
+
+    /// The cells of one pair (role, number), and whether each carries a silicon note.
+    pub(crate) fn pair_cells(&self, producer: &str, consumer: &str) -> Vec<(String, u8, bool)> {
+        let mut out: Vec<(String, u8, bool)> = self
+            .cells
+            .iter()
+            .filter(|((p, c, _), _)| p == producer && c == consumer)
+            .map(|(k, l)| (k.2.clone(), *l, self.measured.contains(k)))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The number a producer form of the table holds for a reader in this role (`None`: no form
+    /// names the producer, or the reader is one of the form's exceptions).
+    pub(crate) fn form_number(&self, producer: &str, consumer: &str, role: &str) -> Option<u8> {
+        let plain = role.strip_suffix('h').unwrap_or(role);
+        self.producer_forms
+            .iter()
+            .filter(|f| f.producer == producer && !f.except.iter().any(|e| e.consumer == consumer && e.role == plain))
+            .map(|f| f.l)
+            .max()
+    }
+
+    /// A tensor class of the table: its results are priced by the tensor rows, never by a cell.
+    pub(crate) fn names_tensor_class(&self, class: &str) -> bool {
+        self.is_mma_class(class)
+    }
+
+    /// `CUBIT_CELL_ROWS`: what the rows say for one role of one requirement, in front of the cells.
+    /// Without the variable there are no rows and nothing is asked.
+    fn row_price(&self, pc: &str, cc: &str, role: &str, prod: &Instruction, cons: &Instruction, at: Option<(usize, usize)>) -> Option<u8> {
+        let rows = self.rows.as_ref()?;
+        let own = self.cells.contains_key(&(pc.to_string(), cc.to_string(), role.to_string()));
+        rows.price(pc, cc, role, own, (prod, cons), at)
     }
 
     /// Today's number of one pair cell (`cells`; not the `result_high` cells).
@@ -420,7 +512,14 @@ impl DepLatTable {
     }
 
     /// Latency of one dependency edge; `defaulted` = no cell names the pair.
+    #[cfg(test)]
     fn latency(&self, prod: &Instruction, cons: &Instruction, key: u16) -> (u8, bool) {
+        self.latency_at(prod, cons, key, None)
+    }
+
+    /// `latency` where the caller knows the two words' places in the kernel (`at`: producer, consumer) --
+    /// `cell_rows` reads the vendor's own distance at the same two words there; nothing else does.
+    fn latency_at(&self, prod: &Instruction, cons: &Instruction, key: u16, at: Option<(usize, usize)>) -> (u8, bool) {
         let pc = dep_class(prod);
         let cc = dep_class(cons);
         let cons_mma = self.is_mma_class(&cc);
@@ -455,7 +554,10 @@ impl DepLatTable {
             // ptxas schedules its high half from 3.
             let low = role.strip_suffix('h').map(|r| (pc.clone(), cc.clone(), r.to_string()));
             let mut role_defaulted = false;
-            let mut l = if let Some(l) = self.cells.get(&(pc.clone(), cc.clone(), role.clone())) {
+            let mut l = if let Some(l) = self.row_price(&pc, &cc, role, prod, cons, at) {
+                // CUBIT_CELL_ROWS: a row of the file prices the requirement as a cell would
+                l
+            } else if let Some(l) = self.cells.get(&(pc.clone(), cc.clone(), role.clone())) {
                 *l
             } else if let Some(l) = low.as_ref().and_then(|k| self.cells.get(k)) {
                 *l
@@ -1046,7 +1148,7 @@ pub(crate) fn needs_of(
             continue;
         }
         if sem[c].uses.contains(&key) {
-            let (l, dflt) = t.latency(prod, cons, key);
+            let (l, dflt) = t.latency_at(prod, cons, key, Some((d, c)));
             if l == 0 {
                 continue;
             }
