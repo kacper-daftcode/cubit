@@ -96,6 +96,10 @@ and its r33 form as cubit schedules them, not ptxas's practice (opt-in, KNOWN_IS
 tensor word, where the rule's whole gain stands: the schedule under `2n` reads fc1 0.287 ± 0.011 % below ptxas's own
 build of the served FC1 at 4 096 rows (both load orders; one card model, free of its power limit; opt-in,
 KNOWN_ISSUES A56).
+`CUBIT_YIELD_HOLD=1n:nodiv` or `2n:nodiv`: like `1n` / `2n`, skipping any non-tensor natural loop whose exclusive
+body holds `BRA.DIV` (along with its out-of-line blocks) while still stripping enclosing and sibling non-tensor
+loops whose exclusive body holds no `BRA.DIV`; `1n`, `2n` and the default path stay byte for byte unchanged
+(opt-in, KNOWN_ISSUES A75).
 `CUBIT_YIELD_HOLD_FRAME=1` (with `CUBIT_YIELD_HOLD=1n` or `2n`): in the nests the same word gives the flag up also
 where it came in with its own control word — the frame of a text that is scheduled in part. Under these two
 switches, in the recipe of the record text (the vendor's control words on every word outside the stage loop, cubit's

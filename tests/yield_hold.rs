@@ -359,3 +359,129 @@ fn in_the_nests_alone_only_a_loop_without_a_tensor_word_gives_up_the_flag() {
         }
     }
 }
+
+/// An outer non-tensor loop (`L_outer`, no `BRA.DIV` in its exclusive body) enclosing an inner
+/// producer-like loop (`L_div`, with `BRA.DIV` and an out-of-line cold block `L_cold`), plus a
+/// sibling clean non-tensor loop (`L_clean`) and a tensor loop (`L_top`).
+const NESTS_NODIV: &str = "\
+.entry yield_hold_nodiv
+    .reg R0-R31
+    .param ptr out
+    LDCU.64 UR8, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    LDC R4, c[0x0][0x388] ;
+    LDC R5, c[0x0][0x38c] ;
+    UMOV UR4, 0x1 ;
+    MOV R21, RZ ;
+    MOV R22, RZ ;
+    MOV R18, RZ ;
+    MOV R19, RZ ;
+L_outer:
+    MOV R28, R5 ;
+    MOV R29, R4 ;
+    IADD3 R18, PT, PT, R18, 0x3, RZ ;
+    MOV R20, RZ ;
+L_div:
+    MOV R14, R5 ;
+    MOV R15, R4 ;
+    IADD3 R19, PT, PT, R19, 0x5, RZ ;
+    BRA.DIV UR4, L_cold ;
+L_div_back:
+    IADD3 R20, PT, PT, R20, 0x1, RZ ;
+    ISETP.NE.AND P1, PT, R20, 0x4, PT ;
+    @P1 BRA L_div ;
+    IADD3 R21, PT, PT, R21, 0x1, RZ ;
+    ISETP.NE.AND P2, PT, R21, 0x2, PT ;
+    @P2 BRA L_outer ;
+L_clean:
+    MOV R30, R5 ;
+    MOV R31, R4 ;
+    IADD3 R22, PT, PT, R22, 0x1, RZ ;
+    ISETP.NE.AND P3, PT, R22, 0x4, PT ;
+    @P3 BRA L_clean ;
+    MOV R24, RZ ;
+    MOV R25, RZ ;
+    MOV R26, RZ ;
+    MOV R27, RZ ;
+    MOV R23, RZ ;
+L_top:
+    MOV R12, R18 ;
+    MOV R13, R19 ;
+    MOV R16, R30 ;
+    MOV R17, R31 ;
+    HMMA.16816.F32 R24, R12, R16, R24 ;
+    IADD3 R23, PT, PT, R23, 0x1, RZ ;
+    ISETP.NE.AND P0, PT, R23, 0x4, PT ;
+    @P0 BRA L_top ;
+    FADD R9, R24, R25 ;
+    FADD R10, R26, R27 ;
+    FADD R9, R9, R10 ;
+    STG.E desc[UR8][R2.64], R9 ;
+    EXIT ;
+L_cold:
+    MOV R10, R4 ;
+    MOV R11, R5 ;
+    BRA L_div_back ;
+.endentry
+";
+
+/// `CUBIT_YIELD_HOLD=<n>n:nodiv` skips any non-tensor natural loop whose exclusive body holds
+/// `BRA.DIV` (along with its out-of-line blocks) while still stripping enclosing and sibling
+/// non-tensor loops that hold no `BRA.DIV` in their exclusive body; `1n` and `2n` stay unchanged.
+#[test]
+fn nodiv_skips_non_tensor_loops_whose_exclusive_body_holds_bra_div() {
+    for (name, env) in recipes() {
+        let (off, _) = build(NESTS_NODIV, &env);
+        let outer = loop_of(&off, "MOV R28, R5", "@P2 ");
+        let div = loop_of(&off, "MOV R14, R5", "@P1 ");
+        let clean = loop_of(&off, "MOV R30, R5", "@P3 ");
+        let cold_start = off.iter().position(|x| x.text == "MOV R10, R4").expect("L_cold start");
+        let cold = cold_start..=(off.len() - 1);
+        assert!(outer.contains(div.start()) && outer.contains(div.end()), "{name}: {off:?}");
+        for n in [1u32, 2] {
+            let v_plain = format!("{n}n");
+            let v_nodiv = format!("{n}n:nodiv");
+            let (plain, _) = build(NESTS_NODIV, &with(&env, &[("CUBIT_YIELD_HOLD", v_plain.as_str())]));
+            let (nodiv, log) = build(
+                NESTS_NODIV,
+                &with(&env, &[("CUBIT_YIELD_HOLD", v_nodiv.as_str()), ("CUBIT_DEP_VERIFY", "1")]),
+            );
+            let outer_excl: Vec<usize> = outer.clone().filter(|i| !div.contains(i) && off[*i].qualifies(n)).collect();
+            let div_words: Vec<usize> = div.clone().chain(cold.clone()).filter(|i| off[*i].qualifies(n)).collect();
+            let clean_words: Vec<usize> = clean.clone().filter(|i| off[*i].qualifies(n)).collect();
+            assert!(outer_excl.len() >= 2 && div_words.len() >= 3 && clean_words.len() >= 2, "{name}, n={n}: {off:?}");
+            // Plain <n>n clears outer_excl, div_words, AND clean_words.
+            assert!(
+                outer_excl.iter().chain(&div_words).chain(&clean_words).all(|&i| !plain[i].flag),
+                "{name}, {v_plain}: expected plain nests to clear all non-tensor loops"
+            );
+            // <n>n:nodiv clears outer_excl and clean_words, and keeps every word of div + L_cold flagged.
+            let expected: Vec<usize> = outer_excl.iter().chain(&clean_words).copied().collect();
+            assert_eq!(off.len(), nodiv.len());
+            for (i, (a, b)) in off.iter().zip(&nodiv).enumerate() {
+                assert_eq!(
+                    Word { flag: a.flag && !expected.contains(&i), ..a.clone() },
+                    *b,
+                    "{name}, {v_nodiv}, word {i}: `{}`",
+                    a.text
+                );
+            }
+            assert!(
+                log.contains(&format!(
+                    "yield hold: {} word(s) give up the yield flag (stall 1 ..= {n}, in the nests alone, skipping BRA.DIV loops)",
+                    expected.len()
+                )),
+                "{name}: log did not name nodiv:\n{log}"
+            );
+            assert!(
+                log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+                "{name}: {log}"
+            );
+        }
+    }
+    // Without CUBIT_SYNC_CLASSES=1, 2n:nodiv does nothing.
+    let (off, _) = build(NESTS_NODIV, &[]);
+    let (on, log) = build(NESTS_NODIV, &[("CUBIT_YIELD_HOLD", "2n:nodiv")]);
+    assert_eq!(off, on, "2n:nodiv without CUBIT_SYNC_CLASSES moved the default schedule");
+    assert!(!log.contains("yield hold"), "{log}");
+}

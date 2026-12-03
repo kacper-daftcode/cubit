@@ -4512,10 +4512,10 @@ pub(crate) fn resolved_back_edges(insns: &[Instruction]) -> (Vec<(usize, usize)>
 /// the flag also off the 223 such words of its tensor loop read 11 µs a call SLOWER than without
 /// those -- so the words of a tensor loop keep their flags.
 pub fn yield_hold() -> Option<u8> {
-    yield_hold_value().map(|(n, _)| n)
+    yield_hold_value().map(|(n, _, _)| n)
 }
 
-/// `CUBIT_YIELD_HOLD=<n>n` (`1n` or `2n`): the rule of [`yield_hold`] IN THE NESTS ALONE -- a word gives the
+/// `CUBIT_YIELD_HOLD=<n>n` (`1n` or `2n`, or `1n:nodiv` / `2n:nodiv`): the rule of [`yield_hold`] IN THE NESTS ALONE -- a word gives the
 /// flag up only where it stands in a natural loop that holds no tensor word ([`nest_words`]); the words in no
 /// loop and the frame of a loop that holds a tensor loop keep theirs, as the tensor loop's words do.
 ///
@@ -4526,10 +4526,17 @@ pub fn yield_hold() -> Option<u8> {
 /// schedule with its flags (0.07 ± 0.10 faster | 0.08 ± 0.11 slower), off those of the loop around the tensor
 /// loop 0.21 ± 0.10 | 0.63 ± 0.11 µs SLOWER.
 pub fn yield_hold_nests() -> bool {
-    yield_hold_value().is_some_and(|(_, nests)| nests)
+    yield_hold_value().is_some_and(|(_, nests, _)| nests)
 }
 
-/// `CUBIT_YIELD_HOLD_FRAME=1` (opt-in; honoured only with `CUBIT_YIELD_HOLD=<n>n`): in the nests the rule of
+/// `CUBIT_YIELD_HOLD=<n>n:nodiv` (`1n:nodiv` or `2n:nodiv`): like `<n>n`, skipping any non-tensor
+/// natural loop whose exclusive body holds `BRA.DIV` ([`nest_words_nodiv`]). Default off; `1n` and
+/// `2n` stay byte for byte unchanged.
+pub fn yield_hold_nodiv() -> bool {
+    yield_hold_value().is_some_and(|(_, _, nodiv)| nodiv)
+}
+
+/// `CUBIT_YIELD_HOLD_FRAME=1` (opt-in; honoured only with `CUBIT_YIELD_HOLD=<n>n` or `<n>n:nodiv`): in the nests the rule of
 /// [`yield_hold`] takes the flag ALSO off a word that came in with its own control word -- the FRAME of a text
 /// that is scheduled in part (the vendor's control words kept on every word but those of a freed range, which
 /// cubit schedules). No stall, wait or barrier moves and nothing outside the nests; a text that is all frame is
@@ -4545,15 +4552,17 @@ pub fn yield_hold_frame() -> bool {
     yield_hold_nests() && std::env::var("CUBIT_YIELD_HOLD_FRAME").ok().as_deref() == Some("1")
 }
 
-fn yield_hold_value() -> Option<(u8, bool)> {
+fn yield_hold_value() -> Option<(u8, bool, bool)> {
     if !crate::sync_class::enabled() {
         return None;
     }
     match std::env::var("CUBIT_YIELD_HOLD").ok().as_deref() {
-        Some("1") => Some((1, false)),
-        Some("2") => Some((2, false)),
-        Some("1n") => Some((1, true)),
-        Some("2n") => Some((2, true)),
+        Some("1") => Some((1, false, false)),
+        Some("2") => Some((2, false, false)),
+        Some("1n") => Some((1, true, false)),
+        Some("2n") => Some((2, true, false)),
+        Some("1n:nodiv") => Some((1, true, true)),
+        Some("2n:nodiv") => Some((2, true, true)),
         _ => None,
     }
 }
@@ -4612,6 +4621,58 @@ pub fn nest_words(insns: &[Instruction]) -> Vec<bool> {
     }
     for (x, &h) in nest.iter_mut().zip(&holds_tensor) {
         *x = *x && !h;
+    }
+    nest
+}
+
+/// The words of the NESTS excluding divergent-branch loops (`CUBIT_YIELD_HOLD=<n>n:nodiv`):
+/// every word of [`nest_words`] except those inside any non-tensor natural loop whose exclusive
+/// body (the loop's words not belonging to a strictly smaller nested non-tensor natural loop)
+/// holds `BRA.DIV`.
+pub fn nest_words_nodiv(insns: &[Instruction]) -> Vec<bool> {
+    let n = insns.len();
+    let loops = natural_loops(insns);
+    let mut nest = vec![false; n];
+    let mut holds_tensor = vec![false; n];
+    let mut non_tensor: Vec<(usize, &Vec<bool>, usize)> = Vec::new();
+    for (&h, body) in &loops {
+        let tensor = (0..n).any(|i| body[i] && is_warp_mma(insns[i].opcode.as_str()));
+        if tensor {
+            for (h_flag, &in_body) in holds_tensor.iter_mut().zip(body) {
+                if in_body {
+                    *h_flag = true;
+                }
+            }
+        } else {
+            let sz = body.iter().filter(|&&b| b).count();
+            for (n_flag, &in_body) in nest.iter_mut().zip(body) {
+                if in_body {
+                    *n_flag = true;
+                }
+            }
+            non_tensor.push((h, body, sz));
+        }
+    }
+    let mut holds_div = vec![false; n];
+    for &(h, body, sz) in &non_tensor {
+        let has_div = (0..n).any(|i| {
+            if !body[i] || insns[i].opcode_full != "BRA.DIV" {
+                return false;
+            }
+            !non_tensor
+                .iter()
+                .any(|&(ch, cbody, csz)| ch != h && body[ch] && csz < sz && cbody[i])
+        });
+        if has_div {
+            for (d_flag, &in_body) in holds_div.iter_mut().zip(body) {
+                if in_body {
+                    *d_flag = true;
+                }
+            }
+        }
+    }
+    for ((x, &ht), &hd) in nest.iter_mut().zip(&holds_tensor).zip(&holds_div) {
+        *x = *x && !ht && !hd;
     }
     nest
 }
@@ -4762,7 +4823,19 @@ pub fn apply_yield_hold_in(insns: &mut [Instruction], max_stall: u8, nests_alone
 /// hand-scheduled word of the nests gives the flag up like a word cubit scheduled -- the same kind of word, the
 /// same place, nothing else. Without `nests_alone` the frame is not touched.
 pub fn apply_yield_hold_framed(insns: &mut [Instruction], max_stall: u8, nests_alone: bool, frame: bool) -> usize {
-    let inside: Vec<bool> = if nests_alone { nest_words(insns).iter().map(|x| !x).collect() } else { tensor_loop_words(insns) };
+    apply_yield_hold_opts(insns, max_stall, nests_alone, false, frame)
+}
+
+/// [`apply_yield_hold_framed`] with `nodiv` ([`yield_hold_nodiv`]): when `nests_alone && nodiv`,
+/// selects [`nest_words_nodiv`] instead of [`nest_words`], skipping non-tensor loops whose
+/// exclusive body holds `BRA.DIV`.
+pub fn apply_yield_hold_opts(insns: &mut [Instruction], max_stall: u8, nests_alone: bool, nodiv: bool, frame: bool) -> usize {
+    let inside: Vec<bool> = if nests_alone {
+        let mask = if nodiv { nest_words_nodiv(insns) } else { nest_words(insns) };
+        mask.iter().map(|x| !x).collect()
+    } else {
+        tensor_loop_words(insns)
+    };
     let frame = frame && nests_alone;
     let mut cleared = 0;
     for (i, w) in insns.iter_mut().enumerate() {
@@ -4970,6 +5043,42 @@ mod yield_hold_tests {
         assert_eq!(apply_yield_hold_in(&mut k, 2, true), 1);
         assert_eq!(apply_yield_hold_framed(&mut k, 2, true, true), 1);
         assert_eq!(flags(&k), [true, false, false, true, true, true, true, true, true, true]);
+    }
+
+    #[test]
+    fn nest_words_nodiv_excludes_bra_div_loop_and_its_child_but_keeps_clean_outer_loop() {
+        // Outer clean loop [1..=8] encloses inner BRA.DIV loop [2..=6] (which has OOL [10..=11]
+        // and a nested 2-word spin loop [4..=5]); word 0 and EXIT [9] are outside all loops.
+        let k = vec![
+            word("MOV R1, RZ", 0x00, 1, NONE),
+            word("MOV R2, R1", 0x10, 1, NONE),            // outer excl
+            word("MOV R3, R2", 0x20, 1, NONE),            // inner div hdr
+            word("BRA.DIV UR4, 0xa0", 0x30, 1, NONE),     // BRA.DIV -> OOL at 0xa0
+            word("MOV R4, R3", 0x40, 1, NONE),            // spin hdr inside div
+            word("@P2 BRA 0x40", 0x50, 1, NONE),          // spin back edge
+            word("@P1 BRA 0x20", 0x60, 1, NONE),          // div back edge
+            word("MOV R5, R2", 0x70, 1, NONE),            // outer excl
+            word("@P0 BRA 0x10", 0x80, 1, NONE),          // outer back edge
+            word("EXIT", 0x90, 1, NONE),
+            word("MOV R6, R3", 0xa0, 1, NONE),            // OOL block of div
+            word("BRA 0x40", 0xb0, 1, NONE),              // return into div
+        ];
+        // Plain nest_words includes outer, div, spin, and OOL.
+        assert_eq!(
+            nest_words(&k),
+            [false, true, true, true, true, true, true, true, true, false, true, true]
+        );
+        // nest_words_nodiv keeps ONLY outer exclusive words (1, 7, 8) and excludes div + spin + OOL.
+        assert_eq!(
+            nest_words_nodiv(&k),
+            [false, true, false, false, false, false, false, true, true, false, false, false]
+        );
+        let mut k2 = k.clone();
+        assert_eq!(apply_yield_hold_opts(&mut k2, 2, true, true, false), 2);
+        assert_eq!(
+            flags(&k2),
+            [true, false, true, true, true, true, true, false, true, true, true, true]
+        );
     }
 }
 

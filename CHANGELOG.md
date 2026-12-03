@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-03 (`CUBIT_YIELD_HOLD=<n>n:nodiv`: skip non-tensor loops whose exclusive body holds `BRA.DIV`)
+
+- **Divergent-loop filter for `CUBIT_YIELD_HOLD`** (`src/scheduling_pass.rs`, `src/main.rs`, `tests/yield_hold.rs`, `docs/KNOWN_ISSUES.md` A75):
+  adds opt-in values `CUBIT_YIELD_HOLD=1n:nodiv` and `2n:nodiv` (`scheduling_pass::nest_words_nodiv`, `apply_yield_hold_opts`). Any non-tensor natural loop whose exclusive body (words not in a strictly smaller nested non-tensor loop) holds `BRA.DIV` keeps its yield flags (including its out-of-line blocks and child loops), while enclosing and sibling non-tensor loops without `BRA.DIV` in their exclusive body still clear qualifying flags at stall `1..=n`. Composes with `CUBIT_YIELD_HOLD_FRAME=1`; `1`, `2`, `1n`, `2n` and the default path are byte for byte unchanged.
+
 ## Unreleased — 2026-12-03 (`dep_edition::FAST_CLOCK_MIN_MHZ`: lower Workstation fast-clock threshold to `2700.0` MHz)
 
 - **Workstation fast-clock classification (`src/dep_edition.rs`, `src/cell_rows.rs`, `tests/dep_edition_silicon.rs`):**
