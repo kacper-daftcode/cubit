@@ -1383,7 +1383,9 @@ impl<'a> Flow<'a> {
             let (may, must, pred) = runs(ins, f);
             // the facts behind the word where it ran and where it did not
             let (f_run, f_not) = match pred {
-                Some((n, need)) if mode != Correlate::None => (f.with(n, need), f.with(n, !need)),
+                Some((n, need)) if mode == Correlate::All || (mode == Correlate::PredOnly && n < NPRED) => {
+                    (f.with(n, need), f.with(n, !need))
+                }
                 _ => (f, f),
             };
             let d2 = d + ins.ctrl.stall as u32;
