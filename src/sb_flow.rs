@@ -68,7 +68,7 @@
 
 use crate::ir::Instruction;
 use crate::scheduling_pass as sp;
-use crate::store_paths::{executes, waits, Facts, Flow, FACT_STATE_BUDGET};
+use crate::store_paths::{executes, waits, Correlate, Facts, Flow, FACT_STATE_BUDGET};
 use crate::table::IsaTable;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
@@ -174,22 +174,26 @@ impl Walker<'_> {
     /// the barrier not waited (kind 0), or behind a word that set the barrier again for a
     /// result of another completion class (kind 2). `None`: the state budget of the correlated
     /// walk is used up.
-    fn readers(&self, p: usize, reg: (bool, u16), wb: u8, correlate: bool) -> Option<Hits> {
+    fn readers(&self, p: usize, reg: (bool, u16), wb: u8, mode: Correlate) -> Option<Hits> {
         let insns = self.insns;
-        let start = if correlate { self.flow.entry_facts_for(p) } else { Facts::default() };
+        let start = match mode {
+            Correlate::All => self.flow.entry_facts_for(p),
+            Correlate::PredOnly => self.flow.entry_facts_for(p).pred_only(),
+            Correlate::None => Facts::default(),
+        };
         let mut hits = Hits { found: BTreeMap::new(), ended: false };
         // state: (word, predicate facts, the barrier was recycled)
         let mut seen: HashSet<(usize, Facts, bool)> = HashSet::new();
         let mut heap: BinaryHeap<Reverse<(u32, usize, Facts, bool)>> = BinaryHeap::new();
         let d0 = insns[p].ctrl.stall as u32;
-        for (j, f) in self.flow.succ(p, start, correlate) {
+        for (j, f) in self.flow.succ_mode(p, start, mode) {
             heap.push(Reverse((d0, j, f, false)));
         }
         while let Some(Reverse((d, i, f, lost))) = heap.pop() {
             if !seen.insert((i, f, lost)) {
                 continue;
             }
-            if correlate && seen.len() > FACT_STATE_BUDGET {
+            if mode != Correlate::None && seen.len() > FACT_STATE_BUDGET {
                 return None;
             }
             let ins = &insns[i];
@@ -218,7 +222,7 @@ impl Walker<'_> {
                 hits.ended = true;
             }
             let d2 = d + ins.ctrl.stall as u32;
-            for (j, g) in self.flow.succ(i, f, correlate) {
+            for (j, g) in self.flow.succ_mode(i, f, mode) {
                 if !seen.contains(&(j, g, lost2)) {
                     heap.push(Reverse((d2, j, g, lost2)));
                 }
@@ -227,23 +231,74 @@ impl Walker<'_> {
         Some(hits)
     }
 
-    /// From direct-write-barrier `LDGSTS` `p` on write barrier `wb`: any CTA barrier
-    /// (`BAR` / `BARRIER`) reached on a path with no wait on `wb`.
-    fn ldgsts_barriers(&self, p: usize, wb: u8, correlate: bool) -> Option<Hits> {
+    /// Check whether `wb` (still in flight when passing CTA barrier `(bar_i, bar_f)` from
+    /// direct-wb `LDGSTS` `p`) leaves the text, is recycled by a non-`LDGSTS` instruction, or
+    /// loops back to `p` without ever being waited by this warp. Returns `Some(false)` when every
+    /// forward path waits `wb` (legal warp-private double-buffering pipelined across an unrelated
+    /// `BAR.SYNC`, waited by the same warp's `LDS`), and `None` on state-budget overflow.
+    fn ldgsts_unwaited_after_bar(&self, bar_i: usize, bar_f: Facts, p: usize, wb: u8, mode: Correlate) -> Option<bool> {
         let insns = self.insns;
-        let start = if correlate { self.flow.entry_facts_for(p) } else { Facts::default() };
+        let mut seen: HashSet<(usize, Facts)> = HashSet::new();
+        let mut work: Vec<(usize, Facts)> = self.flow.succ_mode(bar_i, bar_f, mode);
+        if work.is_empty() {
+            return Some(true);
+        }
+        while let Some((i, f)) = work.pop() {
+            if !seen.insert((i, f)) {
+                continue;
+            }
+            if mode != Correlate::None && seen.len() > FACT_STATE_BUDGET {
+                return None;
+            }
+            if i == p {
+                return Some(true);
+            }
+            let ins = &insns[i];
+            let runs = executes(ins, f) && !crate::sync_class::never_executes(ins);
+            if runs && waits(ins) & (1 << wb) != 0 {
+                continue;
+            }
+            if leaves_the_text(ins) {
+                return Some(true);
+            }
+            if runs && ins.opcode != "LDGSTS" && (ins.ctrl.write_bar == wb || ins.ctrl.read_bar == wb) {
+                return Some(true);
+            }
+            let nexts = self.flow.succ_mode(i, f, mode);
+            if nexts.is_empty() {
+                return Some(true);
+            }
+            for next in nexts {
+                if !seen.contains(&next) {
+                    work.push(next);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    /// From direct-write-barrier `LDGSTS` `p` on write barrier `wb`: any CTA barrier
+    /// (`BAR` / `BARRIER`) reached on a path with no wait on `wb` where `wb` is also never
+    /// waited by this warp after the barrier before exiting, recycling `wb`, or looping back to `p`.
+    fn ldgsts_barriers(&self, p: usize, wb: u8, mode: Correlate) -> Option<Hits> {
+        let insns = self.insns;
+        let start = match mode {
+            Correlate::All => self.flow.entry_facts_for(p),
+            Correlate::PredOnly => self.flow.entry_facts_for(p).pred_only(),
+            Correlate::None => Facts::default(),
+        };
         let mut hits = Hits { found: BTreeMap::new(), ended: false };
         let mut seen: HashSet<(usize, Facts)> = HashSet::new();
         let mut heap: BinaryHeap<Reverse<(u32, usize, Facts)>> = BinaryHeap::new();
         let d0 = insns[p].ctrl.stall as u32;
-        for (j, f) in self.flow.succ(p, start, correlate) {
+        for (j, f) in self.flow.succ_mode(p, start, mode) {
             heap.push(Reverse((d0, j, f)));
         }
         while let Some(Reverse((d, i, f))) = heap.pop() {
             if !seen.insert((i, f)) {
                 continue;
             }
-            if correlate && seen.len() > FACT_STATE_BUDGET {
+            if mode != Correlate::None && seen.len() > FACT_STATE_BUDGET {
                 return None;
             }
             let ins = &insns[i];
@@ -252,15 +307,17 @@ impl Walker<'_> {
                 continue;
             }
             if runs && crate::sync_class::is_ldgsts_sync_barrier(ins) {
-                let e = hits.found.entry((i, 0)).or_insert(d);
-                *e = (*e).min(d);
+                if self.ldgsts_unwaited_after_bar(i, f, p, wb, mode)? {
+                    let e = hits.found.entry((i, 0)).or_insert(d);
+                    *e = (*e).min(d);
+                }
                 continue;
             }
             if leaves_the_text(ins) {
                 hits.ended = true;
             }
             let d2 = d + ins.ctrl.stall as u32;
-            for (j, g) in self.flow.succ(i, f, correlate) {
+            for (j, g) in self.flow.succ_mode(i, f, mode) {
                 if !seen.contains(&(j, g)) {
                     heap.push(Reverse((d2, j, g)));
                 }
@@ -272,22 +329,26 @@ impl Walker<'_> {
     /// From memory word `m`, late register `reg`: the first overwriter on each path that no wait
     /// on `release` (the word's read barrier and its own write barrier) stands in front of —
     /// for a word that is not served late (`late == false`) only closer than three issue cycles.
-    fn overwriters(&self, m: usize, reg: (bool, u16), release: u8, late: bool, correlate: bool) -> Option<Hits> {
+    fn overwriters(&self, m: usize, reg: (bool, u16), release: u8, late: bool, mode: Correlate) -> Option<Hits> {
         const LOAD_ADDR_LATCH: u32 = 3;
         let insns = self.insns;
-        let start = if correlate { self.flow.entry_facts_for(m) } else { Facts::default() };
+        let start = match mode {
+            Correlate::All => self.flow.entry_facts_for(m),
+            Correlate::PredOnly => self.flow.entry_facts_for(m).pred_only(),
+            Correlate::None => Facts::default(),
+        };
         let mut hits = Hits { found: BTreeMap::new(), ended: false };
         let mut seen: HashSet<(usize, Facts)> = HashSet::new();
         let mut heap: BinaryHeap<Reverse<(u32, usize, Facts)>> = BinaryHeap::new();
         let d0 = insns[m].ctrl.stall as u32;
-        for (j, f) in self.flow.succ(m, start, correlate) {
+        for (j, f) in self.flow.succ_mode(m, start, mode) {
             heap.push(Reverse((d0, j, f)));
         }
         while let Some(Reverse((d, i, f))) = heap.pop() {
             if !seen.insert((i, f)) {
                 continue;
             }
-            if correlate && seen.len() > FACT_STATE_BUDGET {
+            if mode != Correlate::None && seen.len() > FACT_STATE_BUDGET {
                 return None;
             }
             let ins = &insns[i];
@@ -308,7 +369,7 @@ impl Walker<'_> {
                 hits.ended = true;
             }
             let d2 = d + ins.ctrl.stall as u32;
-            for (j, g) in self.flow.succ(i, f, correlate) {
+            for (j, g) in self.flow.succ_mode(i, f, mode) {
                 if !seen.contains(&(j, g)) {
                     heap.push(Reverse((d2, j, g)));
                 }
@@ -396,11 +457,14 @@ pub fn walk(insns: &[Instruction], table: Option<&IsaTable>, rb_probe: bool) -> 
             regs.sort_unstable();
             regs.dedup();
             for reg in regs {
-                let hits = match w.readers(i, reg, wb, true) {
+                let hits = match w
+                    .readers(i, reg, wb, Correlate::All)
+                    .or_else(|| w.readers(i, reg, wb, Correlate::PredOnly))
+                {
                     Some(h) => h,
                     None => {
                         rep.uncorrelated += 1;
-                        w.readers(i, reg, wb, false).expect("the walk without correlation has one state per word")
+                        w.readers(i, reg, wb, Correlate::None).expect("the walk without correlation has one state per word")
                     }
                 };
                 rep.ends += hits.ended as usize;
@@ -409,13 +473,17 @@ pub fn walk(insns: &[Instruction], table: Option<&IsaTable>, rb_probe: bool) -> 
                 }
             }
             // direct-write-barrier `LDGSTS`: writes shared memory (no GPR destination); must be
-            // waited before any CTA barrier (`BAR.SYNC` / `BAR.SYNC.DEFER_BLOCKING`).
+            // waited before any CTA barrier (`BAR.SYNC` / `BAR.SYNC.DEFER_BLOCKING`) unless waited
+            // by this warp on every forward path past the barrier.
             if ins.opcode == "LDGSTS" {
-                let hits = match w.ldgsts_barriers(i, wb, true) {
+                let hits = match w
+                    .ldgsts_barriers(i, wb, Correlate::All)
+                    .or_else(|| w.ldgsts_barriers(i, wb, Correlate::PredOnly))
+                {
                     Some(h) => h,
                     None => {
                         rep.uncorrelated += 1;
-                        w.ldgsts_barriers(i, wb, false).expect("the walk without correlation has one state per word")
+                        w.ldgsts_barriers(i, wb, Correlate::None).expect("the walk without correlation has one state per word")
                     }
                 };
                 rep.ends += hits.ended as usize;
@@ -437,11 +505,14 @@ pub fn walk(insns: &[Instruction], table: Option<&IsaTable>, rb_probe: bool) -> 
             regs.sort_unstable();
             regs.dedup();
             for r in regs {
-                let hits = match w.overwriters(i, (false, r as u16), release, late, true) {
+                let hits = match w
+                    .overwriters(i, (false, r as u16), release, late, Correlate::All)
+                    .or_else(|| w.overwriters(i, (false, r as u16), release, late, Correlate::PredOnly))
+                {
                     Some(h) => h,
                     None => {
                         rep.uncorrelated += 1;
-                        w.overwriters(i, (false, r as u16), release, late, false).expect("the walk without correlation has one state per word")
+                        w.overwriters(i, (false, r as u16), release, late, Correlate::None).expect("the walk without correlation has one state per word")
                     }
                 };
                 rep.ends += hits.ended as usize;
@@ -458,11 +529,14 @@ pub fn walk(insns: &[Instruction], table: Option<&IsaTable>, rb_probe: bool) -> 
             // wait in front of it is a finding closer than the operand hold, and counted apart from
             // there on (the vendor's schedules rewrite it unwaited from 7 issue cycles on)
             for u in crate::sync_class::store_uniform_operands(ins) {
-                let hits = match w.overwriters(i, u, release, true, true) {
+                let hits = match w
+                    .overwriters(i, u, release, true, Correlate::All)
+                    .or_else(|| w.overwriters(i, u, release, true, Correlate::PredOnly))
+                {
                     Some(h) => h,
                     None => {
                         rep.uncorrelated += 1;
-                        w.overwriters(i, u, release, true, false).expect("the walk without correlation has one state per word")
+                        w.overwriters(i, u, release, true, Correlate::None).expect("the walk without correlation has one state per word")
                     }
                 };
                 rep.ends += hits.ended as usize;
@@ -480,11 +554,14 @@ pub fn walk(insns: &[Instruction], table: Option<&IsaTable>, rb_probe: bool) -> 
             // of a barred load a few cycles behind it) — counted, apart from the stores', never a finding
             if sp::is_long_latency(ins.opcode.as_str()) && !sp::is_store(ins.opcode.as_str()) && !sp::is_warp_mma(ins.opcode.as_str()) {
                 for u in uniform_address_operands(ins) {
-                    let hits = match w.overwriters(i, u, release, true, true) {
+                    let hits = match w
+                        .overwriters(i, u, release, true, Correlate::All)
+                        .or_else(|| w.overwriters(i, u, release, true, Correlate::PredOnly))
+                    {
                         Some(h) => h,
                         None => {
                             rep.uncorrelated += 1;
-                            w.overwriters(i, u, release, true, false).expect("the walk without correlation has one state per word")
+                            w.overwriters(i, u, release, true, Correlate::None).expect("the walk without correlation has one state per word")
                         }
                     };
                     rep.ends += hits.ended as usize;

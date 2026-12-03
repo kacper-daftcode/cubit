@@ -106,6 +106,22 @@ impl Facts {
     pub(crate) fn contradicting_mask(self, other: Facts) -> u16 {
         self.known & other.known & (self.value ^ other.value)
     }
+    /// Restrict known facts to vector predicates `P0..P6` (bits `0..7`) only.
+    pub(crate) fn pred_only(self) -> Facts {
+        let mask: u16 = (1u16 << NPRED) - 1;
+        Facts { known: self.known & mask, value: self.value & mask }
+    }
+}
+
+/// Predicate-correlation level for bounded CFG path walks (`FACT_STATE_BUDGET`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Correlate {
+    /// No predicate correlation: every conditional branch explores both outcomes.
+    None,
+    /// Correlate vector predicates `P0..P6` only (7-bit state space).
+    PredOnly,
+    /// Correlate both vector `P0..P6` and uniform `UP0..UP6` predicates (14-bit state space).
+    All,
 }
 
 /// (predicate slot, value it must have for the instruction to execute) of a guard on P0..P6
@@ -389,6 +405,11 @@ impl<'a> Flow<'a> {
     /// there. `correlate == false` forgets the predicates (every conditional branch has both
     /// outcomes).
     pub(crate) fn succ(&self, i: usize, facts: Facts, correlate: bool) -> Vec<(usize, Facts)> {
+        self.succ_mode(i, facts, if correlate { Correlate::All } else { Correlate::None })
+    }
+
+    /// Like [`Flow::succ`], with explicit 3-tier [`Correlate`] mode (`All` -> `PredOnly` -> `None`).
+    pub(crate) fn succ_mode(&self, i: usize, facts: Facts, mode: Correlate) -> Vec<(usize, Facts)> {
         let ins = &self.insns[i];
         let facts = facts.without(pred_dests(ins));
         let next = (i + 1 < self.insns.len()).then_some(i + 1);
@@ -429,7 +450,7 @@ impl<'a> Flow<'a> {
                         .count()
                         > 1;
                 match branch_pred_need(ins) {
-                    Some((n, need)) if correlate => {
+                    Some((n, need)) if mode == Correlate::All || (mode == Correlate::PredOnly && n < NPRED) => {
                         if facts.get(n).is_none_or(|v| v == need) {
                             out.extend(target.map(|t| (t, facts.with(n, need))));
                         }
@@ -466,9 +487,13 @@ impl<'a> Flow<'a> {
 
     /// The overwriters of `reg` reached from store `s` on a path without a wait on one of
     /// `barriers`, each with the smallest issue distance of such a path.
-    fn walk(&self, s: usize, reg: u8, barriers: u8, correlate: bool) -> Option<Vec<(usize, u32)>> {
-        let start = if correlate { self.entry_facts_for(s) } else { Facts::default() };
-        self.walk_from(s, reg, barriers, correlate, start)
+    fn walk(&self, s: usize, reg: u8, barriers: u8, mode: Correlate) -> Option<Vec<(usize, u32)>> {
+        let start = match mode {
+            Correlate::All => self.entry_facts_for(s),
+            Correlate::PredOnly => self.entry_facts_for(s).pred_only(),
+            Correlate::None => Facts::default(),
+        };
+        self.walk_from(s, reg, barriers, mode, start)
     }
 
     /// The overwriters of the source register `reg` of the shuffle `s` reached on a path with
@@ -479,7 +504,7 @@ impl<'a> Flow<'a> {
     /// issue distance of such a path, and `true` when every such path carries a wait of the
     /// vendor's two further covers — the READ barrier of a younger shuffle, the write barrier
     /// of a younger shared-memory load (`ShuffleSourceFinding::practice`).
-    fn walk_shuffle(&self, s: usize, reg: u8, release: u8, correlate: bool, facts: Facts) -> Option<Vec<(usize, u32, bool)>> {
+    fn walk_shuffle(&self, s: usize, reg: u8, release: u8, mode: Correlate, facts: Facts) -> Option<Vec<(usize, u32, bool)>> {
         // per overwriter: (smallest distance, reached on a path with no practice cover either)
         let mut found: HashMap<usize, (u32, bool)> = HashMap::new();
         // state: instruction, predicate facts, releasing barriers, practice barriers, a practice wait passed
@@ -487,14 +512,14 @@ impl<'a> Flow<'a> {
         let mut seen: HashSet<State> = HashSet::new();
         let mut heap: BinaryHeap<Reverse<(u32, State)>> = BinaryHeap::new();
         let d0 = self.insns[s].ctrl.stall as u32;
-        for (j, f) in self.succ(s, facts, correlate) {
+        for (j, f) in self.succ_mode(s, facts, mode) {
             heap.push(Reverse((d0, (j, f, release, 0u8, false))));
         }
         while let Some(Reverse((d, state))) = heap.pop() {
             if !seen.insert(state) {
                 continue;
             }
-            if correlate && seen.len() > FACT_STATE_BUDGET {
+            if mode != Correlate::None && seen.len() > FACT_STATE_BUDGET {
                 return None;
             }
             let (i, f, rel, soft, hit) = state;
@@ -528,7 +553,7 @@ impl<'a> Flow<'a> {
                 }
             }
             let d2 = d + ins.ctrl.stall as u32;
-            for (j, g) in self.succ(i, f, correlate) {
+            for (j, g) in self.succ_mode(i, f, mode) {
                 let next = (j, g, rel2, soft2 & !rel2, hit);
                 if !seen.contains(&next) {
                     heap.push(Reverse((d2, next)));
@@ -541,19 +566,19 @@ impl<'a> Flow<'a> {
     }
 
     /// [`Flow::walk`] with the predicate values that are known when `s` has executed.
-    fn walk_from(&self, s: usize, reg: u8, barriers: u8, correlate: bool, facts: Facts) -> Option<Vec<(usize, u32)>> {
+    fn walk_from(&self, s: usize, reg: u8, barriers: u8, mode: Correlate, facts: Facts) -> Option<Vec<(usize, u32)>> {
         let mut found: HashMap<usize, u32> = HashMap::new();
         let mut seen: HashSet<(usize, Facts)> = HashSet::new();
         let mut heap: BinaryHeap<Reverse<(u32, usize, Facts)>> = BinaryHeap::new();
         let d0 = self.insns[s].ctrl.stall as u32;
-        for (j, f) in self.succ(s, facts, correlate) {
+        for (j, f) in self.succ_mode(s, facts, mode) {
             heap.push(Reverse((d0, j, f)));
         }
         while let Some(Reverse((d, i, f))) = heap.pop() {
             if !seen.insert((i, f)) {
                 continue;
             }
-            if correlate && seen.len() > FACT_STATE_BUDGET {
+            if mode != Correlate::None && seen.len() > FACT_STATE_BUDGET {
                 return None;
             }
             let ins = &self.insns[i];
@@ -565,7 +590,7 @@ impl<'a> Flow<'a> {
                 continue;
             }
             let d2 = d + ins.ctrl.stall as u32;
-            for (j, g) in self.succ(i, f, correlate) {
+            for (j, g) in self.succ_mode(i, f, mode) {
                 if !seen.contains(&(j, g)) {
                     heap.push(Reverse((d2, j, g)));
                 }
@@ -632,8 +657,9 @@ pub fn unwaited_store_overwrites(insns: &[Instruction], bare_too: bool) -> Vec<S
             sorted.dedup();
             for r in sorted {
                 let hits = flow
-                    .walk(s, r, barriers, true)
-                    .or_else(|| flow.walk(s, r, barriers, false))
+                    .walk(s, r, barriers, Correlate::All)
+                    .or_else(|| flow.walk(s, r, barriers, Correlate::PredOnly))
+                    .or_else(|| flow.walk(s, r, barriers, Correlate::None))
                     .unwrap_or_default();
                 for (o, d) in hits {
                     let e = found.entry(o).or_insert((d, r));
@@ -758,8 +784,9 @@ pub fn unwaited_rewrites(insns: &[Instruction]) -> Vec<RewriteFinding> {
         let mut found: HashMap<usize, (u32, u8)> = HashMap::new();
         for r in regs {
             let hits = flow
-                .walk_from(s, r, 1u8 << wb, true, start)
-                .or_else(|| flow.walk_from(s, r, 1u8 << wb, false, Facts::default()))
+                .walk_from(s, r, 1u8 << wb, Correlate::All, start)
+                .or_else(|| flow.walk_from(s, r, 1u8 << wb, Correlate::PredOnly, start.pred_only()))
+                .or_else(|| flow.walk_from(s, r, 1u8 << wb, Correlate::None, Facts::default()))
                 .unwrap_or_default();
             for (o, d) in hits {
                 let e = found.entry(o).or_insert((d, r));
@@ -880,8 +907,9 @@ pub fn unwaited_shuffle_sources(insns: &[Instruction]) -> Vec<ShuffleSourceFindi
         let mut found: HashMap<usize, (u32, u8, bool)> = HashMap::new();
         for r in regs {
             let hits = flow
-                .walk_shuffle(s, r, release, true, start)
-                .or_else(|| flow.walk_shuffle(s, r, release, false, Facts::default()))
+                .walk_shuffle(s, r, release, Correlate::All, start)
+                .or_else(|| flow.walk_shuffle(s, r, release, Correlate::PredOnly, start.pred_only()))
+                .or_else(|| flow.walk_shuffle(s, r, release, Correlate::None, Facts::default()))
                 .unwrap_or_default();
             for (o, d, practice) in hits {
                 let e = found.entry(o).or_insert((d, r, practice));
@@ -1314,7 +1342,7 @@ impl<'a> Flow<'a> {
     /// path. `kind0` is the kind the walk starts with, `executed` whether the flagged word's own
     /// write happens.
     #[allow(clippy::too_many_arguments)]
-    fn walk_reuse(&self, s: usize, slot: usize, field: u8, reg: u8, slots: &[ReuseSlots], correlate: bool, facts: Facts, kind0: u8, executed: bool) -> Option<ReuseWalk> {
+    fn walk_reuse(&self, s: usize, slot: usize, field: u8, reg: u8, slots: &[ReuseSlots], mode: Correlate, facts: Facts, kind0: u8, executed: bool) -> Option<ReuseWalk> {
         const NONE: usize = usize::MAX;
         const BRANCH: u8 = ReuseFlagFinding::BRANCH;
         const GUARD: u8 = ReuseFlagFinding::GUARD;
@@ -1339,7 +1367,7 @@ impl<'a> Flow<'a> {
         // the word read, not the one it wrote
         let w0 = if executed && gpr_dests(&self.insns[s]).contains(&reg) { s } else { NONE };
         let d0 = self.insns[s].ctrl.stall as u32;
-        let first = self.succ(s, facts, correlate);
+        let first = self.succ_mode(s, facts, mode);
         out.to_end |= first.is_empty();
         for (j, f) in first {
             heap.push(Reverse((d0, j, f, w0, kind0 | step(s, j))));
@@ -1348,21 +1376,21 @@ impl<'a> Flow<'a> {
             if !seen.insert((i, f, w != NONE, kind)) {
                 continue;
             }
-            if correlate && seen.len() > FACT_STATE_BUDGET {
+            if mode != Correlate::None && seen.len() > FACT_STATE_BUDGET {
                 return None;
             }
             let ins = &self.insns[i];
             let (may, must, pred) = runs(ins, f);
             // the facts behind the word where it ran and where it did not
             let (f_run, f_not) = match pred {
-                Some((n, need)) if correlate => (f.with(n, need), f.with(n, !need)),
+                Some((n, need)) if mode != Correlate::None => (f.with(n, need), f.with(n, !need)),
                 _ => (f, f),
             };
             let d2 = d + ins.ctrl.stall as u32;
             let writes = gpr_dests(ins).contains(&reg);
             let mut ended = false;
             let mut push = |heap: &mut BinaryHeap<Reverse<Item>>, facts: Facts, w2: usize, kind2: u8| {
-                let next = self.succ(i, facts, correlate);
+                let next = self.succ_mode(i, facts, mode);
                 ended |= next.is_empty();
                 for (j, g) in next {
                     let k = kind2 | step(i, j);
@@ -1468,8 +1496,9 @@ pub fn reuse_flag_rewrites(insns: &[Instruction], slots: &[ReuseSlots]) -> (Vec<
                 let mut best: HashMap<usize, ReuseRank> = HashMap::new();
                 for (n, (start, kind0, executed)) in starts.iter().enumerate() {
                     let walk = flow
-                        .walk_reuse(s, slot, reg, r, slots, true, *start, *kind0, *executed)
-                        .or_else(|| flow.walk_reuse(s, slot, reg, r, slots, false, *start, *kind0, *executed))
+                        .walk_reuse(s, slot, reg, r, slots, Correlate::All, *start, *kind0, *executed)
+                        .or_else(|| flow.walk_reuse(s, slot, reg, r, slots, Correlate::PredOnly, start.pred_only(), *kind0, *executed))
+                        .or_else(|| flow.walk_reuse(s, slot, reg, r, slots, Correlate::None, Facts::default(), *kind0, *executed))
                         .unwrap_or_default();
                     if k == 0 && n == 0 {
                         to_unflagged = walk.to_unflagged;

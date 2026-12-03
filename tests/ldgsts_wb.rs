@@ -420,6 +420,35 @@ fn verify_flow_ignores_dead_wait_before_bar_sync() {
 }
 
 #[test]
+fn verify_flow_allows_double_buffered_ldgsts_waited_by_own_lds_after_bar_sync() {
+    // Double-buffered per-warp LDGSTS pipelined across an unrelated BAR.SYNC (which syncs STS
+    // weights across warps) and explicitly waited by the same warp's LDS.128 after BAR.SYNC:
+    // legal production pattern (e.g. exl3-wave-m8 k1_m16x4_n6144 / uni_m16x4d_k6144) — must NOT
+    // trigger false-positive FLOW RAW.
+    let pipelined = "\
+.entry ldgsts_pipelined_across_bar
+    .reg R0-R47
+    .bar B0-B0
+    .param u64 d_a
+    .shared .align 16 smem[4096]
+    [B------:R-:W4:-:S02] LDCU.64 UR4, c[0x0][0x358] ;
+    [B------:R-:W3:-:S02] LDC.64 R14, c[0x0][0x380] ;
+    [B------:R-:W-:-:S02] MOV R40, RZ ;
+    [B---34-:R-:W0:-:S02] LDGSTS.E.BYPASS.128 [R40+0x0], desc[UR4][R14.64+0x0] ;
+    [B------:R-:W-:Y:S06] BAR.SYNC.DEFER_BLOCKING 0x0 ;
+    [B0-----:R-:W2:-:S02] LDS.128 R24, [R40+0x0] ;
+    [B--2---:R-:W-:-:S04] STG.E.128 desc[UR4][R14.64], R24 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let (_, log) = build(pipelined, &[("CUBIT_VERIFY", "1"), ("CUBIT_VERIFY_FLOW", "1")]);
+    assert!(
+        log.contains("CUBIT_VERIFY_FLOW: 0 unprotected RAW, 0 broken WAR, 0 recycle-stale"),
+        "double-buffered per-warp LDGSTS waited on its own LDS after BAR.SYNC must be clean:\n{log}"
+    );
+}
+
+#[test]
 fn cfg_parking_requires_all_live_predecessor_paths_to_park() {
     // Under CUBIT_SYNC_CLASSES=1, FENCE.VIEW.ASYNC.S cannot carry a wait mask (`never_waits`).
     // `@P1 FENCE` is guarded so `ldgsts_consumers` continues past it around `@P0 BRA L_FENCE`:
