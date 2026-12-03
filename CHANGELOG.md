@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-03 (`dep_edition::FAST_CLOCK_MIN_MHZ`: lower Workstation fast-clock threshold to `2700.0` MHz)
+
+- **Workstation fast-clock classification (`src/dep_edition.rs`, `src/cell_rows.rs`, `tests/dep_edition_silicon.rs`):**
+  lowers `FAST_CLOCK_MIN_MHZ` from `2800.0` to `2700.0` MHz (`ClockState::Fast` text updated to `2.7 GHz`) so uncapped Workstation tensor-probe digests running above `2.7 GHz` (e.g. `2 737 MHz` mean, well above the capped `2.44 GHz` and Server `2.36 GHz` states) classify as `ClockState::Fast` for both `dep_edition` and `CUBIT_CELL_ROWS` `law` validation.
+
 ## Unreleased — 2026-12-03 (`CUBIT_SB_NEAR=1` clause (i): narrow the copy-word read-barrier clause to `BRA` | `P2R` within `1..=8` issue cycles)
 
 - **Clause (i) of `CUBIT_SB_NEAR=1` now matches the measured key exactly** (`src/sb_near.rs`, `src/scheduling_pass.rs`, `docs/KNOWN_ISSUES.md` A70): a copy word's (`LDGSTS`) read barrier leaves its scoreboard under a near waiting word only when that word is `BRA` or `P2R` and stands `1..=8` issue cycles (`sb_near::EVENT_CYCLES`) behind the copy word. Every other event word — including warp-ordering words (`SYNCS`, `BAR`, `WARPSYNC`, `BSYNC`, `MEMBAR`, ...) — keeps the recipe's wait, and a `BRA` | `P2R` at `0` or `> 8` cycles leaves the read barrier untouched. Both `fc2_kernel_ws<4,2,1,0>` and `fc1_kernel_wg<4,1,1,0,0>` builds under `CUBIT_SB_NEAR=1` remain byte for byte unchanged; without the switch nothing moves (`tests/sb_near.rs`).

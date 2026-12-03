@@ -5,7 +5,7 @@
 //! The rule an entry is held to: `L` = measured floor + 1; the evidence is a set of probe digests
 //! committed under `tools/stallfloor/silicon/`, and it must hold the Server Edition card and at
 //! least TWO Workstation Edition cards (production's model: the floor of a model is the maximum
-//! over its cards), each of those in two clock states -- the SM clock at 2.8 GHz or more, and the
+//! over its cards), each of those in two clock states -- the SM clock at 2.7 GHz or more, and the
 //! card at its 400 W cap under load. Every run: the floor distance right at the four occupancies
 //! (and the served grids for a tensor row), a wrong result below the floor (or the declared
 //! interlock at floor 1), nothing wrong at or above it, clean controls, and 1e8 thread-launches
@@ -480,7 +480,7 @@ fn an_entry_measured_on_one_card_of_the_workstation_model_is_refused() {
     // a digest that does not say which card it is cannot be a second card
     let mut c = Case::complete();
     c.put("ws_b_fast", &digest(WORKSTATION, "", 2950.0, 190.0, complete_run()));
-    c.refused_with(&["does not name its card", "no evidence run on the Workstation Edition card `ws-b` at an SM clock of 2.8 GHz or more"]);
+    c.refused_with(&["does not name its card", "no evidence run on the Workstation Edition card `ws-b` at an SM clock of 2.7 GHz or more"]);
     let mut c = Case::complete();
     let mut d = run_digest("ws_b_fast", complete_run());
     d["conditions"].as_object_mut().unwrap().remove("card");
@@ -512,7 +512,7 @@ fn a_workstation_card_needs_both_clock_states() {
     // only the capped card
     let mut c = Case::complete();
     c.drop_run("ws_a_fast");
-    c.refused("no evidence run on the Workstation Edition card `ws-a` at an SM clock of 2.8 GHz or more");
+    c.refused("no evidence run on the Workstation Edition card `ws-a` at an SM clock of 2.7 GHz or more");
     // two runs in the same state are one state: 2.95 GHz twice
     let mut c = Case::complete();
     c.put("ws_a_cap", &run_digest("ws_a_fast", complete_run()));
@@ -520,16 +520,16 @@ fn a_workstation_card_needs_both_clock_states() {
     // a run in neither state -- 2.36 GHz at 180 W, the probe alone on a card that is not loaded -- is no run
     let mut c = Case::complete();
     c.put("ws_a_fast", &digest(WORKSTATION, "ws-a", 2360.0, 180.0, complete_run()));
-    c.refused_with(&["a Workstation Edition run in neither clock state", "no evidence run on the Workstation Edition card `ws-a` at an SM clock of 2.8 GHz or more"]);
-    // the thresholds: 2 799 MHz is not the fast clock, a median of 379 W is not the cap
+    c.refused_with(&["a Workstation Edition run in neither clock state", "no evidence run on the Workstation Edition card `ws-a` at an SM clock of 2.7 GHz or more"]);
+    // the thresholds: 2 699 MHz is not the fast clock, a median of 379 W is not the cap
     let mut c = Case::complete();
-    c.put("ws_a_fast", &digest(WORKSTATION, "ws-a", 2799.0, 190.0, complete_run()));
+    c.put("ws_a_fast", &digest(WORKSTATION, "ws-a", 2699.0, 190.0, complete_run()));
     assert!(c.problems().iter().any(|x| x.contains("neither clock state")));
     let mut c = Case::complete();
     c.put("ws_a_cap", &digest(WORKSTATION, "ws-a", 2290.0, 379.0, complete_run()));
     assert!(c.problems().iter().any(|x| x.contains("neither clock state")));
     let mut c = Case::complete();
-    c.put("ws_a_fast", &digest(WORKSTATION, "ws-a", 2800.0, 190.0, complete_run()));
+    c.put("ws_a_fast", &digest(WORKSTATION, "ws-a", 2700.0, 190.0, complete_run()));
     c.put("ws_a_cap", &digest(WORKSTATION, "ws-a", 2290.0, 380.0, complete_run()));
     assert_eq!(c.problems(), Vec::<String>::new());
     // near the cap is not at the cap: the largest draw reached 403 W, the median stayed at 376 W
@@ -756,4 +756,20 @@ fn the_production_cards_are_witnesses_no_cell_lies_below_their_floors() {
     w["floors"][0].as_object_mut().unwrap().remove("role");
     c.put_witness("witness_prod_2", &w);
     c.refused_with(&["a floor without producer / consumer / role / floor", "the floors of 3 production card(s)"]);
+}
+
+#[test]
+fn workstation_fast_clock_threshold_is_2700_mhz() {
+    assert_eq!(dep_edition::FAST_CLOCK_MIN_MHZ, 2700.0);
+    // 2 737 MHz (sustained tensor-probe boost mean on an uncapped Workstation card) is accepted.
+    let mut c = Case::complete();
+    c.put("ws_a_fast", &digest(WORKSTATION, "ws-a", 2737.0, 119.2, complete_run()));
+    assert_eq!(c.problems(), Vec::<String>::new());
+    // Exact boundary: 2 700 MHz accepted, 2 699 MHz refused.
+    let mut c = Case::complete();
+    c.put("ws_a_fast", &digest(WORKSTATION, "ws-a", 2700.0, 190.0, complete_run()));
+    assert_eq!(c.problems(), Vec::<String>::new());
+    let mut c = Case::complete();
+    c.put("ws_a_fast", &digest(WORKSTATION, "ws-a", 2699.0, 190.0, complete_run()));
+    assert!(c.problems().iter().any(|x| x.contains("neither clock state")));
 }

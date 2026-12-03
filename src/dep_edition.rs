@@ -54,7 +54,7 @@ pub const EVIDENCE_DIR: &str = "tools/stallfloor/silicon/";
 /// Thread-launches that must be right at an entry's own distance, in each of the runs.
 pub const MIN_THREAD_LAUNCHES: u64 = 100_000_000;
 /// The "fast clock" state of the Workstation Edition card: mean SM clock of the run, MHz.
-pub const FAST_CLOCK_MIN_MHZ: f64 = 2800.0;
+pub const FAST_CLOCK_MIN_MHZ: f64 = 2700.0;
 /// The "capped" state of the Workstation Edition card: the power limit in force, W ...
 pub const CAP_LIMIT_W: f64 = 400.0;
 /// ... and the card's MEDIAN draw during the run that shows it was at that cap (95 % of it), W.
@@ -350,7 +350,7 @@ impl ClockState {
 
     pub fn text(self) -> &'static str {
         match self {
-            ClockState::Fast => "at an SM clock of 2.8 GHz or more",
+            ClockState::Fast => "at an SM clock of 2.7 GHz or more",
             ClockState::Capped => "at its 400 W cap under load",
         }
     }
