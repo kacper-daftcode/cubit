@@ -4,6 +4,19 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-03 (engine unit E2/L1a: FP32x2 source shapes of `FADD2` / `FMUL2` / `FFMA2`)
+
+- On SM100a and SM103a (gated on `is_sm103a_encoding_family`; SM120 and SM121a tables and print/encode
+  behavior are unchanged), `FADD2`, `FMUL2`, and `FFMA2` share one measured source-shape bit mapping and
+  one printer/encoder guard (`src/table.rs`, `src/encoder.rs`, `src/printer.rs`). Measured register and
+  uniform-register families use real table fields from blackwell-isa `eae82ec0` (`FADD2_R_R_R`,
+  `FFMA2_R_R_R_R`, `FMUL2_R_R_R` `` and `RZ`, `FADD2_R_R_UR`, `FMUL2_R_R_UR`, `FFMA2_R_R_R_UR`),
+  supporting independent per-operand `.reuse` (including 532 FlashMLA `FMUL2` words / 2,510 occurrences)
+  and refusing unowned `[75:74]` on three-token rows.
+- Added `tests/engine_l1_fp32x2_shapes.rs`, `tests/engine_l1_reuse_controls.rs`, and 11 `hidden_b300_*`
+  FP32x2 regression tests with complete-word nvdisasm fixtures; updated census pins (`docs/KNOWN_ISSUES.md`
+  A72; CPU/SASS encoding evidence only, no GPU execution or timing claim).
+
 ## Unreleased — 2026-12-03 (warp-specialized SM120 scheduling, direct `LDGSTS` write barriers, drainless `CUBIT_SYNC_CLASSES` MMA, predicate-invariant path sensitivity, and `CUBIT_TENSOR_YIELD=hmma`)
 
 - **Direct `LDGSTS` write barriers and CFG-aware barrier parking** (`src/sync_class.rs`, `src/scheduling_pass.rs`, `src/store_paths.rs`, `src/sb_flow.rs`, `tests/ldgsts_wb.rs`):
