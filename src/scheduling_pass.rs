@@ -6872,6 +6872,7 @@ fn reallocate_barriers_in(
                 waits: crate::store_paths::waits(&insns[j]),
                 rb: insns[j].ctrl.read_bar,
                 wb: insns[j].ctrl.write_bar,
+                stall: insns[j].ctrl.stall,
                 reads: reads[j].clone(),
                 writes: writes[j].clone(),
                 constant: matches!(insns[j].opcode.as_str(), "LDC" | "LDCU" | "S2R" | "S2UR" | "CS2R" | "CS2UR"),
@@ -6885,7 +6886,7 @@ fn reallocate_barriers_in(
                     })
                     .flat_map(|ur| [rk(true, ur), rk(true, ur + 1)])
                     .collect(),
-                event: crate::wait_drained::ordered_event(&insns[j]),
+                event: matches!(insns[j].opcode.as_str(), "BRA" | "P2R"),
                 in_copy_loop: copy_loops.iter().any(|&(top, back)| top <= j && j <= back),
                 guarded: guarded[j],
                 free: !insns[j].hand_sched,

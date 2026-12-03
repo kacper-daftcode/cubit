@@ -4,6 +4,10 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-03 (`CUBIT_SB_NEAR=1` clause (i): narrow the copy-word read-barrier clause to `BRA` | `P2R` within `1..=8` issue cycles)
+
+- **Clause (i) of `CUBIT_SB_NEAR=1` now matches the measured key exactly** (`src/sb_near.rs`, `src/scheduling_pass.rs`, `docs/KNOWN_ISSUES.md` A70): a copy word's (`LDGSTS`) read barrier leaves its scoreboard under a near waiting word only when that word is `BRA` or `P2R` and stands `1..=8` issue cycles (`sb_near::EVENT_CYCLES`) behind the copy word. Every other event word — including warp-ordering words (`SYNCS`, `BAR`, `WARPSYNC`, `BSYNC`, `MEMBAR`, ...) — keeps the recipe's wait, and a `BRA` | `P2R` at `0` or `> 8` cycles leaves the read barrier untouched. Both `fc2_kernel_ws<4,2,1,0>` and `fc1_kernel_wg<4,1,1,0,0>` builds under `CUBIT_SB_NEAR=1` remain byte for byte unchanged; without the switch nothing moves (`tests/sb_near.rs`).
+
 ## Unreleased — 2026-12-03 (`CUBIT_FLAG_RULE=<1 | kinds | none>`, opt-in with `CUBIT_SCHED2_LAT`: one end pass that writes the yield flag bit alone from the written stall counts, with the stripped plain kinds as a datum of the switch)
 
 - **One end pass behind every stall-moving pass and `settle_reuse`, in front of the encoder** (`src/flag_rule.rs`, `docs/KNOWN_ISSUES.md` A74). Without the variable nothing runs and every product stays byte for byte. Under the variable, on every non-frozen word the pass writes only `yield_flag` (and drops `.reuse` marks on words it leaves flagless; stalls, wait masks and barriers stay untouched):

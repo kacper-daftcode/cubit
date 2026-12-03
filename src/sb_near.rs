@@ -22,8 +22,9 @@
 //!   scoreboard** (one armed between the two). Two kinds of uses, and no other:
 //!   **the result of a constant load or of a register read** (`LDC`, `LDCU`, `S2R`, `S2UR`,
 //!   `CS2R`, `CS2UR`), under any word that is no waiter of the use and reads and rewrites
-//!   nothing the setter writes; and **the read barrier of a copy word, under the word of an
-//!   ordered event** (`wait_drained::ordered_event`) that is no waiter of the use.
+//!   nothing the setter writes; and **the read barrier of a copy word, under a `BRA` or `P2R`
+//!   event word at `1..=8` issue cycles (`EVENT_CYCLES`)** that is no waiter of the use (every
+//!   other event word — including warp-ordering words — keeps the recipe's wait).
 //!   **A named use takes the lowest scoreboard that is EMPTY over its flight by the fields**:
 //!   nothing pending there on any path while the use is in flight, nothing armed there inside
 //!   the flight, no word of the flight that waits it but the words that need the use; never
@@ -74,12 +75,12 @@ use crate::scheduling_pass as sp;
 const NB: usize = sp::NUM_BARRIERS;
 
 /// How far behind a setter the first wait of its scoreboard may stand for the use to be named,
-/// in words on a path: the farthest of the shapes the rule was written on -- the second
-/// constant load of a batch and the first reader of the batch -- stands seven words apart and
-/// a reach of twelve names no further use in that loop, and it is counted in words, not in
-/// cycles, because the allocator runs in front of the passes that raise and lower the stall
-/// fields.
+/// in words on a path (clause (ii), near constant load or register read).
 pub(crate) const REACH: usize = 8;
+
+/// Maximum issue-cycle distance (`1..=8`) from a copy word to a `BRA` | `P2R` event word for
+/// clause (i) (the read barrier of a copy word).
+pub(crate) const EVENT_CYCLES: u32 = 8;
 
 /// A word as the rule reads it: its fields as the allocation left them, and what it is.
 #[derive(Clone, Debug, Default)]
@@ -90,6 +91,8 @@ pub(crate) struct Word {
     pub rb: u8,
     /// its write barrier (7: none)
     pub wb: u8,
+    /// its current stall count in issue cycles (used by clause (i))
+    pub stall: u8,
     /// the registers it reads and the registers it writes, as the allocator keys them
     pub reads: Vec<u16>,
     pub writes: Vec<u16>,
@@ -99,7 +102,7 @@ pub(crate) struct Word {
     pub copy: bool,
     /// of a copy word: the uniform register of its descriptor, as the allocator keys registers
     pub desc: Vec<u16>,
-    /// the word of an ordered event (`wait_drained::ordered_event`)
+    /// a `BRA` or `P2R` event word (clause (i); every other event word keeps the recipe's wait)
     pub event: bool,
     /// inside the innermost loop round a copy word
     pub in_copy_loop: bool,
@@ -145,6 +148,44 @@ fn reach(paths: &[Vec<usize>], waits: &[u8], s: usize, b: u8) -> (Vec<usize>, Ve
             }
         }
         front = next;
+    }
+    ((0..n).filter(|&k| first[k]).collect(), passed)
+}
+
+/// From the issue of copy word `s`, along every path within `1..=EVENT_CYCLES` issue cycles:
+/// the first words that wait scoreboard `b`, and the words passed in front of them (`s` among them).
+fn reach_cycles(
+    paths: &[Vec<usize>],
+    words: &[Word],
+    waits: &[u8],
+    s: usize,
+    b: u8,
+) -> (Vec<usize>, Vec<bool>) {
+    let n = waits.len();
+    let bit = 1u8 << b;
+    let max_c = EVENT_CYCLES as usize;
+    let mut passed = vec![false; n];
+    let mut first = vec![false; n];
+    let mut seen = vec![vec![false; max_c + 1]; n];
+    passed[s] = true;
+    seen[s][0] = true;
+    let mut stack: Vec<(usize, usize)> = vec![(s, 0)];
+    while let Some((j, d)) = stack.pop() {
+        let nd = d.saturating_add(words[j].stall as usize);
+        if nd > max_c {
+            continue;
+        }
+        for &k in &paths[j] {
+            if waits[k] & bit != 0 {
+                if (1..=max_c).contains(&nd) {
+                    first[k] = true;
+                }
+            } else if !seen[k][nd] {
+                seen[k][nd] = true;
+                passed[k] = true;
+                stack.push((k, nd));
+            }
+        }
     }
     ((0..n).filter(|&k| first[k]).collect(), passed)
 }
@@ -222,9 +263,13 @@ pub(crate) fn moves(paths: &[Vec<usize>], words: &[Word], uses: &[UseView], lowe
         // the load that leaves goes THROUGH it: it reads nothing of that load
         let needs = |x: usize| mine.setters.contains(&x) || ends(x);
         // ---- named: a first wait of the scoreboard inside the reach that needs nothing of the use and no
-        // younger use there -- under a read barrier, only the word of an ordered event ----
+        // younger use there -- under a read barrier, only a `BRA` | `P2R` event word at `1..=8` cycles ----
         let waits: Vec<u8> = fields.iter().map(|f| f.0).collect();
-        let (first, between) = reach(paths, &waits, s, b);
+        let (first, between) = if is_rb {
+            reach_cycles(paths, words, &waits, s, b)
+        } else {
+            reach(paths, &waits, s, b)
+        };
         let without_need: Vec<usize> = first
             .into_iter()
             .filter(|&x| {
@@ -320,7 +365,7 @@ mod tests {
     /// A straight line of `n` plain words that cubit schedules.
     fn line(n: usize) -> (Vec<Vec<usize>>, Vec<Word>) {
         let paths = (0..n).map(|j| if j + 1 < n { vec![j + 1] } else { Vec::new() }).collect();
-        let words = (0..n).map(|_| Word { rb: 7, wb: 7, free: true, can_wait: true, ..Word::default() }).collect();
+        let words = (0..n).map(|_| Word { rb: 7, wb: 7, stall: 1, free: true, can_wait: true, ..Word::default() }).collect();
         (paths, words)
     }
     fn wb(setters: &[usize], waiters: &[usize], colour: u8) -> UseView {
@@ -566,5 +611,22 @@ mod tests {
                 Move { read_barrier: false, setter: 6, from: 0, to: 2, waiters: vec![10] },
             ]
         );
+    }
+
+    #[test]
+    fn clause_one_requires_cycles_one_to_eight() {
+        let (paths, mut words, uses) = a_copy_word_in_front_of_an_event_word();
+        // 0 cycles -> stays
+        words[4].stall = 0;
+        assert!(moves(&paths, &words, &uses, 0).is_empty(), "0 cycles is outside 1..=8");
+        // 1 cycle -> moves
+        words[4].stall = 1;
+        assert_eq!(moves(&paths, &words, &uses, 0).len(), 1, "1 cycle is inside 1..=8");
+        // 8 cycles -> moves
+        words[4].stall = 8;
+        assert_eq!(moves(&paths, &words, &uses, 0).len(), 1, "8 cycles is inside 1..=8");
+        // 9 cycles -> stays
+        words[4].stall = 9;
+        assert!(moves(&paths, &words, &uses, 0).is_empty(), "9 cycles is outside 1..=8");
     }
 }

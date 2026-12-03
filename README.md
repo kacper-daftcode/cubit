@@ -177,9 +177,10 @@ colouring, and there a word comes to wait a scoreboard a few words behind a sett
 nor rewrites — the rewriter of a load's address register behind a register read, the reader of another load of
 the batch, a branch that releases a far read barrier one word behind a copy word. Under the switch, at the end
 of the allocation and on the fields as they stand, two kinds of uses in the innermost loop round an `LDGSTS`
-whose first waiting word stands at most eight words behind the setter — the result of `LDC`, `LDCU`, `S2R`,
-`S2UR`, `CS2R` or `CS2UR` under any such word, the read barrier of a copy word under the word of an ordered
-event — take the lowest scoreboard that is empty over their flight: nothing pending there, nothing armed there,
+— the result of `LDC`, `LDCU`, `S2R`, `S2UR`, `CS2R` or `CS2UR` whose first waiting word stands at most eight
+words behind the setter, and the read barrier of a copy word whose first waiting word is `BRA` or `P2R` at
+`1..=8` issue cycles behind it (every other event word, including warp-ordering words, keeps the recipe's
+wait) — take the lowest scoreboard that is empty over their flight: nothing pending there, nothing armed there,
 no word that waits it but the words that need the use; never below the copy group's. A load of a batch leaves
 the batch as a use of its own; the first word that needs the use on every path waits the new number, and the
 registers of a moved copy word count the uniform register of its descriptor. No wait bit comes off and no

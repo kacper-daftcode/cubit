@@ -430,3 +430,62 @@ fn a_load_that_leaves_its_batch_is_waited_by_its_own_reader_and_not_by_the_other
     assert_eq!(near.word("IADD.64 R32,").wait, vec![d], "{:#?}", near.words);
     assert_eq!(near.word("IADD3 R16,").wait, vec![b], "{:#?}", near.words);
 }
+
+/// A loop that holds a copy word. In front of it a shared load (`LDS R16`) whose write barrier shares
+/// the copy word's scoreboard; directly behind the copy word stands a warp-ordering word (`SYNCS.PHASECHK`)
+/// that reads `R16` (so it waits that scoreboard) and rewrites nothing of the copy word.
+const A_COPY_WORD_IN_FRONT_OF_A_WARP_ORDERING_WORD: &str = "    S2R R2, SR_TID.X ;
+    MOV R6, R2 ;
+    MOV R7, RZ ;
+    MOV R12, RZ ;
+    MOV R18, R2 ;
+    MOV R20, RZ ;
+L_top:
+    ISETP.GE.AND P0, PT, R20, 0x8, PT ;
+    @P0 BRA L_out ;
+    ISETP.NE.AND P3, PT, R2, RZ, PT ;
+    LDS R16, [R18+0x100] ;
+    LDGSTS.E [R12+0x2000], desc[UR8][R6.64], P3 ;
+    SYNCS.PHASECHK.TRANS64.TRYWAIT P1, [R18+URZ], R16 ;
+    IADD3 R6, PT, PT, R6, 0x4, RZ ;
+    IADD3 R20, PT, PT, R20, 0x1, RZ ;
+    BRA L_top ;
+L_out:
+    STG.E desc[UR8][R6.64], R2 ;
+    EXIT ;
+";
+
+#[test]
+fn a_warp_ordering_word_behind_a_copy_word_keeps_the_recipes_wait() {
+    let (base, near) = both(A_COPY_WORD_IN_FRONT_OF_A_WARP_ORDERING_WORD);
+    let r = base.rb("LDGSTS.E");
+    assert_eq!(base.wb("LDS R16"), r, "{:#?}", base.words);
+    assert!(base.word("SYNCS.PHASECHK").wait.contains(&r), "{:#?}", base.words);
+    // Clause (i) only matches BRA | P2R; a warp-ordering word (SYNCS) keeps the recipe's wait.
+    assert_eq!(near.rb("LDGSTS.E"), r, "LDGSTS must keep scoreboard {r} behind SYNCS: {:#?}", near.words);
+    assert_eq!(base.cubin, near.cubin, "nothing may move for a warp-ordering event word: {:#?}", near.words);
+}
+
+#[test]
+fn clause_one_asks_cycles_one_to_eight_not_words() {
+    // Two words behind LDGSTS (inside the 8-word reach), at 9 issue cycles (LDGSTS S04 + MOV S05):
+    // clause (i) requires 1..=8 issue cycles, so LDGSTS must keep its scoreboard.
+    let far = A_COPY_WORD_IN_FRONT_OF_AN_EVENT_WORD.replace(
+        "    P2R R16, PR, RZ, 0x1 ;\n",
+        "    [B------:R-:W-:-:S05] MOV R40, R2 ;\n    P2R R16, PR, RZ, 0x1 ;\n",
+    );
+    let (base_far, near_far) = both(&far);
+    let r = base_far.rb("LDGSTS.E");
+    assert_eq!(base_far.word("P2R R16,").wait, vec![r], "{:#?}", base_far.words);
+    assert_eq!(near_far.rb("LDGSTS.E"), r, "distance > 8 cycles must NOT move LDGSTS: {:#?}", near_far.words);
+    assert_eq!(base_far.cubin, near_far.cubin, "nothing moves past 8 cycles");
+
+    // At exactly 8 issue cycles (LDGSTS S04 + MOV S04): P2R is inside 1..=8 cycles and moves LDGSTS.
+    let inside = A_COPY_WORD_IN_FRONT_OF_AN_EVENT_WORD.replace(
+        "    P2R R16, PR, RZ, 0x1 ;\n",
+        "    [B------:R-:W-:-:S04] MOV R40, R2 ;\n    P2R R16, PR, RZ, 0x1 ;\n",
+    );
+    let (base_in, near_in) = both(&inside);
+    let r_in = base_in.rb("LDGSTS.E");
+    assert_ne!(near_in.rb("LDGSTS.E"), r_in, "within 1..=8 cycles P2R must move LDGSTS: {:#?}", near_in.words);
+}
