@@ -68,7 +68,7 @@
 
 use crate::ir::Instruction;
 use crate::scheduling_pass as sp;
-use crate::store_paths::{executes, guard_need, waits, Facts, Flow, FACT_STATE_BUDGET};
+use crate::store_paths::{executes, waits, Facts, Flow, FACT_STATE_BUDGET};
 use crate::table::IsaTable;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
@@ -176,7 +176,7 @@ impl Walker<'_> {
     /// walk is used up.
     fn readers(&self, p: usize, reg: (bool, u16), wb: u8, correlate: bool) -> Option<Hits> {
         let insns = self.insns;
-        let start = guard_need(&insns[p]).map_or(Facts::default(), |(n, need)| Facts::default().with(n, need));
+        let start = if correlate { self.flow.entry_facts_for(p) } else { Facts::default() };
         let mut hits = Hits { found: BTreeMap::new(), ended: false };
         // state: (word, predicate facts, the barrier was recycled)
         let mut seen: HashSet<(usize, Facts, bool)> = HashSet::new();
@@ -231,7 +231,7 @@ impl Walker<'_> {
     /// (`BAR` / `BARRIER`) reached on a path with no wait on `wb`.
     fn ldgsts_barriers(&self, p: usize, wb: u8, correlate: bool) -> Option<Hits> {
         let insns = self.insns;
-        let start = guard_need(&insns[p]).map_or(Facts::default(), |(n, need)| Facts::default().with(n, need));
+        let start = if correlate { self.flow.entry_facts_for(p) } else { Facts::default() };
         let mut hits = Hits { found: BTreeMap::new(), ended: false };
         let mut seen: HashSet<(usize, Facts)> = HashSet::new();
         let mut heap: BinaryHeap<Reverse<(u32, usize, Facts)>> = BinaryHeap::new();
@@ -275,7 +275,7 @@ impl Walker<'_> {
     fn overwriters(&self, m: usize, reg: (bool, u16), release: u8, late: bool, correlate: bool) -> Option<Hits> {
         const LOAD_ADDR_LATCH: u32 = 3;
         let insns = self.insns;
-        let start = guard_need(&insns[m]).map_or(Facts::default(), |(n, need)| Facts::default().with(n, need));
+        let start = if correlate { self.flow.entry_facts_for(m) } else { Facts::default() };
         let mut hits = Hits { found: BTreeMap::new(), ended: false };
         let mut seen: HashSet<(usize, Facts)> = HashSet::new();
         let mut heap: BinaryHeap<Reverse<(u32, usize, Facts)>> = BinaryHeap::new();

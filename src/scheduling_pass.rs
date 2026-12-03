@@ -3211,6 +3211,10 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
         }
     }
 
+    // Predicate-invariant flow view: detects when a producer and a text-order reader sit in
+    // mutually exclusive warp-specialized roles (`@P0 BRA` / `@!P0 BRA`, `@UP0 BRA`, `BRA.U UP0`)
+    // guarded by a predicate that is never rewritten on any path leaving the producer.
+    let pred_flow = crate::store_paths::Flow::new(insns);
     let mut gpr_owner: [Option<(usize, Option<u8>, usize)>; 256] = [None; 256];
     let mut ureg_owner: [Option<(usize, Option<u8>, usize)>; 72] = [None; 72];
     // BUG-110: a barrier may be armed by a WHOLE BATCH of producers between
@@ -3280,6 +3284,9 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
             let owner = if is_u { ureg_owner.get(reg as usize).copied().flatten() }
                         else { gpr_owner[reg as usize] };
             if let Some((pidx, maybe_wb, pclock)) = owner {
+                if pred_flow.are_predicate_disjoint(pidx, i) {
+                    continue;
+                }
                 let frozen = insn.hand_sched || insns[pidx].hand_sched;
                 match maybe_wb {
                     Some(b) => {
@@ -3497,43 +3504,76 @@ pub fn report_hazards_on_paths(insns: &[Instruction]) -> PathHazards {
             }
         }
     };
-    let c = crate::cfg_flow::Cfg::build(insns);
-    let mut state: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
-    let mut reached = vec![false; n];
-    reached[0] = true;
-    let mut work: Vec<usize> = vec![0];
-    while let Some(j) = work.pop() {
-        let mut s = state[j].clone();
-        waited(&mut s, &insns[j]);
-        for (is_u, reg) in dest_regs(&insns[j]) {
-            if let Some(k) = key(is_u, reg) {
-                clear(&mut s, &of_key[k]);
-            }
-        }
-        for &id in &of_word[j] {
-            s[id / 64] |= 1u64 << (id % 64);
-        }
-        for &t in &c.succ[j] {
-            let mut grew = !reached[t];
-            for (a, b) in state[t].iter_mut().zip(&s) {
-                if *b & !*a != 0 {
-                    *a |= *b;
-                    grew = true;
+    let flow = crate::store_paths::Flow::new(insns);
+    let run_df = |correlate: bool| -> Option<std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>>> {
+        let mut state: std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>> = std::collections::HashMap::new();
+        let f0 = crate::store_paths::Facts::default();
+        state.insert((0, f0), vec![0u64; words]);
+        let mut work: Vec<(usize, crate::store_paths::Facts)> = vec![(0, f0)];
+        while let Some((j, f)) = work.pop() {
+            let mut s = state[&(j, f)].clone();
+            let runs = crate::store_paths::executes(&insns[j], f) && !crate::sync_class::never_executes(&insns[j]);
+            if runs {
+                waited(&mut s, &insns[j]);
+                for (is_u, reg) in dest_regs(&insns[j]) {
+                    if let Some(k) = key(is_u, reg) {
+                        clear(&mut s, &of_key[k]);
+                    }
+                }
+                for &id in &of_word[j] {
+                    s[id / 64] |= 1u64 << (id % 64);
                 }
             }
-            if grew {
-                reached[t] = true;
-                work.push(t);
+            for (t, g) in flow.succ(j, f, correlate) {
+                let is_new = !state.contains_key(&(t, g));
+                if is_new && correlate && state.len() >= crate::store_paths::FACT_STATE_BUDGET {
+                    return None;
+                }
+                let entry = state.entry((t, g)).or_insert_with(|| vec![0u64; words]);
+                let mut grew = is_new;
+                for (a, b) in entry.iter_mut().zip(&s) {
+                    if *b & !*a != 0 {
+                        *a |= *b;
+                        grew = true;
+                    }
+                }
+                if grew {
+                    work.push((t, g));
+                }
             }
         }
+        Some(state)
+    };
+    let state = run_df(true).unwrap_or_else(|| run_df(false).expect("uncorrelated dataflow has <= N states"));
+    // Collect reached facts per instruction in deterministic order.
+    let mut by_word: Vec<Vec<(crate::store_paths::Facts, Vec<u64>)>> = vec![Vec::new(); n];
+    for ((j, f), s) in state {
+        by_word[j].push((f, s));
+    }
+    for v in &mut by_word {
+        v.sort_by_key(|(f, _)| *f);
     }
     let mut found: std::collections::HashSet<(u32, bool, u16)> = std::collections::HashSet::new();
     let mut added = Vec::new();
     for (j, x) in insns.iter().enumerate() {
-        if !reached[j] {
+        if by_word[j].is_empty() || crate::sync_class::never_executes(x) {
             continue;
         }
-        let mut s = state[j].clone();
+        // Union pending bits across all reached predicate states where `x` actually executes.
+        let mut s = vec![0u64; words];
+        let mut any_exec = false;
+        for (f, st) in &by_word[j] {
+            if !crate::store_paths::executes(x, *f) {
+                continue;
+            }
+            any_exec = true;
+            for (a, b) in s.iter_mut().zip(st) {
+                *a |= *b;
+            }
+        }
+        if !any_exec {
+            continue;
+        }
         waited(&mut s, x);
         for (is_u, reg) in src_regs(x) {
             let Some(k) = key(is_u, reg) else { continue };
@@ -3700,36 +3740,55 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
         }
         dest_regs(x).into_iter().filter_map(|(is_u, reg)| key(is_u, reg).map(|k| (is_u, reg, k))).collect()
     };
-    let c = crate::cfg_flow::Cfg::build(insns);
-    let mut state: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
-    let mut reached = vec![false; n];
-    reached[0] = true;
-    let mut work: Vec<usize> = vec![0];
-    while let Some(j) = work.pop() {
-        let mut s = state[j].clone();
-        waited(&mut s, &insns[j]);
-        if !skipped(&insns[j]) {
-            for (_, _, k) in rewrites(&insns[j]) {
-                clear(&mut s, &of_key[k]);
-            }
-        }
-        for &id in &of_word[j] {
-            s[id / 64] |= 1u64 << (id % 64);
-        }
-        for &t in &c.succ[j] {
-            let mut grew = !reached[t];
-            for (a, b) in state[t].iter_mut().zip(&s) {
-                if *b & !*a != 0 {
-                    *a |= *b;
-                    grew = true;
+    let flow = crate::store_paths::Flow::new(insns);
+    let run_war_df = |correlate: bool| -> Option<std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>>> {
+        let mut state: std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>> = std::collections::HashMap::new();
+        let f0 = crate::store_paths::Facts::default();
+        state.insert((0, f0), vec![0u64; words]);
+        let mut work: Vec<(usize, crate::store_paths::Facts)> = vec![(0, f0)];
+        while let Some((j, f)) = work.pop() {
+            let mut s = state[&(j, f)].clone();
+            let runs = crate::store_paths::executes(&insns[j], f) && !never(&insns[j]);
+            if runs {
+                waited(&mut s, &insns[j]);
+                if !skipped(&insns[j]) {
+                    for (_, _, k) in rewrites(&insns[j]) {
+                        clear(&mut s, &of_key[k]);
+                    }
+                }
+                for &id in &of_word[j] {
+                    s[id / 64] |= 1u64 << (id % 64);
                 }
             }
-            if grew {
-                reached[t] = true;
-                work.push(t);
+            for (t, g) in flow.succ(j, f, correlate) {
+                let is_new = !state.contains_key(&(t, g));
+                if is_new && correlate && state.len() >= crate::store_paths::FACT_STATE_BUDGET {
+                    return None;
+                }
+                let entry = state.entry((t, g)).or_insert_with(|| vec![0u64; words]);
+                let mut grew = is_new;
+                for (a, b) in entry.iter_mut().zip(&s) {
+                    if *b & !*a != 0 {
+                        *a |= *b;
+                        grew = true;
+                    }
+                }
+                if grew {
+                    work.push((t, g));
+                }
             }
         }
+        Some(state)
+    };
+    let war_state = run_war_df(true).unwrap_or_else(|| run_war_df(false).expect("uncorrelated dataflow has <= N states"));
+    let mut war_by_word: Vec<Vec<(crate::store_paths::Facts, Vec<u64>)>> = vec![Vec::new(); n];
+    for ((j, f), s) in war_state {
+        war_by_word[j].push((f, s));
     }
+    for v in &mut war_by_word {
+        v.sort_by_key(|(f, _)| *f);
+    }
+    let c = crate::cfg_flow::Cfg::build(insns);
     // the fewest static cycles from the issue of `from` to the issue of `to` on a path that holds
     // no wait of `mask` and no word that rewrites the register `k`
     let fewest = |from: usize, to: usize, mask: u8, k: usize| -> Option<u32> {
@@ -3763,10 +3822,23 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
         None
     };
     for (j, x) in insns.iter().enumerate() {
-        if !reached[j] {
+        if war_by_word[j].is_empty() || never(x) {
             continue;
         }
-        let mut s = state[j].clone();
+        let mut s = vec![0u64; words];
+        let mut any_exec = false;
+        for (f, st) in &war_by_word[j] {
+            if !crate::store_paths::executes(x, *f) {
+                continue;
+            }
+            any_exec = true;
+            for (a, b) in s.iter_mut().zip(st) {
+                *a |= *b;
+            }
+        }
+        if !any_exec {
+            continue;
+        }
         waited(&mut s, x);
         for (is_u, reg, k) in rewrites(x) {
             let pending: Vec<usize> = of_key[k].iter().copied().filter(|&id| (s[id / 64] >> (id % 64)) & 1 == 1).collect();

@@ -71,18 +71,18 @@ pub struct StorePathFinding {
     pub distance: u32,
 }
 
-/// P0..P6 carry values; P7 is PT.
+/// P0..P6 carry values at bits 0..7; UP0..UP6 at bits 7..14. P7 (PT) / UP7 (UPT) are constants.
 const NPRED: u8 = 7;
 /// States one (store, register) walk may visit with predicate correlation before it falls back
 /// to the walk without it (at most one state per instruction; reports a superset).
 pub(crate) const FACT_STATE_BUDGET: usize = 60_000;
 
-/// Predicate values known on a path: from the last conditional branch on the predicate until an
-/// instruction writes it.
+/// Predicate values known on a path: from the last conditional branch on the predicate (vector
+/// `P0..P6` at bits `0..7`, uniform `UP0..UP6` at bits `7..14`) until an instruction writes it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub(crate) struct Facts {
-    known: u8,
-    value: u8,
+    known: u16,
+    value: u16,
 }
 
 impl Facts {
@@ -90,19 +90,68 @@ impl Facts {
         ((self.known >> n) & 1 == 1).then_some((self.value >> n) & 1 == 1)
     }
     pub(crate) fn with(self, n: u8, v: bool) -> Facts {
-        Facts { known: self.known | (1 << n), value: (self.value & !(1 << n)) | ((v as u8) << n) }
+        Facts { known: self.known | (1 << n), value: (self.value & !(1 << n)) | ((v as u16) << n) }
     }
-    fn without(self, mask: u8) -> Facts {
+    fn without(self, mask: u16) -> Facts {
         Facts { known: self.known & !mask, value: self.value & !mask }
+    }
+    /// Intersection (must-hold meet) of two predicate fact sets at a CFG join point.
+    pub(crate) fn meet(self, other: Facts) -> Facts {
+        let same = !(self.value ^ other.value);
+        let known = self.known & other.known & same;
+        Facts { known, value: self.value & known }
+    }
+    /// Bitmask of predicates known to hold opposite values in `self` and `other`.
+    pub(crate) fn contradicting_mask(self, other: Facts) -> u16 {
+        self.known & other.known & (self.value ^ other.value)
     }
 }
 
-/// (predicate, the value it must have for the instruction to execute) of a guard on P0..P6.
+/// (predicate slot, value it must have for the instruction to execute) of a guard on P0..P6
+/// (slots `0..7`) or UP0..UP6 (slots `7..14`).
 pub(crate) fn guard_need(ins: &Instruction) -> Option<(u8, bool)> {
     match &ins.guard {
         Some(g) if !g.uniform && g.pred < NPRED => Some((g.pred, !g.negated)),
+        Some(g) if g.uniform && g.pred < NPRED => Some((NPRED + g.pred, !g.negated)),
         _ => None,
     }
+}
+
+/// Branch predicate condition for correlation: either a guard `@P<n>`/`@UP<n>` (without extra
+/// branch-condition operands or `.DIV`/`.CONV`), or an operand-conditioned uniform branch
+/// `BRA.U UP<n>` / `BRA.U !UP<n>`.
+fn branch_pred_need(ins: &Instruction) -> Option<(u8, bool)> {
+    let div_conv = ins.opcode == "BRA" && (ins.opcode_full.contains(".DIV") || ins.opcode_full.contains(".CONV"));
+    if div_conv {
+        return None;
+    }
+    let has_other_op = ins.operands.iter().any(|o| {
+        matches!(
+            o,
+            crate::ir::Operand::Pred { .. }
+                | crate::ir::Operand::Reg { .. }
+                | crate::ir::Operand::UReg { .. }
+        )
+    });
+    if has_other_op {
+        return None;
+    }
+    let upreds: Vec<(u8, bool)> = ins
+        .operands
+        .iter()
+        .filter_map(|o| match o {
+            crate::ir::Operand::UPred { num, neg } if *num < NPRED => Some((*num, !*neg)),
+            _ => None,
+        })
+        .collect();
+    if let Some(g) = guard_need(ins) {
+        return upreds.is_empty().then_some(g);
+    }
+    if ins.opcode == "BRA" && ins.guard.is_none() && upreds.len() == 1 {
+        let (num, need) = upreds[0];
+        return Some((NPRED + num, need));
+    }
+    None
 }
 
 /// Does the instruction execute on a path with these facts? An unknown predicate may be true.
@@ -146,12 +195,59 @@ fn gpr_dests(ins: &Instruction) -> Vec<u8> {
     v
 }
 
-/// The predicates P0..P6 an instruction writes, as a mask.
-fn pred_dests(ins: &Instruction) -> u8 {
-    let mut m = 0u8;
+/// The predicates P0..P6 (bits `0..7`) and UP0..UP6 (bits `7..14`) an instruction writes, as a mask.
+/// Combines `sp::dest_regs`, `pred_liveness::pred_xfer(Strict)`, `sync_class::result_pred`, and
+/// explicit predicate-writing opcodes (`R2P`, `UR2UP`, `UPLOP3`, `UFSETP`, `DSETP`, `HSETP2`, etc.)
+/// so kills remain sound even when `CUBIT_SYNC_CLASSES` is unset.
+pub(crate) fn pred_dests(ins: &Instruction) -> u16 {
+    let mut m = 0u16;
     for (u, r) in sp::dest_regs(ins) {
         if !u && (sp::PRED_KEY..sp::PRED_KEY + NPRED as u16).contains(&r) {
-            m |= 1 << (r - sp::PRED_KEY);
+            m |= 1u16 << (r - sp::PRED_KEY);
+        } else if u && (64..64 + NPRED as u16).contains(&r) {
+            m |= 1u16 << (NPRED as u16 + (r - 64));
+        }
+    }
+    let px = crate::pred_liveness::pred_xfer(ins, crate::pred_liveness::XferMode::Strict);
+    if px.known {
+        for p in px.defs {
+            if p < NPRED {
+                m |= 1u16 << p;
+            }
+        }
+        for up in px.udefs {
+            if up < NPRED {
+                m |= 1u16 << (NPRED + up);
+            }
+        }
+    }
+    if let Some((u, p)) = crate::sync_class::result_pred(ins) {
+        if p < NPRED {
+            m |= 1u16 << (if u { NPRED + p } else { p });
+        }
+    }
+    match ins.opcode.as_str() {
+        "R2P" => m |= (1u16 << NPRED) - 1,
+        "UR2UP" => m |= ((1u16 << NPRED) - 1) << NPRED,
+        "DSETP" | "HSETP2" | "PSETP" | "UFSETP" | "UPLOP3" | "UIMNMX" | "UVIMNMX" | "R2UR" => {
+            for o in ins.operands.iter().take(2) {
+                match o {
+                    crate::ir::Operand::Pred { num, .. } if *num < NPRED => m |= 1u16 << *num,
+                    crate::ir::Operand::UPred { num, .. } if *num < NPRED => m |= 1u16 << (NPRED + *num),
+                    _ => {}
+                }
+            }
+        }
+        _ => {
+            // Fail-safe for any other instruction whose operand 0 is a destination predicate
+            // (not BRA/EXIT/LDGSTS/stores).
+            if !matches!(ins.opcode.as_str(), "BRA" | "EXIT" | "LDGSTS" | "STG" | "STS" | "STL" | "ST") {
+                match ins.operands.first() {
+                    Some(crate::ir::Operand::Pred { num, .. }) if *num < NPRED => m |= 1u16 << *num,
+                    Some(crate::ir::Operand::UPred { num, .. }) if *num < NPRED => m |= 1u16 << (NPRED + *num),
+                    _ => {}
+                }
+            }
         }
     }
     m
@@ -164,16 +260,109 @@ pub(crate) struct Flow<'a> {
     /// no fall-through enters them) — where a dispatch may continue. Its table is in the
     /// constant section, not in the text, so each of them is a successor of every dispatch.
     indirect: Vec<usize>,
+    /// Must-hold predicate facts on entry to each instruction (forward intersection from entry 0).
+    /// Unreachable instructions hold `Facts::default()`.
+    must: Vec<Facts>,
 }
 
 impl<'a> Flow<'a> {
     pub(crate) fn new(insns: &'a [Instruction]) -> Self {
         let mut addr2idx = HashMap::new();
         for (i, ins) in insns.iter().enumerate() {
-            addr2idx.insert(ins.addr, i);
+            let a = if ins.addr > 0 || i == 0 { ins.addr } else { (i * 16) as u32 };
+            addr2idx.entry(a).or_insert(i);
         }
         let indirect = crate::cfg_flow::Cfg::build(insns).indirect_targets;
-        Flow { insns, addr2idx, indirect }
+        let mut flow = Flow { insns, addr2idx, indirect, must: vec![Facts::default(); insns.len()] };
+        flow.compute_must_facts();
+        flow
+    }
+
+    fn compute_must_facts(&mut self) {
+        let n = self.insns.len();
+        if n == 0 {
+            return;
+        }
+        let mut in_facts: Vec<Option<Facts>> = vec![None; n];
+        in_facts[0] = Some(Facts::default());
+        let mut work = vec![0usize];
+        while let Some(i) = work.pop() {
+            let f = in_facts[i].unwrap();
+            for (j, f_out) in self.succ(i, f, true) {
+                match in_facts[j] {
+                    None => {
+                        in_facts[j] = Some(f_out);
+                        work.push(j);
+                    }
+                    Some(cur) => {
+                        let m = cur.meet(f_out);
+                        if m != cur {
+                            in_facts[j] = Some(m);
+                            work.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        for (i, f) in in_facts.into_iter().enumerate() {
+            if let Some(f) = f {
+                self.must[i] = f;
+            }
+        }
+    }
+
+    /// Must-hold predicate facts when instruction `i` executes (entry must-facts refined by `i`'s own guard).
+    pub(crate) fn entry_facts_for(&self, i: usize) -> Facts {
+        let mut f = self.must.get(i).copied().unwrap_or_default();
+        if let Some((n, need)) = guard_need(&self.insns[i]) {
+            f = f.with(n, need);
+        }
+        f
+    }
+
+    /// Sound invariant-predicate disjointness test: returns `true` iff `pidx` and `cidx` require
+    /// opposite values of some predicate `k` (`P0..P6` or `UP0..UP6`) that is NEVER written by
+    /// `pidx` or any instruction reachable from `pidx` under correlated control flow.
+    /// When `true`, no warp execution can execute `pidx` and later reach `cidx`.
+    pub(crate) fn are_predicate_disjoint(&self, pidx: usize, cidx: usize) -> bool {
+        if pidx >= self.insns.len() || cidx >= self.insns.len() {
+            return false;
+        }
+        let fp = self.entry_facts_for(pidx);
+        let fc = self.entry_facts_for(cidx);
+        let contra = fp.contradicting_mask(fc);
+        if contra == 0 {
+            return false;
+        }
+        let mut written = pred_dests(&self.insns[pidx]);
+        if (contra & !written) == 0 {
+            return false;
+        }
+        // Walk correlated paths from `pidx` starting with `fp` to check whether any contradicting
+        // predicate bit can ever be rewritten after `pidx` executes.
+        let mut seen: HashSet<(usize, Facts)> = HashSet::new();
+        let mut work: Vec<(usize, Facts)> = self.succ(pidx, fp, true);
+        while let Some((j, f)) = work.pop() {
+            if !seen.insert((j, f)) {
+                continue;
+            }
+            if seen.len() > FACT_STATE_BUDGET {
+                // Fail-closed: cannot prove disjointness within state budget.
+                return false;
+            }
+            if executes(&self.insns[j], f) && !crate::sync_class::never_executes(&self.insns[j]) {
+                written |= pred_dests(&self.insns[j]);
+                if (contra & !written) == 0 {
+                    return false;
+                }
+            }
+            for next in self.succ(j, f, true) {
+                if !seen.contains(&next) {
+                    work.push(next);
+                }
+            }
+        }
+        (contra & !written) != 0
     }
 
     /// The instructions that can follow `i` on a path with `facts`, each with the facts that hold
@@ -192,9 +381,9 @@ impl<'a> Flow<'a> {
                 } else {
                     None
                 };
-                // a branch on something other than a guard on P0..P6 (a uniform predicate, a
-                // predicate or register operand, BRA.DIV / .CONV): both outcomes, nothing learnt
-                let other_condition = ins.guard.as_ref().is_some_and(|g| g.uniform)
+                // a branch on something other than a single P0..P6 / UP0..UP6 predicate
+                // (BRA.DIV / .CONV, register operand, multiple predicates): both outcomes, nothing learnt
+                let other_condition = (op == "BRA" && (ins.opcode_full.contains(".DIV") || ins.opcode_full.contains(".CONV")))
                     || ins.operands.iter().any(|o| {
                         matches!(
                             o,
@@ -204,8 +393,8 @@ impl<'a> Flow<'a> {
                                 | crate::ir::Operand::UReg { .. }
                         )
                     });
-                match guard_need(ins) {
-                    Some((n, need)) if correlate && !other_condition => {
+                match branch_pred_need(ins) {
+                    Some((n, need)) if correlate => {
                         if facts.get(n).is_none_or(|v| v == need) {
                             out.extend(target.map(|t| (t, facts.with(n, need))));
                         }
@@ -217,12 +406,12 @@ impl<'a> Flow<'a> {
                         out.extend(target.map(|t| (t, facts)));
                         out.extend(next.map(|j| (j, facts)));
                     }
-                    None if other_condition => {
+                    None if guard_need(ins).is_some() || other_condition => {
                         out.extend(target.map(|t| (t, facts)));
                         out.extend(next.map(|j| (j, facts)));
                     }
                     None => {
-                        // unconditional: the target only (EXIT: the path ends). `@!PT` never runs.
+                        // unconditional: the target only (EXIT: the path ends). `@!PT` / `@!UPT` never runs.
                         if ins.guard.as_ref().is_some_and(|g| g.pred >= NPRED && g.negated) {
                             out.extend(next.map(|j| (j, facts)));
                         } else {
@@ -247,7 +436,8 @@ impl<'a> Flow<'a> {
     /// The overwriters of `reg` reached from store `s` on a path without a wait on one of
     /// `barriers`, each with the smallest issue distance of such a path.
     fn walk(&self, s: usize, reg: u8, barriers: u8, correlate: bool) -> Option<Vec<(usize, u32)>> {
-        self.walk_from(s, reg, barriers, correlate, Facts::default())
+        let start = if correlate { self.entry_facts_for(s) } else { Facts::default() };
+        self.walk_from(s, reg, barriers, correlate, start)
     }
 
     /// The overwriters of the source register `reg` of the shuffle `s` reached on a path with
@@ -532,13 +722,13 @@ pub fn unwaited_rewrites(insns: &[Instruction]) -> Vec<RewriteFinding> {
         if regs.is_empty() {
             continue;
         }
-        // the producer has executed: its guard held
-        let start = guard_need(ins).map_or(Facts::default(), |(n, need)| Facts::default().with(n, need));
+        // the producer has executed: entry must-facts + its own guard held
+        let start = flow.entry_facts_for(s);
         let mut found: HashMap<usize, (u32, u8)> = HashMap::new();
         for r in regs {
             let hits = flow
                 .walk_from(s, r, 1u8 << wb, true, start)
-                .or_else(|| flow.walk_from(s, r, 1u8 << wb, false, start))
+                .or_else(|| flow.walk_from(s, r, 1u8 << wb, false, Facts::default()))
                 .unwrap_or_default();
             for (o, d) in hits {
                 let e = found.entry(o).or_insert((d, r));
@@ -652,15 +842,15 @@ pub fn unwaited_shuffle_sources(insns: &[Instruction]) -> Vec<ShuffleSourceFindi
             .collect();
         regs.sort_unstable();
         regs.dedup();
-        // the shuffle has executed: its guard held
-        let start = guard_need(ins).map_or(Facts::default(), |(n, need)| Facts::default().with(n, need));
+        // the shuffle has executed: entry must-facts + its own guard held
+        let start = flow.entry_facts_for(s);
         // per overwriter: the smallest distance with its register, and whether every register's
         // every path is covered by the practice
         let mut found: HashMap<usize, (u32, u8, bool)> = HashMap::new();
         for r in regs {
             let hits = flow
                 .walk_shuffle(s, r, release, true, start)
-                .or_else(|| flow.walk_shuffle(s, r, release, false, start))
+                .or_else(|| flow.walk_shuffle(s, r, release, false, Facts::default()))
                 .unwrap_or_default();
             for (o, d, practice) in hits {
                 let e = found.entry(o).or_insert((d, r, practice));
