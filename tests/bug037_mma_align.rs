@@ -7,11 +7,11 @@
 //!   IMMA.16832.* (acc S32):  D%4 A%4 B%2 C%4
 //!   QMMA.16832.F32.*:        D%4 A%4 B%2 C%4
 //!   HMMA.16816.F32:          D%4 A%4 B%2 C%4
-//!   HMMA.1688.F32:           D%4 A%4 Bany C%4 (B single-register)
+//!   HMMA.1688.F32:           D%4 A%2 Bany C%4 (2-reg A, single-reg B; verified
+//!                            by ptxas 13.3.73 `HMMA.1688.F32 R4, R2, R0, R4`
+//!                            and production GB10 cuBLASLt `HMMA.1688.F32 R8, R6, R4, RZ`)
 //! The rest of the space (SP/SF, F16-acc, IMMA/QMMA.16816, HMMA.1684, UTC*/DMMA)
-//! is NOT silicon-mapped and keeps the prior accept — width arithmetic
-//! derived from the shape name was falsified by silicon
-//! (HMMA.1688.F32 A is quad-aligned despite a nominally narrower matrix).
+//! is NOT silicon-mapped and keeps the prior accept.
 
 use cubit::encoder::encode_instruction;
 use cubit::parser::parse_sass;
@@ -69,13 +69,21 @@ fn bug037_qmma_hmma_measured_shapes() {
     enc("QMMA.16832.F32.E4M3.E4M3 R8, R40, R44, R8").expect("aligned legal");
     // iter47: HMMA.16816.F32 — A %4 (41,42 ILL), B %2 (45 ILL), acc %4
     must_reject("HMMA.16816.F32 R8, R41, R44, R8");
+    must_reject("HMMA.16816.F32 R8, R42, R44, R8");
     must_reject("HMMA.16816.F32 R8, R40, R45, R8");
     enc("HMMA.16816.F32 R8, R40, R44, R8").expect("aligned legal");
-    // iter47: HMMA.1688.F32 — A %4 (41 ILL), acc %4 (9,10 ILL),
-    // B DOWOLNE (B jedno-rejestrowe; 45 OK na krzemiu)
+    // HMMA.1688.F32 — 2-register A (A % 2: odd 41 ILL, even R2/R6 legal per
+    // ptxas 13.3.73 & cuBLASLt GB10), single-register B (odd 45 legal), acc %4.
     must_reject("HMMA.1688.F32 R8, R41, R44, R8");
     must_reject("HMMA.1688.F32 R9, R40, R44, R9");
     enc("HMMA.1688.F32 R8, R40, R45, R8").expect("1688 odd B legal");
+    let gb10 = enc("HMMA.1688.F32 R8, R6, R4, RZ").expect("1688 even 2-reg A=R6 legal");
+    assert_eq!(
+        gb10 & !SCHED,
+        0x004fe200000010ff000000040608723cu128 & !SCHED,
+        "GB10 cuBLASLt HMMA.1688.F32 R8, R6, R4, RZ word exact"
+    );
+    enc("HMMA.1688.F32 R4, R2, R0, R4").expect("1688 ptxas-13.3 A=R2 legal");
 }
 
 #[test]

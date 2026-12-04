@@ -495,6 +495,10 @@ impl DecodeIndex {
                 // as `ISETP.GE.XOR`. Every legal (comparison, boolean, type, EX) is a measured row on
                 // the ten keys; fail closed otherwise.
                 "ISETP" | "UISETP" |
+                // UIMNMX (2026-12-04, nvdisasm 13.1 -b SM120 / -b SM121): bits [74:73] select
+                // U32 / plain / U64 / S64 and bits 72 / 75 are text-inert; fail closed on the
+                // sign-tolerant fallback so inert bits never decode as ghost signed operands.
+                "UIMNMX" |
                 // FSETP / UFSETP (2026-11-06, session G, tools/probes/re_sm120_fsetp_dsetp.py and
                 // re_sm120_ufsetp.py, nvdisasm 13.1): the boolean [75:74] (3 = `INVALID3`) sits in the window
                 // next to the measured sign fields 72 / 73 / 62 / 63; a sign-tolerant match printed

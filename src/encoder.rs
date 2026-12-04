@@ -1038,15 +1038,13 @@ fn check_pred_neg_encoded(insn: &Instruction, table: &IsaTable, out: u128) -> Re
 /// them silently (sm120 measured tables; BUG-037 repro:
 /// `IMMA.16832.S8.S8 R8, R42, R44, R8` with A=R42 -> silicon ILLEGAL).
 ///
-/// Fail-closed ONLY on silicon-measured (opcode, shape, accum) combos —
-/// arithmetic width guesses were falsified by silicon (HMMA.1688.F32 A is
-/// quad-aligned despite a nominally narrower A), so unmeasured space
-/// (SP/SF forms, F16 accumulators, IMMA.16816, QMMA.16816, HMMA.1684,
-/// UR-space UTC*/DMMA) keeps its previous accept-behavior:
+/// Fail-closed ONLY on silicon/compiler-measured (opcode, shape, accum) combos;
+/// unmeasured space (SP/SF forms, F16 accumulators, IMMA.16816, QMMA.16816,
+/// HMMA.1684, UR-space UTC*/DMMA) keeps its previous accept-behavior:
 ///   IMMA.16832.* (acc S32):   D%4 A%4 B%2 C%4
 ///   QMMA.16832.F32.*:         D%4 A%4 B%2 C%4   (E4M3 measured)
 ///   HMMA.16816.F32:           D%4 A%4 B%2 C%4
-///   HMMA.1688.F32:            D%4 A%4 Bany C%4  (B is single-reg)
+///   HMMA.1688.F32:            D%4 A%2 Bany C%4  (2-reg A, single-reg B; ptxas 13.3 & GB10 cuBLASLt)
 fn check_mma_reg_alignment(insn: &Instruction) -> Result<()> {
     let has_mod = |m: &str| insn.modifiers.iter().any(|x| x == m);
     // Dense warp-level forms only: .SP. (sparse, extra metadata operands) and
@@ -1054,18 +1052,23 @@ fn check_mma_reg_alignment(insn: &Instruction) -> Result<()> {
     if has_mod(".SP") || has_mod(".SF") {
         return Ok(());
     }
-    // (require-D4, require-A4, require-B2, require-C4)
-    let (d4, a4, b2, c4) = match insn.opcode.as_str() {
-        "IMMA" if has_mod(".16832") => (true, true, true, true),
-        "QMMA" if has_mod(".16832") && has_mod(".F32") => (true, true, true, true),
+    // (D align, A align, B align, C align)
+    let (d_al, a_al, b_al, c_al) = match insn.opcode.as_str() {
+        "IMMA" if has_mod(".16832") => (Some(4), Some(4), Some(2), Some(4)),
+        "QMMA" if has_mod(".16832") && has_mod(".F32") => (Some(4), Some(4), Some(2), Some(4)),
         "HMMA"
             if (has_mod(".16816") || has_mod(".1688"))
                 && has_mod(".F32")
                 && !has_mod(".BF16")
                 && !has_mod(".TF32") =>
         {
-            // 1688 measured with a SINGLE-reg B (odd B legal); 16816 B is a pair.
-            (true, true, has_mod(".16816"), true)
+            // 16816: 4-reg A (A%4), 2-reg B (B%2);
+            // 1688:  2-reg A (A%2), 1-reg B (B any).
+            if has_mod(".16816") {
+                (Some(4), Some(4), Some(2), Some(4))
+            } else {
+                (Some(4), Some(2), None, Some(4))
+            }
         }
         _ => return Ok(()),
     };
@@ -1085,10 +1088,10 @@ fn check_mma_reg_alignment(insn: &Instruction) -> Result<()> {
     }
     let (d, a, b, c) = (regs[0], regs[1], regs[2], regs[3]);
     for (name, val, rule) in [
-        ("D", d, d4.then_some(4u32)),
-        ("A", a, a4.then_some(4)),
-        ("B", b, b2.then_some(2)),
-        ("C", c, c4.then_some(4)),
+        ("D", d, d_al),
+        ("A", a, a_al),
+        ("B", b, b_al),
+        ("C", c, c_al),
     ] {
         if let Some(align) = rule {
             // RZ in the C slot initializes the accumulator to zero; it is

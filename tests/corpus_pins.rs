@@ -135,11 +135,11 @@ fn gb10_corpus_sm121a_decodes_and_reencodes() {
     let o = run("sm121a", &words);
     assert!(o.undecoded.is_empty(), "[sm121a] GB10 words without a decode: {} (the 2026-11-06..08 class), the first: {:?}",
             o.undecoded.len(), o.undecoded.iter().take(8).map(|w| format!("{w:032x}")).collect::<Vec<_>>());
-    // T-21 batch 7 (2026-11-08): the FP32 ALU measured on sm121a -- the 23 FFMA words re-encode bit for bit (91 887 -> 91 910);
-    // T-22 (2026-11-08): the UIADD3 `64` groups measured on -b SM121 (sm120's rows with the corpus words as witnesses) -- the
-    // 16 words of the mis-declared harvest group re-encode (91 910 -> 91 926); the one left is BUG-037's refusal
-    pin(&o, "sm121a GB10", 91927, 91926, &[],
-        &[], &[("BUG-037", 1)]);
+    // T-21 batch 7 (2026-11-08): FP32 ALU measured on sm121a (91 887 -> 91 910);
+    // T-22 (2026-11-08): UIADD3 `64` groups measured on -b SM121 (91 910 -> 91 926);
+    // 2026-12-04: BUG-037 HMMA.1688.F32 A-alignment corrected to A % 2 (91 926 -> 91 927, 100.000% strict).
+    pin(&o, "sm121a GB10", 91927, 91927, &[],
+        &[], &[]);
 }
 
 /// The B300 publish corpus, sm103a half (177 cubins, 3 962 distinct words). The residue at the T-21 batch-4 tables:

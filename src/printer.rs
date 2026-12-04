@@ -3132,7 +3132,8 @@ fn format_imm(fields: &[&DecodedField], _mod_group: &str, ins_key: &str, lossles
                 || ins_key.starts_with("UIADD3")
                 || ins_key.starts_with("IMAD")
                 || ins_key.starts_with("UIMAD")
-                || ins_key.starts_with("VIMNMX");
+                || ins_key.starts_with("VIMNMX")
+                || ins_key.starts_with("UIMNMX");
             // I2F (2026-11-07, session G, tools/probes/re_sm120_conv.py, nvdisasm 13.1): the integer immediate prints
             // as a signed hexadecimal for the signed source types (`I2F R4, -0x80000000`, `I2F.S64 R4, -0x10`) and
             // unsigned for U8 .. U64 (`I2F.U32 R4, 0xfffffff0`).

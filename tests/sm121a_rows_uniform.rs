@@ -63,7 +63,7 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ("UIMAD_UR_UR_UR_UR_UP", "U32,WIDE,X", "cubit mishandles the row's words (not tagged; T-23): field word bit 75: cubit 'UIMAD.WIDE.U32.X UR32, UR48, UR64, UR80, UPT' re-encode mismatch:000fe2000b8e045000000040302072a5 for 'UIMAD.WIDE.U32.X UR32, UR48, UR64, ~UR80, UPT'"),
     ("UIMNMX.S64_UP_UP_UR_UR_UR_UP_?", "", "the key does not spell the vendor text: 'UIMNMX.S64 UPT, UPT, UR2, UR2, UR2, UPT, !UPT' -> UIMNMX.S64_UP_UP_UR_UR_UR_UP_UP / 'S64'"),
     ("UIMNMX_P_P_UR_UR_UR_P_P", "S64", "the key does not spell the vendor text: 'UIMNMX.U32 UPT, UPT, UR64, UR80, UR96, UPT, UPT' -> UIMNMX.U32_UP_UP_UR_UR_UR_UP_UP / 'U32'"),
-    ("UIMNMX_UP_UP_UR_UR_UR_UP_UP", "S64", "bit 16 outside the fields moves operand 3 of the same form: 'UIMNMX.S64 UPT, UPT, UR1, UR0, UR2, UPT, !UPT'"),
+    ("UIMNMX_UP_UP_UR_UR_UR_UP_UP", "S64", "re-measured since: rows-uimnmx-2026-12-04 -- bit 16 outside the fields moves operand 3 of the same form: 'UIMNMX.S64 UPT, UPT, UR1, UR0, UR2, UPT, !UPT'"),
     ("ULEA.HI.SX32_UR_UR_II_II", "", "bit 16 outside the fields moves operand 1 of the same form: 'ULEA.HI.SX32 UR13, UR6, 0xfffffffd, 0x1c'"),
     ("ULEA.HI_UR_UR_II_UR_II", "", "bit 21 outside the fields moves operand 1 of the same form: 'ULEA.HI UR33, UR1, 0xffffffe1, URZ, 0x1a'"),
     ("ULEA_UR_UP_UR_II_II", "", "cubit mishandles the row's words (not tagged; T-23): field word bit 83: cubit 'ULEA UR32, UR64, 0x5a5a5a5a, 0x1a' re-encode error:no operand-compatible table entry; attempted keys: [(ULEA_UR_UR_II_II, \"\") REJECTED: operand 3 (imm 0x5a5a5a5a) has no field able to encode it;"),
