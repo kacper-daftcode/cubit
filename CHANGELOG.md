@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-04 (B300 `sm_103a`: exclude async `tcgen05` `UTCQMMA` from sync `mma` resource `spacing: 16`)
+
+- **Fix `tables/dep_latency_sm103a.json` `resources[mma]` so async `tcgen05` `UTCQMMA` is not forced to warp-synchronous `spacing: 16`** (`tables/dep_latency_sm103a.json`, `tests/dep_latency_sm103a.rs`):
+  Blackwell `tcgen05` `UTCQMMA` instructions are issued asynchronously by a single elected thread back-to-back at `S01`/`S02` (39/39 pairs in Kimi K3.1 `experts_b4`, 10 adjacent at `S01`), so including `UTCQMMA` in the warp-synchronous `mma` resource (`spacing: 16`, > max stall `S15`) caused `CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=sm103a` to abort with `unresolved distance 15 < 16` on adjacent `UTCQMMA` pairs and raised 31 false `DEP res` findings under `CUBIT_DEP_VERIFY=1`. Removes `UTCQMMA` from `resources[mma].members` while keeping warp-synchronous `["HMMA", "QMMA", "IMMA", "DMMA"]` at `spacing: 16` and keeping `UTCQMMA` in `mma.classes` (`defaults.mma_input = 7`). Zero changes to `tables/dep_latency_sm120.json` or the default assembly path.
+
 ## Unreleased — 2026-12-04 (B300 `sm_103a` K4-L3 `32 -> 45` cells + `STS.128` aliasing & three new silicon-floor guardrails in `tables/dep_latency_sm103a.json`)
 
 - **Extend `tables/dep_latency_sm103a.json` with all 13 K4-L3 silicon cells (`32 -> 45` source cells, `162` rows) and three new live B300 silicon guardrails** (`tables/dep_latency_sm103a.json`, `src/dep_stall.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A81):
