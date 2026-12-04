@@ -489,3 +489,76 @@ fn clause_one_asks_cycles_one_to_eight_not_words() {
     let r_in = base_in.rb("LDGSTS.E");
     assert_ne!(near_in.rb("LDGSTS.E"), r_in, "within 1..=8 cycles P2R must move LDGSTS: {:#?}", near_in.words);
 }
+
+const NEAR_ALL: (&str, &str) = ("CUBIT_SB_NEAR", "all");
+
+#[test]
+fn sb_near_all_moves_near_result_in_lds_loop_without_copy_word() {
+    // Same loop as A_RESULT_IN_FRONT_OF_A_REWRITER without LDGSTS: holds LDS, no copy word.
+    let body = A_RESULT_IN_FRONT_OF_A_REWRITER.replace("    LDGSTS.E [R12+0x2000], desc[UR8][R6.64], P3 ;\n", "");
+    let base = build(&body, &[SYNC, POLICY, WIDE, DRAINED]);
+    let near1 = build(&body, &[SYNC, POLICY, WIDE, DRAINED, NEAR]);
+    let near_all = build(&body, &[SYNC, POLICY, WIDE, DRAINED, NEAR_ALL]);
+    // CUBIT_SB_NEAR=1 stays byte-identical on non-LDGSTS loops.
+    assert_eq!(base.cubin, near1.cubin, "CUBIT_SB_NEAR=1 must leave non-LDGSTS loops untouched");
+    let r = base.rb("LDS R5");
+    assert_eq!(base.wb("S2R R8"), r, "{:#?}", base.words);
+    assert_eq!(base.word("IADD3 R16,").wait, vec![r], "{:#?}", base.words);
+    // CUBIT_SB_NEAR=all moves S2R R8 off LDS's read-barrier scoreboard onto an empty scoreboard,
+    // puts the new wait bit on S2R's reader (IADD3 R9), and drops zero existing wait bits.
+    let s = near_all.wb("S2R R8");
+    assert!(s != r && s != near_all.wb("LDS R5"), "S2R must move to an empty scoreboard under CUBIT_SB_NEAR=all: {:#?}", near_all.words);
+    assert_eq!(near_all.word("IADD3 R9,").wait, vec![s], "{:#?}", near_all.words);
+    assert_eq!(near_all.word("IADD3 R16,").wait, vec![r], "{:#?}", near_all.words);
+    assert_eq!(moved(&base, &near_all), vec!["S2R R8, SR_CTAID.X", "IADD3 R9, PT, PT, R8, 0x1, RZ"], "{:#?}", near_all.words);
+}
+
+#[test]
+fn sb_near_all_covers_ldg_and_shfl_loops_and_ignores_straight_line_code() {
+    // A decode-style loop holding SHFL.BFLY + LDS (no LDGSTS) with a near S2R collision.
+    let shfl_loop = "    S2R R2, SR_TID.X ;
+    MOV R6, R2 ;
+    MOV R7, RZ ;
+    MOV R16, R2 ;
+    MOV R20, RZ ;
+L_top:
+    ISETP.GE.AND P0, PT, R20, 0x8, PT ;
+    @P0 BRA L_out ;
+    SHFL.BFLY PT, R5, R16, 0x1, 0x1f ;
+    S2R R8, SR_CTAID.X ;
+    IADD3 R16, PT, PT, R16, 0x4, RZ ;
+    IADD3 R9, PT, PT, R8, 0x1, RZ ;
+    IADD3 R10, PT, PT, R5, R9, RZ ;
+    IADD3 R20, PT, PT, R20, 0x1, RZ ;
+    BRA L_top ;
+L_out:
+    STG.E desc[UR8][R6.64], R10 ;
+    EXIT ;
+";
+    let base = build(shfl_loop, &[SYNC, POLICY, WIDE, DRAINED]);
+    let near1 = build(shfl_loop, &[SYNC, POLICY, WIDE, DRAINED, NEAR]);
+    let near_all = build(shfl_loop, &[SYNC, POLICY, WIDE, DRAINED, NEAR_ALL]);
+    assert_eq!(base.cubin, near1.cubin, "CUBIT_SB_NEAR=1 must leave SHFL loop untouched");
+    let r = base.rb("SHFL.BFLY");
+    assert_eq!(base.wb("S2R R8"), r, "{:#?}", base.words);
+    let s = near_all.wb("S2R R8");
+    assert_ne!(s, r, "CUBIT_SB_NEAR=all must separate S2R from SHFL read barrier: {:#?}", near_all.words);
+    assert!(near_all.word("IADD3 R9,").wait.contains(&s), "{:#?}", near_all.words);
+
+    // Straight-line code outside any loop stays untouched even under CUBIT_SB_NEAR=all.
+    let straight = "    S2R R2, SR_TID.X ;
+    MOV R6, R2 ;
+    MOV R7, RZ ;
+    MOV R16, R2 ;
+    LDS R5, [R16+0x100] ;
+    S2R R8, SR_CTAID.X ;
+    IADD3 R16, PT, PT, R16, 0x4, RZ ;
+    IADD3 R9, PT, PT, R8, 0x1, RZ ;
+    IADD3 R10, PT, PT, R5, R9, RZ ;
+    STG.E desc[UR8][R6.64], R10 ;
+    EXIT ;
+";
+    let sb = build(straight, &[SYNC, POLICY, WIDE, DRAINED]);
+    let sa = build(straight, &[SYNC, POLICY, WIDE, DRAINED, NEAR_ALL]);
+    assert_eq!(sb.cubin, sa.cubin, "CUBIT_SB_NEAR=all must not touch non-loop code");
+}

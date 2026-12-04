@@ -203,6 +203,11 @@ pub struct DepLatTable {
     /// The rows of `CUBIT_CELL_ROWS` (`cell_rows`); `None` without the variable -- the default
     /// path, on which `latency` asks nothing of them.
     rows: Option<std::sync::Arc<crate::cell_rows::Rows>>,
+    /// `CUBIT_DEP_UNIFORM_FORMS=1` (opt-in, default false; SM120 A54 finer consumer-form split):
+    /// prices `UMOV -> USHF.R.U32` (in-place `u0+u1`) and `UMOV -> ULOP3.LUT` (3-source in-place,
+    /// non-`URZ` source 3) at ptxas's census minimum `2` (silicon floor `1 | 1`), leaving
+    /// `USHF.L.U32`, 2-source `ULOP3.LUT`, and non-in-place forms at `defaults.uniform` (13).
+    pub uniform_forms: bool,
 }
 
 /// The bundled sm_120 table (ptxas census + silicon floors; see its `provenance`).
@@ -246,6 +251,7 @@ impl DepLatTable {
             landing_rows: false,
             measured,
             rows: None,
+            uniform_forms: false,
         })
     }
 
@@ -272,6 +278,7 @@ impl DepLatTable {
             landing_rows: false,
             measured: HashSet::new(),
             rows: None,
+            uniform_forms: false,
         }
     }
 
@@ -312,6 +319,17 @@ impl DepLatTable {
             landing_rows: false,
             measured: HashSet::new(),
             rows: None,
+            uniform_forms: false,
+        }
+    }
+
+    /// Validate `CUBIT_DEP_UNIFORM_FORMS` (opt-in): unset / `""` / `"0"` -> `false`, `"1"` ->
+    /// `true`; any other value is refused.
+    pub fn uniform_forms_request() -> anyhow::Result<bool> {
+        match std::env::var("CUBIT_DEP_UNIFORM_FORMS").ok().as_deref() {
+            None | Some("") | Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            Some(v) => anyhow::bail!("CUBIT_DEP_UNIFORM_FORMS: expected 1 or 0, got `{v}`"),
         }
     }
 
@@ -334,6 +352,7 @@ impl DepLatTable {
             Self::from_json(&text)?
         };
         t.margin = std::env::var("CUBIT_SCHED2_MARGIN").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        t.uniform_forms = Self::uniform_forms_request()?;
         Ok(Some(t))
     }
 
@@ -345,7 +364,8 @@ impl DepLatTable {
     /// `target_sm`: the ISA table's SM number; a table named by the variable must be of that
     /// architecture.
     pub fn for_checks(scheduler: Option<&Self>, target_sm: u32) -> anyhow::Result<Self> {
-        match std::env::var("CUBIT_DEP_TABLE") {
+        let uf = Self::uniform_forms_request()?;
+        let mut t = match std::env::var("CUBIT_DEP_TABLE") {
             Ok(v) if !v.is_empty() && v != "0" => {
                 let t = if v == "sm120" {
                     Self::from_json(SM120_TABLE)?
@@ -362,22 +382,27 @@ impl DepLatTable {
                         t.arch
                     );
                 }
-                Ok(t)
+                t
             }
             _ => match scheduler {
-                Some(t) => Ok(t.clone()),
-                None => Self::from_json(SM120_TABLE),
+                Some(t) => t.clone(),
+                None => Self::from_json(SM120_TABLE)?,
             },
-        }
+        };
+        t.uniform_forms |= uf;
+        Ok(t)
     }
 
     /// What the read-only checks print for the table: its `arch`, and behind it the edition
     /// when one is applied (never for the default table: that text does not change).
     pub fn label(&self) -> String {
-        let base = match &self.edition {
+        let mut base = match &self.edition {
             None => self.arch.clone(),
             Some((name, n)) => format!("{} edition {name} ({n} entries)", self.arch),
         };
+        if self.uniform_forms {
+            base.push_str(" + uniform-forms");
+        }
         match &self.rows {
             None => base,
             Some(r) => format!("{base} + cell rows {} ({} rows)", r.name, r.rows.len()),
@@ -517,6 +542,32 @@ impl DepLatTable {
         self.latency_at(prod, cons, key, None)
     }
 
+    /// Opt-in A54 finer uniform consumer-form split (`CUBIT_DEP_UNIFORM_FORMS=1`, sm_120 only):
+    /// distinguishes the two silicon-verified (`floor = 1 | 1`, ptxas min `2`) in-place forms from
+    /// sibling forms that ptxas keeps farther apart (`USHF.L.U32` at 6, 2-source `ULOP3.LUT` at 12,
+    /// non-in-place `ULOP3.LUT` at 7):
+    /// - `UMOV URx, ... -> USHF.R.U32 URx, URx, ...` (in-place `u0+u1`) -> `Some(2)`
+    /// - `UMOV URx, ... -> ULOP3.LUT URx, URx, op2, URy, lut, !UPT` (3-source in-place, `URy != URZ`) -> `Some(2)`
+    fn uniform_form_latency(&self, pc: &str, cons: &Instruction, key: u16) -> Option<u8> {
+        if !self.uniform_forms || self.arch != "sm_120" || pc != "UMOV" || !(KEY_UNI..KEY_UNI + 64).contains(&key) {
+            return None;
+        }
+        let ur = (key - KEY_UNI) as u8;
+        let same_ur = |o: Option<&Operand>| matches!(o, Some(Operand::UReg { num, is_zero: false, .. }) if *num == ur);
+        let inplace = same_ur(cons.operands.first()) && same_ur(cons.operands.get(1));
+        if !inplace {
+            return None;
+        }
+        match cons.opcode_full.as_str() {
+            "USHF.R.U32" => Some(2),
+            "ULOP3.LUT" => {
+                // Third source (operand 3) must be a real uniform register (non-URZ).
+                matches!(cons.operands.get(3), Some(Operand::UReg { is_zero: false, .. })).then_some(2)
+            }
+            _ => None,
+        }
+    }
+
     /// `latency` where the caller knows the two words' places in the kernel (`at`: producer, consumer) --
     /// `cell_rows` reads the vendor's own distance at the same two words there; nothing else does.
     fn latency_at(&self, prod: &Instruction, cons: &Instruction, key: u16, at: Option<(usize, usize)>) -> (u8, bool) {
@@ -529,6 +580,16 @@ impl DepLatTable {
             // four registers of it (`r3` and the upper ones, `r3h`)
             let acc = cons_mma && roles.iter().any(|r| r == "r3" || r == "r3h");
             return (if acc { self.mma.to_mma_accumulate } else { self.mma.to_data }, false);
+        }
+        if let Some(form_l) = self.uniform_form_latency(&pc, cons, key) {
+            // Allow an explicit CUBIT_CELL_ROWS row to override if present, otherwise price at the
+            // finer uniform consumer form's measured minimum (`form_l`).
+            let row_min = roles
+                .iter()
+                .filter_map(|role| self.row_price(&pc, &cc, role, prod, cons, at))
+                .max();
+            let l = row_min.unwrap_or(form_l).min(form_l);
+            return (l.saturating_add(self.margin).min(CAP), false);
         }
         // a read of an UPPER register of a multi-register result is priced apart for the producers
         // of `result_high` (the high half of an IMAD.WIDE product: silicon 5 into IADD3 / LEA /
@@ -2132,5 +2193,29 @@ mod tests {
         // Non-LDGSTS predicate operands remain unchanged.
         assert_eq!(t.latency(&ins("ISETP.NE.AND P2, PT, R4, RZ, PT"), &ins("SEL R8, R4, R5, P2"), KEY_PRED + 2), (5, false));
         assert_eq!(t.class_number("FSETP", "ISETP", "p"), 6);
+    }
+
+    #[test]
+    fn opt_in_uniform_form_split_separates_a54_forms() {
+        let mut t = table();
+        let umov4 = ins("UMOV UR4, 0xf0");
+        let umov5 = ins("UMOV UR5, 0x120");
+        let shf_r = ins("USHF.R.U32 UR4, UR4, 0x4, URZ");
+        let shf_l = ins("USHF.L.U32 UR4, UR4, 0x4, URZ");
+        let shf_r_oob = ins("USHF.R.U32 UR6, UR4, 0x4, URZ");
+        let lop3_3src = ins("ULOP3.LUT UR5, UR5, 0xf, UR4, 0xf8, !UPT");
+        let lop3_2src = ins("ULOP3.LUT UR5, UR5, 0xf, URZ, 0xc0, !UPT");
+        let lop3_oob = ins("ULOP3.LUT UR6, UR5, 0xf, UR4, 0xf8, !UPT");
+        // Default off: all keep defaults.uniform = 13.
+        assert_eq!(t.latency(&umov4, &shf_r, KEY_UNI + 4), (13, true));
+        assert_eq!(t.latency(&umov5, &lop3_3src, KEY_UNI + 5), (13, true));
+        // Enabled: only the two silicon-verified in-place forms lower to 2.
+        t.uniform_forms = true;
+        assert_eq!(t.latency(&umov4, &shf_r, KEY_UNI + 4), (2, false));
+        assert_eq!(t.latency(&umov5, &lop3_3src, KEY_UNI + 5), (2, false));
+        assert_eq!(t.latency(&umov4, &shf_l, KEY_UNI + 4), (13, true));
+        assert_eq!(t.latency(&umov4, &shf_r_oob, KEY_UNI + 4), (13, true));
+        assert_eq!(t.latency(&umov5, &lop3_2src, KEY_UNI + 5), (13, true));
+        assert_eq!(t.latency(&umov5, &lop3_oob, KEY_UNI + 5), (13, true));
     }
 }

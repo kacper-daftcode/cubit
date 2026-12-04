@@ -511,8 +511,38 @@ pub fn sb_apart() -> bool {
 /// was measured at one warp an SM on one card model, no further -- a build under the switch is
 /// a candidate only after its own text has been read. The switch needs neither [`load_top`]
 /// nor [`sb_apart`].
+/// Loop scope of `CUBIT_SB_NEAR`:
+/// - `CopyLoops` (`CUBIT_SB_NEAR=1`): innermost loops holding a live `LDGSTS` copy word (A70).
+/// - `AllLoops` (`CUBIT_SB_NEAR=all`): any natural loop holding a live memory/shuffle load
+///   (`LDGSTS`, `LDS`, `LDSM`, `LDG`, `SHFL`), extending near-use separation to non-`LDGSTS`
+///   decode loops while keeping `CUBIT_SB_NEAR=1` byte for byte unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SbNearMode {
+    CopyLoops,
+    AllLoops,
+}
+
+/// Validate `CUBIT_SB_NEAR` (opt-in): unset / `""` / `"0"` -> `None`, `"1"` -> `CopyLoops`,
+/// `"all"` -> `AllLoops`; any other value is refused.
+pub fn sb_near_request() -> Result<Option<SbNearMode>, String> {
+    match std::env::var("CUBIT_SB_NEAR").ok().as_deref() {
+        None | Some("") | Some("0") => Ok(None),
+        Some("1") => Ok(Some(SbNearMode::CopyLoops)),
+        Some("all") => Ok(Some(SbNearMode::AllLoops)),
+        Some(v) => Err(format!("CUBIT_SB_NEAR: expected 1, all, or 0, got `{v}`")),
+    }
+}
+
+/// Active `CUBIT_SB_NEAR` mode when [`wait_policy`] is on and not in the unswitched mirror run.
+pub fn sb_near_mode() -> Option<SbNearMode> {
+    if !wait_policy() || unswitched() {
+        return None;
+    }
+    sb_near_request().ok().flatten()
+}
+
 pub fn sb_near() -> bool {
-    std::env::var("CUBIT_SB_NEAR").ok().as_deref() == Some("1") && wait_policy() && !unswitched()
+    sb_near_mode().is_some()
 }
 
 thread_local! {
@@ -6961,21 +6991,52 @@ fn reallocate_barriers_in(
         }
     }
 
-    // ---- CUBIT_SB_NEAR: in a loop that holds a copy word, a use whose scoreboard a near word
-    // waits for another use -- the result of a constant load or of a register read; the read
-    // barrier of a copy word under the word of an ordered event -- takes a scoreboard that is
+    // ---- CUBIT_SB_NEAR: in a target loop (`=1`: innermost loop round a copy word; `=all`: any
+    // natural loop holding a live LDGSTS / LDS / LDSM / LDG / SHFL), a use whose scoreboard a near
+    // word waits for another use -- the result of a constant load or of a register read; the read
+    // barrier of a copy word under BRA | P2R within 1..=8 cycles -- takes a scoreboard that is
     // empty over its flight (see `sb_near`) ----
     // Behind every clause above, on the fields as they stand: one scoreboard number changes on
     // the setter, the first words that need the use get the wait of the new number, and no bit
     // comes off.
-    if let (true, Some(c)) = (!trial && sb_near(), &cfg) {
+    if let (Some(near_mode), Some(c)) = (if trial { None } else { sb_near_mode() }, &cfg) {
         let paths = crate::wait_drained::paths(insns, c);
-        // (the innermost loop round every copy word that can run)
         let can_run = |k: usize| !insns[k].guard.as_ref().is_some_and(|g| g.pred == 7 && g.negated);
-        let copy_loops: Vec<(usize, usize)> = (0..n)
-            .filter(|&k| insns[k].opcode == "LDGSTS" && ltop[k] != usize::MAX && can_run(k))
-            .map(|k| (ltop[k], lback[k]))
-            .collect();
+        let in_target_loop: Vec<bool> = match near_mode {
+            SbNearMode::CopyLoops => {
+                // (the innermost loop round every copy word that can run -- byte-identical to A70)
+                let copy_loops: Vec<(usize, usize)> = (0..n)
+                    .filter(|&k| insns[k].opcode == "LDGSTS" && ltop[k] != usize::MAX && can_run(k))
+                    .map(|k| (ltop[k], lback[k]))
+                    .collect();
+                (0..n).map(|j| copy_loops.iter().any(|&(top, back)| top <= j && j <= back)).collect()
+            }
+            SbNearMode::AllLoops => {
+                let is_loop_load = |k: usize| {
+                    can_run(k) && matches!(insns[k].opcode.as_str(), "LDGSTS" | "LDS" | "LDSM" | "LDG" | "SHFL")
+                };
+                let mut mask = vec![false; n];
+                for body in natural_loops(insns).values() {
+                    if (0..n).any(|k| body[k] && is_loop_load(k)) {
+                        for j in 0..n {
+                            if body[j] {
+                                mask[j] = true;
+                            }
+                        }
+                    }
+                }
+                // Also include every back-edge loop (`ltop..=lback`) holding a live load/shuffle
+                // so `all` is always a strict superset of `1` even for irreducible loops.
+                for k in 0..n {
+                    if is_loop_load(k) && ltop[k] != usize::MAX {
+                        for m in mask.iter_mut().take(lback[k] + 1).skip(ltop[k]) {
+                            *m = true;
+                        }
+                    }
+                }
+                mask
+            }
+        };
         let words: Vec<crate::sb_near::Word> = (0..n)
             .map(|j| crate::sb_near::Word {
                 waits: crate::store_paths::waits(&insns[j]),
@@ -6996,7 +7057,7 @@ fn reallocate_barriers_in(
                     .flat_map(|ur| [rk(true, ur), rk(true, ur + 1)])
                     .collect(),
                 event: matches!(insns[j].opcode.as_str(), "BRA" | "P2R"),
-                in_copy_loop: copy_loops.iter().any(|&(top, back)| top <= j && j <= back),
+                in_copy_loop: in_target_loop[j],
                 guarded: guarded[j],
                 free: !insns[j].hand_sched,
                 can_wait: can_wait[j],

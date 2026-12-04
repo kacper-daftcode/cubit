@@ -1,6 +1,7 @@
-//! `CUBIT_SB_NEAR=1` (opt-in, default off; honoured only together with `CUBIT_WAIT_POLICY=1`):
-//! in a loop that holds a copy word, no word waits for a use it does not need when that use was
-//! armed a few words in front of it (KNOWN_ISSUES A70).
+//! `CUBIT_SB_NEAR=1 | all` (opt-in, default off; honoured only together with `CUBIT_WAIT_POLICY=1`):
+//! in a target loop (`=1`: innermost loop round a copy word `LDGSTS`; `=all`: any natural loop
+//! holding a live `LDGSTS`, `LDS`, `LDSM`, `LDG`, or `SHFL`), no word waits for a use it does not
+//! need when that use was armed a few words in front of it (KNOWN_ISSUES A70, A78).
 //!
 //! A scoreboard counts. A word that waits it stands until everything armed on it has come
 //! back -- the use it waits for and every other use that is in flight there. The colouring

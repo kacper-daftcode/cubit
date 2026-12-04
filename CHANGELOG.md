@@ -4,6 +4,13 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-04 (Opt-in decode-kernel scheduler passes: `CUBIT_SB_NEAR=all` and `CUBIT_DEP_UNIFORM_FORMS=1`)
+
+- **Extend `CUBIT_SB_NEAR` with opt-in `CUBIT_SB_NEAR=all` for non-`LDGSTS` loops** (`src/scheduling_pass.rs`, `src/sb_near.rs`, `src/main.rs`, `tests/sb_near.rs`, `docs/KNOWN_ISSUES.md` A78):
+  adds `SbNearMode::{CopyLoops, AllLoops}` (`sb_near_mode`, `sb_near_request`, refusing invalid values). `CUBIT_SB_NEAR=1` (`CopyLoops`) remains byte for byte unchanged; `CUBIT_SB_NEAR=all` (`AllLoops`) extends field-level empty-scoreboard separation to the union of natural loops and back-edge loops containing any live `LDGSTS`, `LDS`, `LDSM`, `LDG`, or `SHFL`, leaving straight-line code outside loops untouched.
+- **Add opt-in `CUBIT_DEP_UNIFORM_FORMS=1` for A54 finer uniform consumer-form split** (`src/dep_stall.rs`, `tests/uniform_form_split.rs`, `docs/KNOWN_ISSUES.md` A78):
+  under `CUBIT_DEP_UNIFORM_FORMS=1` on `sm_120`, prices `UMOV URx, ... -> USHF.R.U32 URx, URx, ...` (in-place) and `UMOV URx, ... -> ULOP3.LUT URx, URx, op2, URy, lut, !UPT` (3-source in-place, `URy != URZ`) at ptxas's census minimum `2` (silicon floor `1 | 1`), while keeping `USHF.L.U32`, 2-source `ULOP3.LUT` (`URZ`), and non-in-place forms at `defaults.uniform = 13`. Without the switches nothing changes byte for byte.
+
 ## Unreleased — 2026-12-04 (SM120 three-column silicon-law cell promotion: `tables/dep_latency_sm120.json` 551 -> 562 cells)
 
 - **Promote 13 three-column-verified SM120 cells into `tables/dep_latency_sm120.json`** (`tables/dep_latency_sm120.json`, `tools/stallfloor/gen_dep_latency.py`, `src/dep_stall.rs`, `tests/dep_latency_sm120_law.rs`, `docs/KNOWN_ISSUES.md` A77):

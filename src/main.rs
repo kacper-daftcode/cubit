@@ -4747,6 +4747,11 @@ fn cmd_asm_directive_format(
         if let Err(e) = cubit::scheduling_pass::sb_kind_request() {
             anyhow::bail!(e);
         }
+        // CUBIT_SB_NEAR=1 | all (opt-in, with CUBIT_WAIT_POLICY=1): near-use separation in copy
+        // loops (`1`) or any natural loop holding a load/shuffle (`all`). Unknown values are refused.
+        if let Err(e) = cubit::scheduling_pass::sb_near_request() {
+            anyhow::bail!(e);
+        }
         // CUBIT_FLAG_RULE=<1 | kinds | none> (opt-in, with CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>):
         // one pass behind every stall-moving pass that writes the yield flag bit alone from the written
         // stall counts (`flag_rule`). Refused without the table path and beside the other opt-in flag
