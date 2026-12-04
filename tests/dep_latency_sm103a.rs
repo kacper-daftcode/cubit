@@ -310,3 +310,277 @@ fn sm103a_switches_fail_closed_and_default_path_is_unchanged() {
     assert!(ok_d && ok_0, "{log_d}\n{log_0}");
     assert_eq!(c_d, c_0);
 }
+
+const K4L3_CELL_IDS: [&str; 13] = [
+    "K4L3-lea_lds",
+    "K4L3-iadd3_lds",
+    "K4L3-imad_lds",
+    "K4L3-lea_sts",
+    "K4L3-iadd3_sts",
+    "K4L3-imad_sts",
+    "K4L3-e30-sts128",
+    "K4L3-imadwide_ldg",
+    "K4L3-imadwide_stg",
+    "K4L3-umov_utcqmma_idesc",
+    "K4L3-umov_utcqmma_gdesc",
+    "K4L3-umov_utccp_gdesc",
+    "K4L3-umov_utcqmma_tmem_second",
+];
+
+#[test]
+fn sm103a_table_carries_all_45_k4l_k4l2_k4l3_cells_bra_div_exclusions_and_hw_levers_floors() {
+    let text = std::fs::read_to_string(TABLE_PATH)
+        .unwrap_or_else(|e| panic!("missing {TABLE_PATH}: {e}"));
+    let doc: Value = serde_json::from_str(&text).expect("valid JSON");
+
+    // 22 K4-L + 10 K4-L2 + 13 K4-L3 = 45 total source cells (162 exported rows).
+    let k4l = doc["provenance"]["k4l_cells"].as_object().expect("provenance.k4l_cells");
+    let k4l2 = doc["provenance"]["k4l2_cells"].as_object().expect("provenance.k4l2_cells");
+    let k4l3 = doc["provenance"]["k4l3_cells"].as_object().expect("provenance.k4l3_cells");
+    for id in K4L3_CELL_IDS {
+        assert!(k4l3.contains_key(id), "missing K4-L3 cell {id} in provenance.k4l3_cells");
+    }
+    assert_eq!(k4l.len() + k4l2.len() + k4l3.len(), 45);
+    assert_eq!(doc["provenance"]["k4l3_export"]["source_cells"].as_u64(), Some(45));
+    assert_eq!(doc["provenance"]["k4l3_export"]["exported_rows"].as_u64(), Some(162));
+    assert_eq!(
+        doc["provenance"]["k4l3_export"]["floors_sha256"].as_str(),
+        Some("b93d5742e99b136a607209c1470d1450c3cc94b03e6e556a7fd498c81224703f")
+    );
+
+    // Value-inert exact second-TMEM cell carries explicit scope and live scale-pair control.
+    let tmem2 = &k4l3["K4L3-umov_utcqmma_tmem_second"];
+    assert_eq!(tmem2["operand_semantics"].as_str(), Some("value_inert_exact_idesc_0x8820280"));
+    assert_eq!(tmem2["negative_control_sensitive"].as_bool(), Some(false));
+    assert_eq!(tmem2["scale_pair_control_sensitive"].as_bool(), Some(true));
+
+    // All 8 unmeasured BRA.DIV listing pairs remain explicitly excluded (no inferred floor).
+    let excl = &doc["provenance"]["unmeasured_exclusions"];
+    assert_eq!(
+        excl["inventory_sha256"].as_str(),
+        Some("80edbe302261c5ca83acdae7e6646c17b3a5ca4ab21870700dc3b197717071e8")
+    );
+    let pairs = excl["pairs"].as_array().expect("unmeasured_exclusions.pairs");
+    assert_eq!(pairs.len(), 8, "expected 8 unmeasured BRA.DIV pairs");
+    assert!(pairs.iter().all(|p| p["status"] == "not_measured_hang_risk" && p["consumer"].as_str().unwrap_or("").contains("BRA.DIV")));
+
+    // d0/d1/d2 summaries cover K4-L3 + all 3 B300 hardware-lever soundness floors.
+    let dsum = &doc["provenance"]["d0_d1_d2_summary"];
+    assert_eq!(dsum["lds_addr_d0_d2"], serde_json::json!([5, 4, 0]));
+    assert_eq!(dsum["sts_bare_addr_d0_d2"], serde_json::json!([2, 0, 0]));
+    assert_eq!(dsum["sts128_e30_addr_d0_d2"], serde_json::json!([5, 3, 0]));
+    assert_eq!(dsum["imad_wide_u32_ldg_stg_exact_d0_d2"], serde_json::json!([0, 0, 0]));
+    assert_eq!(dsum["umov_tensor_exact_d0_d2"], serde_json::json!([0, 0, 0]));
+    assert_eq!(dsum["lop3_to_viadd_d0_d2"], serde_json::json!([5, 4, 0]));
+    assert_eq!(dsum["imad_shl_to_lop3_d0_d2"], serde_json::json!([5, 3, 0]));
+    assert_eq!(dsum["imad_wide_signed_high_to_ldg_d0_d2"], serde_json::json!([5, 5, 0]));
+
+    // Every silicon-locked K4-L3 + B300 guardrail cell is present at L >= 5 with a silicon note.
+    let cells = doc["cells"].as_array().expect("cells array");
+    let find = |p: &str, c: &str, r: &str| {
+        cells
+            .iter()
+            .find(|x| x["producer"] == p && x["consumer"] == c && x["role"] == r)
+    };
+    for (p, c, r, want) in [
+        ("LEA", "LDS", "a1", 5u64),
+        ("IADD3", "LDS", "a1", 5),
+        ("IMAD", "LDS", "a1", 5),
+        // STS.128 aliasing guardrail: combined STS class MUST stay silicon-locked at 5, never 2!
+        ("LEA", "STS", "a0", 5),
+        ("IADD3", "STS", "a0", 5),
+        ("IMAD", "STS", "a0", 5),
+        // Signed IMAD.WIDE high-word -> LDG.E >= 5 (and conservative STG.E >= 5)
+        ("IMAD.WIDE", "LDG", "a1", 5),
+        ("IMAD.WIDE", "LDG", "a1h", 5),
+        ("IMAD.WIDE", "STG", "a0", 5),
+        ("IMAD.WIDE", "STG", "a0h", 5),
+        // LOP3.LUT -> VIADD @ d0 >= 5
+        ("LOP3", "VIADD", "r1", 5),
+        ("LOP3", "VIADD", "r2", 5),
+        ("LOP3", "VIADD", "r3", 5),
+        // IMAD.SHL -> LOP3 @ d0/d1 >= 5/3/0
+        ("IMAD", "LOP3", "r1", 5),
+        ("IMAD", "LOP3", "r2", 5),
+        ("IMAD", "LOP3", "r3", 5),
+    ] {
+        let cell = find(p, c, r).unwrap_or_else(|| panic!("missing sm_103a cell {p} -> {c} {r}"));
+        assert_eq!(cell["L"].as_u64(), Some(want), "{p} -> {c} {r} must be {want}");
+        assert!(
+            cell["silicon"].as_str().is_some_and(|s| !s.is_empty()),
+            "{p} -> {c} {r} must carry a silicon lock note"
+        );
+    }
+    // result_high.cells explicitly pins IMAD.WIDE -> LDG a1 at 5 as well.
+    let rh_cells = doc["result_high"]["cells"].as_array().expect("result_high.cells");
+    assert!(
+        rh_cells.iter().any(|x| x["producer"] == "IMAD.WIDE" && x["consumer"] == "LDG" && x["role"] == "a1" && x["L"] == 5),
+        "result_high.cells must explicitly pin IMAD.WIDE -> LDG a1 = 5"
+    );
+}
+
+const K4L3_GUARDRAIL_KERNEL: &str = "\
+.entry sm103a_k4l3_guardrails
+    .reg R0-R31
+    .param ptr out
+    LDCU.64 UR8, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    S2R R4, SR_TID.X ;
+    MOV R5, RZ ;
+    LEA R6, R4, URZ, 0x0 ;
+    LDS R8, [R6] ;
+    IADD3 R7, PT, PT, R4, URZ, RZ ;
+    LDS R9, [R7] ;
+    IMAD R10, R4, 0x3, RZ ;
+    LDS R11, [R10] ;
+    LEA R12, R4, UR7, 0x4 ;
+    STS.128 [R12+0x29400], RZ ;
+    IADD3 R13, PT, PT, R4, URZ, RZ ;
+    STS.128 [R13], RZ ;
+    IMAD R16, R4, 0x3, RZ ;
+    STS.128 [R16], RZ ;
+    IMAD.WIDE R14, R4, R5, R2 ;
+    LDG.E R18, desc[UR8][R14.64] ;
+    LOP3.LUT R20, R4, 0xff, RZ, 0xc0, !PT ;
+    VIADD R21, R20, 0x1 ;
+    IMAD.SHL.U32 R22, R4, 0x2, RZ ;
+    LOP3.LUT R23, R22, 0xff, RZ, 0xc0, !PT ;
+    IADD3 R24, PT, PT, R8, R9, R11 ;
+    IADD3 R25, PT, PT, R18, R21, R23 ;
+    IADD3 R26, PT, PT, R24, R25, RZ ;
+    STG.E desc[UR8][R2.64], R26 ;
+    EXIT ;
+.endentry
+";
+
+#[test]
+fn sm103a_k4l3_lds_sts128_aliasing_guardrail_and_hw_levers_floors() {
+    let env = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm103a"),
+        ("CUBIT_DEP_VERIFY", "1"),
+    ];
+    let (ok, fz, w, _, log) = build_sm103a(K4L3_GUARDRAIL_KERNEL, ISA_SM103A, &env);
+    assert!(ok, "asm sm103a k4l3 guardrails failed:\n{log}");
+
+    // K4-L3 LDS address floors: all 5 (5/4/0 @8w).
+    assert_eq!(dist(&w, "LEA R6", "LDS R8"), 5, "K4L3-lea_lds must be 5:\n{w:?}");
+    assert_eq!(dist(&w, "IADD3 R7", "LDS R9"), 5, "K4L3-iadd3_lds must be 5:\n{w:?}");
+    assert_eq!(dist(&w, "IMAD R10", "LDS R11"), 5, "K4L3-imad_lds must be 5:\n{w:?}");
+
+    // Guardrail 1: STS.128 MUST stay >= 5 (NEVER lowered to bare STS = 2!).
+    assert_eq!(dist(&w, "LEA R12", "STS.128 [R12+0x29400]"), 5, "K4L3-e30-sts128 LEA->STS.128 must be 5:\n{w:?}");
+    assert_eq!(dist(&w, "IADD3 R13", "STS.128 [R13]"), 5, "IADD3->STS.128 must stay 5:\n{w:?}");
+    assert_eq!(dist(&w, "IMAD R16", "STS.128 [R16]"), 5, "IMAD->STS.128 must stay 5:\n{w:?}");
+
+    // Guardrail 2a: signed IMAD.WIDE high-word -> LDG.E >= 5.
+    assert_eq!(dist(&w, "IMAD.WIDE R14", "LDG.E R18"), 5, "signed IMAD.WIDE -> LDG.E must be 5:\n{w:?}");
+    // Guardrail 2b: LOP3.LUT -> VIADD @ d0 >= 5.
+    assert_eq!(dist(&w, "LOP3.LUT R20", "VIADD R21"), 5, "LOP3.LUT -> VIADD must be 5:\n{w:?}");
+    // Guardrail 2c: IMAD.SHL -> LOP3 >= 5.
+    assert_eq!(dist(&w, "IMAD.SHL.U32 R22", "LOP3.LUT R23"), 5, "IMAD.SHL -> LOP3 must be 5:\n{w:?}");
+
+    assert!(
+        log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "{log}"
+    );
+
+    // Lowering STS.128 (0xe30), LOP3->VIADD, or IMAD.WIDE->LDG.E below 5 MUST be caught as
+    // `below a table cell` (NOT merely a default!).
+    for (label, needle, repl) in [
+        ("0xe30 LEA->STS.128 S05->S04", "S05] LEA R12,", "S04] LEA R12,"),
+        ("LOP3->VIADD S05->S04", "S05] LOP3.LUT R20,", "S04] LOP3.LUT R20,"),
+        ("IMAD.WIDE->LDG.E S05->S02", "S05] IMAD.WIDE R14,", "S02] IMAD.WIDE R14,"),
+        ("IMAD.SHL->LOP3 S05->S04", "S05] IMAD.SHL.U32 R22,", "S04] IMAD.SHL.U32 R22,"),
+    ] {
+        let broken = fz.replacen(needle, repl, 1);
+        assert_ne!(broken, fz, "{label}: expected `{needle}` in:\n{fz}");
+        let (vok, _, _, _, vlog) = build_sm103a(
+            &broken,
+            ISA_SM103A,
+            &[("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+        );
+        assert!(vok, "{label}: {vlog}");
+        assert!(
+            vlog.contains("DEP_VERIFY 1 below a table cell"),
+            "{label} must be caught as 1 below a table cell:\n{vlog}"
+        );
+    }
+
+    // d1 exact-cycle checks:
+    // (a) signed IMAD.WIDE [S01] + SHF [S03] -> LDG.E = 4 real cycles (< 5, must fail DEP_VERIFY; S01+S04 = 5 passes)
+    // (c) IMAD.SHL.U32 [S01] + MOV [S02] -> LOP3.LUT = 3 real cycles (< 5, must fail DEP_VERIFY; S01+S04 = 5 passes)
+    let d1_bad = "\
+.entry sm103a_d1_guardrail
+    .reg R0-R31
+    .param ptr out
+    [B------:R-:W0:Y:S04] LDCU.64 UR8, c[0x0][0x358] ;
+    [B------:R-:W1:Y:S04] LDC.64 R2, c[0x0][0x380] ;
+    [B------:R-:W2:Y:S04] S2R R4, SR_TID.X ;
+    [B------:R-:W-:Y:S05] MOV R5, RZ ;
+    [B-12---:R-:W-:-:S01] IMAD.WIDE R14, R4, R5, R2 ;
+    [B------:R-:W-:-:S03] SHF.L.U32 R16, R4, 0x1, RZ ;
+    [B0-----:R-:W3:Y:S04] LDG.E R18, desc[UR8][R14.64] ;
+    [B------:R-:W-:-:S01] IMAD.SHL.U32 R22, R4, 0x2, RZ ;
+    [B------:R-:W-:-:S02] MOV R24, R5 ;
+    [B------:R-:W-:-:S05] LOP3.LUT R23, R22, 0xff, RZ, 0xc0, !PT ;
+    [B---3--:R-:W-:-:S05] IADD3 R25, PT, PT, R18, R23, R16 ;
+    [B------:R-:W-:-:S05] IADD3 R25, PT, PT, R25, R24, RZ ;
+    [B------:R-:W-:Y:S04] STG.E desc[UR8][R2.64], R25 ;
+    [B------:R-:W-:Y:S05] EXIT ;
+.endentry
+";
+    let (vok, _, _, _, vlog) = build_sm103a(
+        d1_bad,
+        ISA_SM103A,
+        &[("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+    );
+    assert!(vok, "{vlog}");
+    assert!(
+        vlog.contains("DEP_VERIFY 2 below a table cell"),
+        "both signed IMAD.WIDE[S01]+SHF[S03]->LDG.E (4<5) and IMAD.SHL[S01]+MOV[S02]->LOP3 (3<5) must be caught:\n{vlog}"
+    );
+    let d1_good = d1_bad
+        .replace(":S03] SHF.L.U32", ":S04] SHF.L.U32")
+        .replace(":S02] MOV R24", ":S04] MOV R24");
+    let (vok2, _, _, _, vlog2) = build_sm103a(
+        &d1_good,
+        ISA_SM103A,
+        &[("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+    );
+    assert!(vok2, "{vlog2}");
+    assert!(
+        vlog2.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "S01+S04=5 real cycles must clear DEP_VERIFY:\n{vlog2}"
+    );
+
+    // CUBIT_CELL_ROWS must refuse undercutting STS.128, IMAD.WIDE->LDG, LOP3->VIADD, and IMAD->LOP3.
+    let dir = std::env::temp_dir().join(format!("sm103a_cr_{}_{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("k.sass");
+    let out = dir.join("k.cubin");
+    std::fs::write(&src, K4L3_GUARDRAIL_KERNEL).unwrap();
+    for (p, c, role, l) in [
+        ("LEA", "STS", "a0", 2u8),
+        ("LEA", "STS", "a0", 4),
+        ("IMAD.WIDE", "LDG", "a1", 2),
+        ("IMAD.WIDE", "LDG", "a1h", 2),
+        ("LOP3", "VIADD", "r1", 4),
+        ("IMAD", "LOP3", "r1", 4),
+    ] {
+        let rf = dir.join(format!("refuse_{p}_{c}_{role}_{l}.json"));
+        std::fs::write(
+            &rf,
+            format!(
+                r#"{{"schema":"cubit-cell-rows-1","arch":"sm_103a","name":"bad","rows":[{{"kind":"trial","producer":"{p}","consumer":"{c}","role":"{role}","L":{l}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let mut cenv = env.to_vec();
+        cenv.push(("CUBIT_CELL_ROWS", rf.to_str().unwrap()));
+        let (rok, rlog) = cubit(&["asm", "-t", ISA_SM103A, src.to_str().unwrap(), "-o", out.to_str().unwrap()], &cenv);
+        assert!(!rok && rlog.contains("silicon note"), "{p} -> {c} {role} at {l} must be refused:\n{rlog}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

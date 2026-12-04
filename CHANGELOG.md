@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-04 (B300 `sm_103a` K4-L3 `32 -> 45` cells + `STS.128` aliasing & three new silicon-floor guardrails in `tables/dep_latency_sm103a.json`)
+
+- **Extend `tables/dep_latency_sm103a.json` with all 13 K4-L3 silicon cells (`32 -> 45` source cells, `162` rows) and three new live B300 silicon guardrails** (`tables/dep_latency_sm103a.json`, `src/dep_stall.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A81):
+  adds silicon-locked `LEA/IADD3/IMAD -> LDS a1 = 5` (`5/4/0 @8w`, `5/3/0 @1w`), preserves the `STS` (`2/0/0`) vs `STS.128` (`5/3/0`, `0xe30` `MISALIGNED_ADDRESS` root cause) `dep_class()` aliasing guardrail by silicon-locking `LEA/IADD3/IMAD -> STS a0 = 5` (never lowered to `2`), adds full K4-L3 provenance for all 9 address cells, all 4 exact tensor operand-role cells (`K4L3-umov_utcqmma_{idesc,gdesc,tmem_second}`, `K4L3-umov_utccp_gdesc`, keeping `value_inert_exact_idesc_0x8820280` + live scale-pair control scope explicit), and all 8 unmeasured `BRA.DIV` hang-risk exclusions (`80edbe30…`), and locks three newly discovered live B300 silicon floors (`620 -> 633` pair cells + expanded `result_high.cells`): (a) signed `IMAD.WIDE` high-word `-> LDG.E [R.64] >= 5` real stall cycles (`S01+S03=4` faults, `S01+S04=5` clean; never lowered to `2`), (b) `LOP3.LUT -> VIADD @ d0 >= 5` (`S04` produces `32 885 047` bad bits), and (c) `IMAD.SHL.U32 -> LOP3.LUT @ d1 >= 5/3/0`. Zero changes to `tables/dep_latency_sm120.json` or the default path.
+
 ## Unreleased — 2026-12-04 (SM120 three-column silicon-law batch `b113` promotion: `tables/dep_latency_sm120.json` 562 -> 573 cells)
 
 - **Promote 14 three-column-verified `b113` SM120 silicon-law keys (12 distinct cells) into `tables/dep_latency_sm120.json`** (`tables/dep_latency_sm120.json`, `tools/stallfloor/gen_dep_latency.py`, `src/dep_stall.rs`, `tests/dep_latency_sm120_law.rs`, `docs/KNOWN_ISSUES.md` A80):
