@@ -73,11 +73,12 @@ fn measured_production_and_field_words_roundtrip() {
         let group = &entry["mod_groups"]["64"];
         assert_eq!(group["_src"], SOURCE);
         assert_eq!(group["and_base"], "0x0000000008000000000000ff000003cb");
-        assert_eq!(group["variable_mask"], "0x00000000000000ff00000000ff00f000");
+        assert_eq!(group["variable_mask"], "0x00000000000000ffffffff00ff00f000");
         assert_eq!(hex(&group["and_base"]) >> 96, 0);
-        assert_eq!(group["claim_forbid"].as_array().unwrap().len(), 75);
+        assert_eq!(group["claim_forbid"].as_array().unwrap().len(), 51);
         let fields = group["fields"].as_array().unwrap();
         let expected = [(4, 12, 0, "guard"), (8, 24, 1, "sub_ur0"),
+                        (24, 40, 1, "sub_imm1_s24"),
                         (8, 32, 2, "ureg_ff"), (8, 64, 3, "ureg_ff")];
         assert_eq!(fields.len(), expected.len());
         for (field, (bits, shift, token, extraction)) in fields.iter().zip(expected) {
@@ -93,32 +94,51 @@ fn measured_production_and_field_words_roundtrip() {
 fn unlicensed_encodings_do_not_enter_umemsets64() {
     for (index, (arch, fixture)) in ARCHES.iter().enumerate() {
         let (table, index) = &tables()[index];
-        let (mut negative, mut adjacent, mut other, mut control) =
-            (0usize, 0usize, 0usize, 0usize);
+        let (mut negative, mut adjacent_offset, mut adjacent_other, mut other, mut control) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
         for row in rows(fixture) {
             let kind = row["kind"].as_str().unwrap();
             if matches!(kind, "positive" | "control_plane") {
                 control += usize::from(kind == "control_plane");
                 continue;
             }
+            let word = hex(&row["word"]);
             match kind {
-                "negative" => negative += 1,
-                "adjacent_modifier" => adjacent += 1,
-                "other_family" => other += 1,
+                "negative" => {
+                    negative += 1;
+                    assert!(index.decode(word, 0, table).is_err(),
+                            "{arch}: invalid/text-inert word accepted {word:032x}");
+                }
+                "adjacent_modifier" => {
+                    // Signed 24-bit offset [63:40] is now supported; non-URZ [39:32] must still fail closed.
+                    if (word >> 40) & 0xff_ffff != 0 && ((word >> 32) & 0xff) == 0xff {
+                        adjacent_offset += 1;
+                        let text = row["nvidia_sass"].as_str().unwrap();
+                        let decoded = index.decode(word, 0, table)
+                            .unwrap_or_else(|e| panic!("{arch} offset {word:032x}: {e}"));
+                        assert_eq!(decoded.key, "UMEMSETS_AURI_UR_UR");
+                        assert_eq!(cubit::printer::to_sass_lossless(&decoded), text, "{arch} {word:032x}");
+                        assert_eq!(encode(table, word, text), word & !(7u128 << 125));
+                    } else {
+                        adjacent_other += 1;
+                        if let Ok(decoded) = index.decode(word, 0, table) {
+                            assert_ne!(decoded.key, "UMEMSETS_AURI_UR_UR",
+                                       "{arch} overmatch non-URZ {word:032x}");
+                        }
+                    }
+                }
+                "other_family" => {
+                    other += 1;
+                    if let Ok(decoded) = index.decode(word, 0, table) {
+                        assert_ne!(decoded.key, "UMEMSETS_AURI_UR_UR",
+                                   "{arch} overmatch other_family {word:032x}");
+                    }
+                }
                 other => panic!("unexpected negative kind {other}"),
             }
-            let word = hex(&row["word"]);
-            if let Ok(decoded) = index.decode(word, 0, table) {
-                assert_ne!(decoded.key, "UMEMSETS_AURI_UR_UR",
-                           "{arch} overmatch {kind} {word:032x}");
-            }
-            if kind == "negative" {
-                assert!(index.decode(word, 0, table).is_err(),
-                        "{arch}: invalid/text-inert word accepted {word:032x}");
-            }
         }
-        assert_eq!((negative, adjacent, other, control),
-                   (1032, 1020, 2, 35),
-                   "{arch}: complete raw negative/control census");
+        assert_eq!((negative, adjacent_offset, adjacent_other, other, control),
+                   (1032, 765, 255, 2, 35),
+                   "{arch}: complete raw negative/offset/control census");
     }
 }

@@ -1,13 +1,13 @@
 {
   "schema": 2,
-  "repository": "/workspace/blackwell-isa",
-  "base_revision": "4286640d5227cf4c581f9a4aa435c536438de9b9",
+  "repository": "https://github.com/kacper-daftcode/blackwell-isa",
+  "base_revision": "224a67ae02b7ae6f33934018b070a17449fa99cb",
   "tables": {
     "sm120.json": {
       "arch": "SM120",
-      "base_sha256": "64d3150270bd8de7bb73d5d29a3755a5414517514eef39ccfa7f4059469e264c",
-      "instruction_forms": 984,
-      "encoding_variants": 38879,
+      "base_sha256": "e232e81b20069162c67b82bf9e33f8e8a53b1c3c5861332afb31c58a2684c13f",
+      "instruction_forms": 988,
+      "encoding_variants": 38901,
       "sched_only_entries": 597,
       "sections": [
         "operand_roles",
@@ -16,9 +16,9 @@
     },
     "sm103a.json": {
       "arch": "SM103a",
-      "base_sha256": "ef9b4f848e8ff443de57735edc7b82c5ed467c10ecb1d7a486e0c469e0361a5b",
-      "instruction_forms": 561,
-      "encoding_variants": 37984,
+      "base_sha256": "371edfe1ce271707507af814b9ad52c799b6e247c904ad8f3ae17dc81cd30da0",
+      "instruction_forms": 562,
+      "encoding_variants": 38002,
       "sched_only_entries": 0,
       "sections": [
         "cost_model",
@@ -28,9 +28,9 @@
     },
     "sm100a.json": {
       "arch": "SM100a",
-      "base_sha256": "e8163ff67bf576ea3e25b252ec0a73ea011693ff22166cff5d5c07a5342cdf0f",
-      "instruction_forms": 560,
-      "encoding_variants": 37978,
+      "base_sha256": "41607e0e2844d29db8de2421c1d057cabe2d44202edfd851383ea5a700f8e6f8",
+      "instruction_forms": 561,
+      "encoding_variants": 37996,
       "sched_only_entries": 0,
       "sections": [
         "operand_roles"
@@ -38,9 +38,9 @@
     },
     "sm121a.json": {
       "arch": "SM121A",
-      "base_sha256": "523510bb79d4c36bbba7c9fb3e1bb09f1ca0283b702799f8c4c7e29ae6bf5a5a",
-      "instruction_forms": 1622,
-      "encoding_variants": 49848,
+      "base_sha256": "46f5cb50b3b58eccd49930e495f9052128fb45f5192318c82627fdb1c67aaa54",
+      "instruction_forms": 1626,
+      "encoding_variants": 49860,
       "sched_only_entries": 597,
       "sections": []
     }
