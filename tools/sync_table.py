@@ -628,6 +628,24 @@ def validate_table(data: bytes, arch: str) -> dict[str, Any]:
         if not isinstance(new, str) or new not in instructions:
             raise SyncError(f"_meta.key_aliases: {old} -> {new!r} does not name an instruction key")
 
+    # `_meta.group_aliases` (2026-12-04): retired `key::mod_group` -> current `target_key::target_mg`.
+    group_aliases = meta.get("group_aliases", {})
+    if not isinstance(group_aliases, dict):
+        raise SyncError("_meta.group_aliases must be an object (old key::group -> target key::group)")
+    for old_spec, new_spec in group_aliases.items():
+        if not isinstance(old_spec, str) or "::" not in old_spec:
+            raise SyncError(f"_meta.group_aliases: malformed source {old_spec!r}")
+        if not isinstance(new_spec, str) or "::" not in new_spec:
+            raise SyncError(f"_meta.group_aliases: malformed target {old_spec!r} -> {new_spec!r}")
+        old_k, old_mg = old_spec.split("::", 1)
+        new_k, new_mg = new_spec.split("::", 1)
+        if old_k not in instructions:
+            raise SyncError(f"_meta.group_aliases: source key {old_k!r} is not in instructions")
+        if old_mg in instructions[old_k].get("mod_groups", {}):
+            raise SyncError(f"_meta.group_aliases: {old_spec} is still present in mod_groups")
+        if new_k not in instructions or new_mg not in instructions[new_k].get("mod_groups", {}):
+            raise SyncError(f"_meta.group_aliases: {old_spec} -> {new_spec!r} target does not exist")
+
     undocumented = sorted(src_tags - set(provenance["sources"]))
     if undocumented:
         raise SyncError(

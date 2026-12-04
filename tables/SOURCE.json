@@ -1,13 +1,13 @@
 {
   "schema": 2,
   "repository": "/workspace/blackwell-isa",
-  "base_revision": "68af38078fdb86cd5fb01346508817889025617e",
+  "base_revision": "fb98e500e4af79dfb2b9bd0c8f03aee153f8ca33",
   "tables": {
     "sm120.json": {
       "arch": "SM120",
-      "base_sha256": "a283b95be877bf47ef9e67ca49ec4e461b954b27c84bcbd514bb32d47abc86e1",
+      "base_sha256": "c974496894174385beb0d3d31a4bacef1f448c56ce68fdeba87463eefd5c1572",
       "instruction_forms": 984,
-      "encoding_variants": 38873,
+      "encoding_variants": 38867,
       "sched_only_entries": 597,
       "sections": [
         "operand_roles",

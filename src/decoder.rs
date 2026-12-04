@@ -391,7 +391,7 @@ impl DecodeIndex {
             let is_memlike = matches!(base,
                 "LD" | "ST" |
                 "LDG" | "LDL" | "LDS" | "LDC" | "LDCU" | "STG" | "STL" | "STS" |
-                "ATOM" | "RED" | "ATOMG" | "REDG" | "BRA" | "BSSY" | "BSYNC" | "EXIT" | "RET" |
+                "ATOM" | "RED" | "ATOMG" | "REDG" | "BRA" | "BSSY" | "BSYNC" | "EXIT" | "RET" | "WARPSYNC" |
                 // BUG-211: ATOMS (shared-memory atomic) carries the width law
                 // in bits [74:73] like ATOMG/REDG (arb211: b73=.S32 glyph
                 // toggle on AND/OR/XOR ARI/AURI forms, b74=.64 — inside the

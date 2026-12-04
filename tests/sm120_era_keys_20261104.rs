@@ -112,7 +112,7 @@ fn the_twenty_era_keys_are_aliases_of_plain_keys() {
     // + the 148 twin keys retired by the row verification of the long tail (G run 5 batch 16, the six other families:
     //   dotted twins, integer spellings of float-immediate forms, `?` / phantom-token junk, byte-identical rows -> the key
     //   cubit decodes their words through; `tests/sm120_rows_<family>.rs` pins each)
-    assert_eq!(al.len(), 14918, "sm120.json key_aliases"); // 14 691 + 148 (T-17) + 35 (T-18 b1 wave twins) + 32 (T-18 b2 long-tail whole-key twins) + 12 (T-19: the five CALL.REL.NOINC_* spellings, the five F2FP `*PACK_AB_P_R_R_R` keys, IADD.X_R_P_R_R_R, ULOP3.LUT_UP_UR_UR_II_UR_II_UP; UI2FP.F32.S32_UR_UR replaced the alias UI2FP_UR_UR it pointed at)
+    assert_eq!(al.len(), 14920, "sm120.json key_aliases"); // 2026-12-04: 14918 + 2 (WARPSYNC.COLLECTIVE_R_II, WARPSYNC.COLLECTIVE_P_R_II)
     let glued = regex::Regex::new(r"_P\d_").unwrap();
     let mut glued_n = 0;
     for (old, new) in &al {

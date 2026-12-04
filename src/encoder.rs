@@ -3465,7 +3465,10 @@ fn encode_instruction_inner(
         if insn.opcode == "WARPSYNC"
             && matches!(
                 get_op(insn, field.token_idx),
-                Some(Operand::BranchTarget(_)) | Some(Operand::Label(_))
+                Some(Operand::BranchTarget(_))
+                    | Some(Operand::Label(_))
+                    | Some(Operand::Imm32(_))
+                    | Some(Operand::Imm64(_))
             )
         {
             continue;
@@ -5034,7 +5037,10 @@ fn aggregate_fit_audit(
         if insn.opcode == "WARPSYNC"
             && matches!(
                 get_op(insn, field.token_idx),
-                Some(Operand::BranchTarget(_)) | Some(Operand::Label(_))
+                Some(Operand::BranchTarget(_))
+                    | Some(Operand::Label(_))
+                    | Some(Operand::Imm32(_))
+                    | Some(Operand::Imm64(_))
             )
         {
             continue;
@@ -6704,8 +6710,9 @@ fn apply_branch_encoding(
         // below, which writes (target - addr - 0x10) >> 2 -- and that is what
         // nvdisasm agrees with (0x187948 prints `0x70`; re-encoding it through
         // the 496 law yields 0x1c7948, which prints `0x80`).
-        if sm120 {
-            if let Some(target) = ws496_target(insn) {
+        if sm120 && rel_mod {
+            let target = ws496_target(insn).or_else(|| find_branch_target(insn));
+            if let Some(target) = target {
                 let x = target.wrapping_sub(insn.addr as i64).wrapping_sub(0x10);
                 let rq56 = (x >> 2) & ((1i64 << 56) - 1);
                 let rq = rq56 as u64;
@@ -7039,6 +7046,7 @@ fn find_branch_target(insn: &Instruction) -> Option<i64> {
     insn.operands.iter().find_map(|o| match o {
         Operand::BranchTarget(t) => Some(*t as i64),
         Operand::Imm32(v) => Some(*v),
+        Operand::Imm64(v) => Some(*v as i64),
         _ => None,
     })
 }

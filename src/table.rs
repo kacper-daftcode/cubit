@@ -865,6 +865,35 @@ impl IsaTable {
             }
         }
 
+        // `_meta.group_aliases` (blackwell-isa, 2026-12-04): retired `(key, mod_group)`
+        // pairs on mixed keys that stay for their live groups. Each alias clones the
+        // target's `ModGroupEntry` with `encode_only = true` (decoder-invisible).
+        // Applied BEFORE `_meta.key_aliases` so every key alias shares its target's
+        // final `Arc<HashMap>` without triggering copy-on-write (BUG-487).
+        if let Some(galiases) = raw.get("_meta").and_then(|m| m.get("group_aliases")).and_then(|v| v.as_object()) {
+            for (old_spec, new_val) in galiases {
+                let Some(new_spec) = new_val.as_str() else { continue };
+                let Some((old_key, old_mg)) = old_spec.split_once("::") else {
+                    anyhow::bail!("_meta.group_aliases: malformed source {old_spec}");
+                };
+                let Some((target_key, target_mg)) = new_spec.split_once("::") else {
+                    anyhow::bail!("_meta.group_aliases: malformed target {old_spec} -> {new_spec}");
+                };
+                let Some(target_entry) = entries.get(target_key).and_then(|e| e.mod_groups.get(target_mg)) else {
+                    anyhow::bail!("_meta.group_aliases: {old_spec} -> {new_spec}: target does not exist");
+                };
+                let mut cloned = target_entry.clone();
+                cloned.encode_only = true;
+                let Some(old_entry) = entries.get_mut(old_key) else {
+                    anyhow::bail!("_meta.group_aliases: source key {old_key} is not in the table");
+                };
+                if old_entry.mod_groups.contains_key(old_mg) {
+                    anyhow::bail!("_meta.group_aliases: {old_spec} collides with an existing mod_group");
+                }
+                old_entry.mod_groups.make_mut().insert(old_mg.to_string(), cloned);
+            }
+        }
+
         // `_meta.key_aliases` (blackwell-isa, 2026-11-04): retired key names that
         // still resolve. The target entry is cloned under the old name as an
         // encoder-visible, decoder-invisible entry: `table.entries[old]` and text

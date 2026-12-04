@@ -443,10 +443,16 @@ fn to_sass_impl(insn: &DecodedInst, all_reuse: bool) -> String {
             // reproduces the legacy output bit-exactly (inert guard: rows such
             // as the pre-fix WARPSYNC.COLLECTIVE_R_II raw-printed the field and
             // still do -- the widened condition only fires on the 496 rows).
-            let sig496 = insn.opcode == "WARPSYNC.COLLECTIVE"
+            let sig496 = (insn.opcode == "WARPSYNC.COLLECTIVE"
                 && fields
                     .iter()
-                    .any(|f| norm_ext(&f.extraction) == "imm" && f.shift == 16 && f.bits == 8);
+                    .any(|f| norm_ext(&f.extraction) == "imm" && f.shift == 16 && f.bits == 8))
+                || (fields
+                    .iter()
+                    .any(|f| norm_ext(&f.extraction) == "imm_shr2" && f.shift == 16 && f.bits == 8)
+                    && fields.iter().any(|f| {
+                        norm_ext(&f.extraction) == "imm_shr10" && f.shift == 34 && f.bits == 48
+                    }));
             if sig496 {
                 let rq56: i64 = (((raw >> 16) & 0xFF) as i64)
                     | ((((raw >> 34) & 0xFFFF_FFFF_FFFF) as i64) << 8);
