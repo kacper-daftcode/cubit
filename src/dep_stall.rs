@@ -106,6 +106,10 @@ struct DefaultsJson {
     data: u8,
     mma_input: u8,
     guard: u8,
+    /// Optional uniform-predicate guard (`@UP`) default (e.g. `10` on sm_103a per K4-L L6-2;
+    /// `None` on sm_120, falling back to `guard`).
+    #[serde(default)]
+    uguard: Option<u8>,
     pred_operand: u8,
     uniform: u8,
 }
@@ -212,6 +216,8 @@ pub struct DepLatTable {
 
 /// The bundled sm_120 table (ptxas census + silicon floors; see its `provenance`).
 pub const SM120_TABLE: &str = include_str!("../tables/dep_latency_sm120.json");
+/// The bundled sm_103a table (B300 silicon K4-L + K4-L2 stall floors; see its `provenance`).
+pub const SM103A_TABLE: &str = include_str!("../tables/dep_latency_sm103a.json");
 
 impl DepLatTable {
     pub fn from_json(text: &str) -> anyhow::Result<Self> {
@@ -265,7 +271,7 @@ impl DepLatTable {
             cells_high: HashMap::new(),
             result_high: None,
             producer_forms: Vec::new(),
-            defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, pred_operand: 0, uniform: 0 },
+            defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, uguard: None, pred_operand: 0, uniform: 0 },
             mma: MmaJson { classes: Vec::new(), to_mma_accumulate: 0, to_data: 0 },
             resources: Vec::new(),
             variable: HashSet::new(),
@@ -296,7 +302,7 @@ impl DepLatTable {
             cells_high: HashMap::new(),
             result_high: None,
             producer_forms: Vec::new(),
-            defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, pred_operand: 0, uniform: 0 },
+            defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, uguard: None, pred_operand: 0, uniform: 0 },
             mma: MmaJson {
                 classes: mma_classes.clone(),
                 to_mma_accumulate: 29,
@@ -333,10 +339,10 @@ impl DepLatTable {
         }
     }
 
-    /// `CUBIT_SCHED2_LAT`: unset / empty / `0` = off; `sm120` = the bundled table;
-    /// `sm120-silicon` = the bundled table under its 'silicon' edition (`dep_edition`: opt-in by
-    /// this name only); anything else = the path of a table file. `CUBIT_SCHED2_MARGIN` adds to
-    /// every latency.
+    /// `CUBIT_SCHED2_LAT`: unset / empty / `0` = off; `sm120` = the bundled sm_120 table;
+    /// `sm103a` = the bundled B300 sm_103a silicon table; `sm120-silicon` = the bundled sm_120
+    /// table under its 'silicon' edition (`dep_edition`: opt-in by this name only); anything else =
+    /// the path of a table file. `CUBIT_SCHED2_MARGIN` adds to every latency.
     pub fn from_env() -> anyhow::Result<Option<Self>> {
         let v = match std::env::var("CUBIT_SCHED2_LAT") {
             Ok(v) if !v.is_empty() && v != "0" => v,
@@ -344,6 +350,8 @@ impl DepLatTable {
         };
         let mut t = if v == "sm120" || v == "1" {
             Self::from_json(SM120_TABLE)?
+        } else if v == "sm103a" {
+            Self::from_json(SM103A_TABLE)?
         } else if v == crate::dep_edition::SM120_SILICON_NAME {
             crate::dep_edition::load_bundled()?
         } else {
@@ -357,9 +365,9 @@ impl DepLatTable {
     }
 
     /// The table of the READ-ONLY checks (`CUBIT_DEP_VERIFY`, `CUBIT_VERIFY_JSON`,
-    /// `CUBIT_DEP_CELLS`). `CUBIT_DEP_TABLE=<sm120 | sm120-silicon | path>` (opt-in) names it --
-    /// the way to check a frozen listing against a table the scheduler did not run with
-    /// (`CUBIT_SCHED2_LAT` is refused without `CUBIT_SCHED2`). Unset / empty / `0`: the
+    /// `CUBIT_DEP_CELLS`). `CUBIT_DEP_TABLE=<sm120 | sm103a | sm120-silicon | path>` (opt-in)
+    /// names it -- the way to check a frozen listing against a table the scheduler did not run
+    /// with (`CUBIT_SCHED2_LAT` is refused without `CUBIT_SCHED2`). Unset / empty / `0`: the
     /// scheduler's table when there is one, else the bundled sm_120 table, as before.
     /// `target_sm`: the ISA table's SM number; a table named by the variable must be of that
     /// architecture.
@@ -369,6 +377,8 @@ impl DepLatTable {
             Ok(v) if !v.is_empty() && v != "0" => {
                 let t = if v == "sm120" {
                     Self::from_json(SM120_TABLE)?
+                } else if v == "sm103a" {
+                    Self::from_json(SM103A_TABLE)?
                 } else if v == crate::dep_edition::SM120_SILICON_NAME {
                     crate::dep_edition::load_bundled()?
                 } else {
@@ -431,6 +441,8 @@ impl DepLatTable {
             *l
         } else if self.is_mma_class(consumer) {
             self.defaults.mma_input
+        } else if (role == "g" || role == "gc") && matches!(producer, "UISETP" | "UFSETP" | "UPLOP3") {
+            self.defaults.uguard.unwrap_or(self.defaults.guard)
         } else if role == "g" || role == "gc" || (role == "p" && consumer == "LDGSTS") {
             self.defaults.guard
         } else if role == "p" {
@@ -628,6 +640,8 @@ impl DepLatTable {
                 role_defaulted = true;
                 if cons_mma {
                     self.defaults.mma_input
+                } else if (role == "g" || role == "gc") && key >= KEY_UNI + 64 {
+                    self.defaults.uguard.unwrap_or(self.defaults.guard)
                 } else if role == "g" || role == "gc" || (role == "p" && cc == "LDGSTS") {
                     self.defaults.guard
                 } else if role == "p" {
@@ -2217,5 +2231,23 @@ mod tests {
         assert_eq!(t.latency(&umov4, &shf_r_oob, KEY_UNI + 4), (13, true));
         assert_eq!(t.latency(&umov5, &lop3_2src, KEY_UNI + 5), (13, true));
         assert_eq!(t.latency(&umov5, &lop3_oob, KEY_UNI + 5), (13, true));
+    }
+
+    #[test]
+    fn bundled_sm103a_table_parses_and_prices_k4l_cells() {
+        let t = DepLatTable::from_json(SM103A_TABLE).unwrap();
+        assert_eq!(t.arch, "sm_103a");
+        assert!(t.arch_matches(103) && !t.arch_matches(120));
+        assert_eq!(t.latency(&ins("IMAD R6, R4, 0x3, R5"), &ins("IMAD R7, R6, 0x5, R5"), 6), (4, false));
+        assert_eq!(t.latency(&ins("IMAD R6, R4, 0x3, R5"), &ins("LOP3.LUT R8, R6, 0xff, RZ, 0xc0, !PT"), 6), (5, false));
+        assert_eq!(t.latency(&ins("IADD3 R6, PT, PT, R4, 0x1, RZ"), &ins("IMAD R8, R6, 0x3, R5"), 6), (5, false));
+        assert_eq!(t.latency(&ins("FMUL R6, R4, R5"), &ins("F2FP.BF16.F32.PACK_AB R8, R6, R6"), 6), (5, false));
+        let wide = ins("IMAD.WIDE.U32 R6, R4, R5, RZ");
+        assert_eq!(t.latency(&wide, &ins("LEA R8, R6, R5, 0x2"), 6), (3, false));
+        assert_eq!(t.latency(&wide, &ins("R2UR UR4, R6"), 6), (3, false));
+        assert_eq!(t.latency(&wide, &ins("IADD3 R8, PT, PT, R7, 0x1, RZ"), 7), (5, false));
+        assert_eq!(t.latency(&ins("R2UR UR4, R6"), &ins("IMAD.U32 R8, R4, 0x3, UR4"), KEY_UNI + 4), (10, false));
+        assert_eq!(t.latency(&ins("ISETP.NE.U32.AND P0, PT, R4, RZ, PT"), &ins("@P0 IADD3 R8, PT, PT, R4, 0x1, RZ"), KEY_PRED), (13, false));
+        assert_eq!(t.latency(&ins("UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT"), &ins("@UP0 UIADD3 UR5, UPT, UPT, UR4, 0x1, URZ"), KEY_UNI + 64), (10, false));
     }
 }

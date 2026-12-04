@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-04 (B300 `sm_103a` silicon stall-floor dependency table: `tables/dep_latency_sm103a.json` + `CUBIT_SCHED2_LAT=sm103a`)
+
+- **Add bundled B300 `sm_103a` silicon dependency-latency table (`CUBIT_SCHED2_LAT=sm103a`, `CUBIT_DEP_TABLE=sm103a`)** (`tables/dep_latency_sm103a.json`, `src/dep_stall.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A79):
+  integrates all 32 silicon-measured `sm_103a` K4-L (22/22) + K4-L2 (10/10) stall-floor cells (`620` pair cells, `IMAD.WIDE` `result_high.floor = 5`, optional `defaults.uguard = 10` for `@UP` guards vs `guard = 13` no-Y for `@P` guards, explicit `d0`/`d1`/`d2` and `L5-2` + `L7` yield-hazard provenance) behind opt-in `CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=sm103a` and `CUBIT_DEP_TABLE=sm103a`. Architecture-locked to SM103 (`sm103a` refused on SM120 and vice versa), verified against `cubit::stallfix` v3 rules, with zero default-path changes.
+
 ## Unreleased — 2026-12-04 (Opt-in decode-kernel scheduler passes: `CUBIT_SB_NEAR=all` and `CUBIT_DEP_UNIFORM_FORMS=1`)
 
 - **Extend `CUBIT_SB_NEAR` with opt-in `CUBIT_SB_NEAR=all` for non-`LDGSTS` loops** (`src/scheduling_pass.rs`, `src/sb_near.rs`, `src/main.rs`, `tests/sb_near.rs`, `docs/KNOWN_ISSUES.md` A78):
