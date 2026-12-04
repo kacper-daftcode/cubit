@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-04 (SM120 three-column silicon-law batch `b113` promotion: `tables/dep_latency_sm120.json` 562 -> 573 cells)
+
+- **Promote 14 three-column-verified `b113` SM120 silicon-law keys (12 distinct cells) into `tables/dep_latency_sm120.json`** (`tables/dep_latency_sm120.json`, `tools/stallfloor/gen_dep_latency.py`, `src/dep_stall.rs`, `tests/dep_latency_sm120_law.rs`, `docs/KNOWN_ISSUES.md` A80):
+  adds 11 new silicon-locked cells and updates 1 existing cell (`562 -> 573` cells, byte-for-byte reproducible via `gen_dep_latency.py`), each verified identically across Server Edition, uncapped Workstation Edition, and 400-W-capped Workstation Edition with 100% stale controls: `UMOV -> QMMA u6 = 1` (bare and yield, 12 series incl. `mmax1@15`), `SHF -> SYNCS r1 = 1` (bare and yield), `LEA -> STG a0 = 1` (`LEA.HI.X -> STG.E.128`, 0 traps), `SEL -> SEL r2 = 5`, `SHF -> FFMA r1 = 5`, `FADD -> FFMA r1 = 4`, `FFMA -> FMUL r2 = 4`, `IMAD -> FFMA r1 = 4` (replacing the stale `v6` census-7 silicon note), `UMOV -> IADD u2 = 1`, `USHF -> IMAD u2 = 6`, `UIMAD -> ULEA u1 = 4`, and `ULEA -> LDS u1 = 8` (1 cycle below ptxas 9). Preserves byte-for-byte identity of all six committed SM120 attention cubins (`v41s1`, `v42`, `v43`, `v43b`, `v41s1b`, `v43c`), `memstall`, and the default path without `CUBIT_SCHED2_LAT`.
+
 ## Unreleased — 2026-12-04 (ISA closure: `BUG-037` `HMMA.1688.F32` `A%2`, `UIMNMX`, `WARPSYNC.COLLECTIVE` s56 + `group_aliases` (`sm120` T1 `7 -> 0`), `DFMA`, `T8` `HFMA2`, `UMEMSETS.64`, `UTMAPF`, `LDCU.256`)
 
 - **`BUG-037` `HMMA.1688.F32` A-register alignment (`src/encoder.rs`, `tests/bug037_mma_align.rs`, `tests/corpus_pins.rs`):**

@@ -284,3 +284,154 @@ fn cell_rows_locks_silicon_annotated_cells_and_still_allows_sub_ptxas_three_cycl
     assert_eq!(dist(&w, "LEA R10", "SYNCS.PHASECHK"), 3, "LEA -> SYNCS a0 under CUBIT_CELL_ROWS must be 3");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Twelve three-column-verified `b113` silicon-law cells covering all 14 promoted `b113` keys
+/// (Server Edition | Workstation Edition uncapped | Workstation Edition 400-W capped, 100% stale
+/// controls across every condition; `UMOV -> QMMA u6` and `SHF -> SYNCS r1` were each verified
+/// both bare and with the yield flag set):
+/// (producer, consumer, role, L).
+const B113_LAW_CELLS: [(&str, &str, &str, u64); 12] = [
+    ("UMOV", "QMMA", "u6", 1),
+    ("SHF", "SYNCS", "r1", 1),
+    ("LEA", "STG", "a0", 1),
+    ("SEL", "SEL", "r2", 5),
+    ("SHF", "FFMA", "r1", 5),
+    ("FADD", "FFMA", "r1", 4),
+    ("FFMA", "FMUL", "r2", 4),
+    ("IMAD", "FFMA", "r1", 4),
+    ("UMOV", "IADD", "u2", 1),
+    ("USHF", "IMAD", "u2", 6),
+    ("UIMAD", "ULEA", "u1", 4),
+    ("ULEA", "LDS", "u1", 8),
+];
+
+#[test]
+fn b113_promoted_three_column_law_cells_replace_stale_v6_imad_ffma() {
+    for (p, c, role, l) in B113_LAW_CELLS {
+        let cell = find_cell(p, c, role)
+            .unwrap_or_else(|| panic!("missing promoted b113 cell {p} -> {c} {role}"));
+        assert_eq!(cell["L"].as_u64(), Some(l), "{p} -> {c} {role}");
+        let sil = cell["silicon"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{p} -> {c} {role} missing three-column silicon note"));
+        assert!(!sil.is_empty(), "{p} -> {c} {role} empty silicon note");
+        if (p, c, role) == ("IMAD", "FFMA", "r1") {
+            assert!(
+                !sil.starts_with("v6 ") && sil.contains("4 | 4 | 4"),
+                "IMAD -> FFMA r1 must replace stale v6 S07 note with 3-col silicon law: {sil}"
+            );
+        }
+    }
+    // SHF -> SEL r1 stays outside the base table so pinned SM120 attention cubins stay unchanged.
+    assert!(find_cell("SHF", "SEL", "r1").is_none(), "SHF -> SEL r1 must stay outside base table");
+}
+
+const B113_PROBE_KERNEL: &str = "\
+.entry sm120_b113_law_probe
+    .reg R0-R47
+    .param ptr out
+    LDCU.64 UR4, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    S2R R12, SR_TID.X ;
+    MOV R13, RZ ;
+    MOV R14, RZ ;
+    MOV R15, RZ ;
+    MOV R16, RZ ;
+    MOV R17, RZ ;
+    MOV R18, RZ ;
+    MOV R19, RZ ;
+    MOV R20, RZ ;
+    MOV R21, RZ ;
+    MOV R22, RZ ;
+    MOV R23, RZ ;
+    MOV R24, RZ ;
+    MOV R25, RZ ;
+    MOV R26, RZ ;
+    MOV R27, RZ ;
+    MOV R40, RZ ;
+    MOV R41, RZ ;
+    MOV R42, RZ ;
+    MOV R43, RZ ;
+    ISETP.NE.U32.AND P0, PT, R12, RZ, PT ;
+    SHF.L.U32 R28, R12, 0x2, RZ ;
+    SYNCS.PHASECHK.TRANS64.TRYWAIT P1, [R12+URZ], R28 ;
+    SEL R29, R12, R13, P0 ;
+    SEL R30, R14, R29, P0 ;
+    SHF.L.U32 R31, R12, 0x1, RZ ;
+    FFMA R32, R31, R14, R15 ;
+    FADD R33, R12, R14 ;
+    FFMA R34, R33, R14, R15 ;
+    FFMA R35, R12, R14, R15 ;
+    FMUL R36, R14, R35 ;
+    IMAD.SHL.U32 R37, R12, 0x4, RZ ;
+    FFMA R38, R37, R14, R15 ;
+    UMOV UR6, 0x9 ;
+    QMMA.SF.16832.F32.E4M3.E4M3.E8 R40, R16, R20, R40, R12, R13, UR6 ;
+    UMOV UR8, 0x10 ;
+    IADD.64 R24, R24, UR8 ;
+    USHF.R.U32.HI UR9, URZ, 0x4, UR8 ;
+    IMAD R39, R12, UR9, RZ ;
+    UIMAD UR10, UR8, UR8, URZ ;
+    ULEA UR11, UR10, URZ, 0x2 ;
+    LDS R44, [R12+UR11] ;
+    LEA R6, P2, R12, R2, 0x2 ;
+    LEA.HI.X R7, R12, R3, RZ, 0x2, P2 ;
+    STG.E.128 desc[UR4][R6.64], R40 ;
+    IADD3 R45, PT, PT, R30, R32, R34 ;
+    IADD3 R46, PT, PT, R36, R38, R39 ;
+    IADD3 R47, PT, PT, R44, R45, R46 ;
+    IADD3 R47, PT, PT, R47, R24, R25 ;
+    STG.E desc[UR4][R2.64], R47 ;
+    EXIT ;
+.endentry
+";
+
+#[test]
+fn b113_scheduler_schedules_new_law_pairs_and_locks_floors() {
+    let (ok, w, _, log) = build(B113_PROBE_KERNEL, SCHED_LAT);
+    assert!(ok, "asm b113 probe failed:\n{log}");
+
+    assert_eq!(dist(&w, "UMOV UR6", "QMMA.SF"), 1, "UMOV -> QMMA u6 must be 1:\n{w:?}");
+    assert_eq!(dist(&w, "SHF.L.U32 R28", "SYNCS.PHASECHK"), 1, "SHF -> SYNCS r1 must be 1:\n{w:?}");
+    assert_eq!(dist(&w, "SEL R29", "SEL R30"), 5, "SEL -> SEL r2 must be 5:\n{w:?}");
+    assert_eq!(dist(&w, "SHF.L.U32 R31", "FFMA R32"), 5, "SHF -> FFMA r1 must be 5:\n{w:?}");
+    assert_eq!(dist(&w, "FADD R33", "FFMA R34"), 4, "FADD -> FFMA r1 must be 4:\n{w:?}");
+    assert_eq!(dist(&w, "FFMA R35", "FMUL R36"), 4, "FFMA -> FMUL r2 must be 4:\n{w:?}");
+    assert_eq!(dist(&w, "IMAD.SHL.U32 R37", "FFMA R38"), 4, "IMAD -> FFMA r1 must be 4:\n{w:?}");
+    assert_eq!(dist(&w, "UMOV UR8", "IADD.64 R24"), 1, "UMOV -> IADD u2 must be 1:\n{w:?}");
+    assert_eq!(dist(&w, "USHF.R.U32.HI UR9", "IMAD R39"), 6, "USHF -> IMAD u2 must be 6:\n{w:?}");
+    assert_eq!(dist(&w, "UIMAD UR10", "ULEA UR11"), 4, "UIMAD -> ULEA u1 must be 4:\n{w:?}");
+    assert_eq!(dist(&w, "ULEA UR11", "LDS R44"), 8, "ULEA -> LDS u1 must be 8:\n{w:?}");
+    assert_eq!(dist(&w, "LEA.HI.X R7", "STG.E.128"), 1, "LEA.HI.X -> STG.E.128 a0/a0h must be 1:\n{w:?}");
+    assert!(
+        log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "{log}"
+    );
+
+    // Silicon-locked b113 cells refuse undercutting via CUBIT_CELL_ROWS.
+    let dir = std::env::temp_dir().join(format!("sm120_b113_cr_{}_{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("k.sass");
+    let out = dir.join("k.cubin");
+    std::fs::write(&src, B113_PROBE_KERNEL).unwrap();
+    for (p, c, role, l) in [
+        ("IMAD", "FFMA", "r1", 3),
+        ("ULEA", "LDS", "u1", 7),
+        ("USHF", "IMAD", "u2", 5),
+        ("SEL", "SEL", "r2", 4),
+    ] {
+        let rf = dir.join(format!("refuse_{p}_{c}_{role}.json"));
+        std::fs::write(
+            &rf,
+            format!(
+                r#"{{"schema":"cubit-cell-rows-1","arch":"sm_120","name":"bad","rows":[{{"kind":"trial","producer":"{p}","consumer":"{c}","role":"{role}","L":{l}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let mut env = SCHED_LAT.to_vec();
+        env.push(("CUBIT_CELL_ROWS", rf.to_str().unwrap()));
+        let (ok, log) = cubit(&["asm", "-t", ISA, src.to_str().unwrap(), "-o", out.to_str().unwrap()], &env);
+        assert!(!ok && log.contains("silicon note"), "{p} -> {c} {role} at {l} must be refused:\n{log}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

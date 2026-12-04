@@ -109,6 +109,16 @@ WRITTEN_CELLS = [
      "silicon": "floor 5 | 5 | 5 for F2FP.SAT -> SEL.r1 -- tools/stallfloor probe_sm120_20261111_b46 "
                 "(request `pc_f2fp_sel_r1`) and its _ws_ files (Server, Workstation alone, Workstation at 400-W limit; "
                 "100% stale controls)"},
+    {"producer": "FADD", "consumer": "FFMA", "role": "r1", "L": 4,
+     "basis": "silicon law: FADD -> FFMA.FTZ r1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 100.00% not-good, >=4 100.00% good, stale control "
+                "100.00% stale)"},
+    {"producer": "FFMA", "consumer": "FMUL", "role": "r2", "L": 4,
+     "basis": "ptxas census min 4 (n_min 2 of 4292 pairs); three-column silicon law floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 100.00% not-good, >=4 100.00% good, stale control "
+                "100.00% stale)"},
     {"producer": "IADD", "consumer": "LEA", "role": "r1", "L": 5,
      "basis": "ptxas slot-census min 5 x 1242 of 4892 pairs; three-column silicon law floor 5 | 5 | 5",
      "silicon": "floor 5 | 5 | 5 for IADD.64 -> LEA.r1 -- tools/stallfloor probe_sm120_20261111_b46 "
@@ -123,6 +133,11 @@ WRITTEN_CELLS = [
      "silicon": "floor 4 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
                 "400-W limit, 4 | 4 | 4, six occupancies across LEA P,R,R -> LEA.HI.X and LEA P,R,UR -> LEA.HI.X, "
                 "100.00% stale controls)"},
+    {"producer": "LEA", "consumer": "STG", "role": "a0", "L": 1,
+     "basis": "silicon law: LEA.HI.X -> STG.E.128 a0/a0h three-column floor 1 | 1 | 1 (0 traps)",
+     "silicon": "floor 1 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 1 | 1 | 1 across six occupancies, >=1 100.00% good, 0 traps, no rung below, stale "
+                "control 100.00% stale)"},
     {"producer": "R2UR", "consumer": "ARRIVES", "role": "u0", "L": 12,
      "basis": "silicon law: R2UR -> ARRIVES.LDGSTSBAR.64.ARVCNT [UR] three-column floor 12 | 12 | 12",
      "silicon": "floor 12 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
@@ -138,10 +153,58 @@ WRITTEN_CELLS = [
      "silicon": "floor 5 | 5 | 5 for SEL -> PRMT.r3 -- tools/stallfloor probe_sm120_20261111_b46 "
                 "(request `pc_sel_prmt_r3`) and its _ws_ files (Server, Workstation alone, Workstation at 400-W limit; "
                 "100% stale controls)"},
+    {"producer": "SEL", "consumer": "SEL", "role": "r2", "L": 5,
+     "basis": "silicon law: SEL -> SEL r2 three-column floor 5 | 5 | 5",
+     "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 5 | 5 | 5 across six occupancies, <5 not-good >= 0.04%, >=5 100.00% good, stale control "
+                "100.00% stale)"},
+    {"producer": "SHF", "consumer": "FFMA", "role": "r1", "L": 5,
+     "basis": "silicon law: SHF -> FFMA r1 three-column floor 5 | 5 | 5",
+     "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 5 | 5 | 5 across six occupancies, <5 100.00% not-good, >=5 100.00% good, stale control "
+                "100.00% stale)"},
+    {"producer": "SHF", "consumer": "SYNCS", "role": "r1", "L": 1,
+     "basis": "silicon law: SHF -> SYNCS.PHASECHK.TRANS64.TRYWAIT r1 three-column floor 1 | 1 | 1 (bare and yield)",
+     "silicon": "floor 1 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 1 | 1 | 1 bare and with yield across six occupancies, >=1 100.00% good, no rung below, "
+                "stale control 100.00% stale)"},
+    {"producer": "UIMAD", "consumer": "ULEA", "role": "u1", "L": 4,
+     "basis": "ptxas uniform census min 4 (n_min 266); three-column silicon law floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 99.98% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "ULEA", "consumer": "LDS", "role": "u1", "L": 8,
+     "basis": "silicon law: ULEA -> LDS u1 three-column floor 8 | 8 | 8 (1 cycle below ptxas 9)",
+     "silicon": "floor 8 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 8 | 8 | 8 across six occupancies, <8 >= 99.99% not-good, >=8 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "UMOV", "consumer": "IADD", "role": "u2", "L": 1,
+     "basis": "silicon law: UMOV -> IADD.64 u2 three-column floor 1 | 1 | 1",
+     "silicon": "floor 1 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 1 | 1 | 1 across six occupancies, >=1 100.00% good, no rung below, stale control "
+                "100.00% stale)"},
+    {"producer": "UMOV", "consumer": "QMMA", "role": "u6", "L": 1,
+     "basis": "silicon law: UMOV -> QMMA.SF u6 three-column floor 1 | 1 | 1 (bare and yield, 12 series incl. mmax1@15)",
+     "silicon": "floor 1 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 1 | 1 | 1 bare and with yield across 12 series including mmax1@15, >=1 100.00% good, "
+                "no rung below, stale control 100.00% stale)"},
+    {"producer": "USHF", "consumer": "IMAD", "role": "u2", "L": 6,
+     "basis": "silicon law: USHF -> IMAD u2 three-column floor 6 | 6 | 6",
+     "silicon": "floor 6 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 6 | 6 | 6 across six occupancies, <6 >= 99.59% not-good, >=6 100.00% good, stale "
+                "control 100.00% stale)"},
 ]
 # Three-column silicon-law updates applied to existing dense census cells (never below ptxas practice on served
-# kernels; a cell with a lower measured silicon floor than ptxas omits `silicon` so CUBIT_CELL_ROWS can still lower it).
+# kernels except where three-column silicon law explicitly supersedes an unmeasured or stale-v6 census floor; a cell
+# with a lower measured silicon floor than ptxas omits `silicon` so CUBIT_CELL_ROWS can still lower it).
 LAW_CELL_UPDATES = {
+    ("IMAD", "FFMA", "r1"): {
+        "L": 4,
+        "basis": "silicon law: IMAD.SHL -> FFMA r1 three-column floor 4 | 4 | 4 (replaces stale v6 note on census min 7)",
+        "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                   "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 99.97% not-good, >=4 100.00% good, stale "
+                   "control 100.00% stale; supersedes stale v6 S07/S06 0/32 note)",
+    },
     ("LEA", "SYNCS", "a0"): {
         "L": 4,
         "basis": "ptxas min 4 (served MoE kernels: 6 pairs at 4; census min 6 x 38 of 200 pairs); three-column "
