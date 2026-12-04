@@ -98,7 +98,13 @@ fn exactly_two_repairs_and_only_token_three_reuse_fields() {
                     {"bits": 1, "shift": 124, "values": [1]}
                 ]));
             } else {
-                assert_eq!(old_reuse_last, 0, "{arch}: unlicensed sibling {}", group.0);
+                // T8 closed (2026-12-04): the 34 remaining groups are now measured under rows-hfma2-t8-2026-12-04.
+                assert_eq!(group.1["_src"], "rows-hfma2-t8-2026-12-04", "{arch}: T8 sibling {}", group.0);
+                assert_eq!(old_reuse_last, 1, "{arch}: T8 sibling {}", group.0);
+                let field = group.1["fields"].as_array().unwrap().iter()
+                    .find(|field| field["extraction"] == "reuse").unwrap();
+                assert_eq!((field["shift"].as_u64(), field["bits"].as_u64(), field["token_idx"].as_u64()), (Some(123), Some(1), Some(3)));
+                assert_eq!(hex(&group.1["and_base"]) & (0xffu128 << 64), 0);
             }
         }
         assert!(entry["mod_groups"]["FMZ"]["_src"] != SOURCE);

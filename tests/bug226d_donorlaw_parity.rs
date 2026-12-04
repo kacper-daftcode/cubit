@@ -81,9 +81,11 @@ const CURED: &[(&str, u128, u64)] = &[
         0x080008100000000802027c2b,
         0x002e6400,
     ),
-    // DFMA: reuse sideband yielded to inline row field (ghost `UR12.reuse`)
+    // DFMA: reuse sideband does not stamp ghost `UR12.reuse`; measured SM120
+    // nvdisasm 13.1.80 (-b SM120) prints `DFMA R16, R16, R2, UR12` without `.reuse`
+    // (FP64 .reuse on bit 123 prints on SM103/SM100 only, not SM120/SM121).
     (
-        "DFMA R16, R16, R2.reuse, UR12",
+        "DFMA R16, R16, R2, UR12",
         0x080000020000000c10107e2b,
         0x082e6200,
     ),
