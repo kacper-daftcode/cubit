@@ -26,7 +26,9 @@
 //! `e0fd6e5` builds all 34). The `sched2` pins read the dependency table (`CUBIT_SCHED2_LAT=sm120`): a
 //! cell that prices a pair of a fixture moves them -- the cells of eleven pairs on a uniform register
 //! (2026-11-13, KNOWN_ISSUES A54) moved four, `mbar_init`, `bulk`, `sync_probes` and `operand_hold`,
-//! re-written by the binary of that change; the seventeen `default` pins have never moved).
+//! and the thirteen three-column SM120 silicon-law cells (2026-12-04, KNOWN_ISSUES A77) moved two,
+//! `sync_probes` and `wide_operands`, re-written by the binary of those changes; the seventeen
+//! `default` pins have never moved).
 
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};

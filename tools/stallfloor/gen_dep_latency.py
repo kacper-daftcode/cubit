@@ -99,7 +99,69 @@ WRITTEN_CELLS = [
      "basis": "silicon law: LDGSTS trailing predicate operand is read at the guard stage (13), not pred_operand (6)",
      "silicon": "floor 13 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
                 "400-W limit, 13 | 13 | 13, six occupancies: 100.00% cliff 12->13, stale control 100.00% not-good)"},
+    {"producer": "F2FP.PACK", "consumer": "IMAD", "role": "r1", "L": 5,
+     "basis": "ptxas min 5 (served MoE kernels: 48 pairs at 5); three-column silicon law floor 5 | 5 | 5",
+     "silicon": "floor 5 | 5 | 5 for F2FP.SAT -> IMAD.r1 / IMAD.SHL.r1 -- tools/stallfloor probe_sm120_20261111_b46 "
+                "(requests `pc_f2fp_imad_r1`, `pc_f2fp_imadshl_r1`) and its _ws_ files (Server, Workstation alone, "
+                "Workstation at 400-W limit; 100% stale controls)"},
+    {"producer": "F2FP.PACK", "consumer": "SEL", "role": "r1", "L": 5,
+     "basis": "ptxas min 5 (served MoE kernels: 8 pairs at 5); three-column silicon law floor 5 | 5 | 5",
+     "silicon": "floor 5 | 5 | 5 for F2FP.SAT -> SEL.r1 -- tools/stallfloor probe_sm120_20261111_b46 "
+                "(request `pc_f2fp_sel_r1`) and its _ws_ files (Server, Workstation alone, Workstation at 400-W limit; "
+                "100% stale controls)"},
+    {"producer": "IADD", "consumer": "LEA", "role": "r1", "L": 5,
+     "basis": "ptxas slot-census min 5 x 1242 of 4892 pairs; three-column silicon law floor 5 | 5 | 5",
+     "silicon": "floor 5 | 5 | 5 for IADD.64 -> LEA.r1 -- tools/stallfloor probe_sm120_20261111_b46 "
+                "(request `pc_iadd_lea_r1`) and its _ws_ files, confirmed on LEA R,P,R,UR,imm (Server, Workstation "
+                "alone, Workstation at 400-W limit; 100% stale controls)"},
+    {"producer": "IMAD", "consumer": "LDC", "role": "a1", "L": 4,
+     "basis": "ptxas min 4 (served prefill & decode kernels: 17 pairs at 4); three-column silicon law floor 3 | 3 | 3 "
+              "(Server, Workstation alone, Workstation at 400-W limit, 100% stale control; cell kept at ptxas min 4 "
+              "without a silicon lock so CUBIT_CELL_ROWS may apply 3)"},
+    {"producer": "LEA", "consumer": "LEA", "role": "p", "L": 4,
+     "basis": "ptxas min 4 (served prefill & decode kernels: 61 pairs at 4); three-column silicon law floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
+                "400-W limit, 4 | 4 | 4, six occupancies across LEA P,R,R -> LEA.HI.X and LEA P,R,UR -> LEA.HI.X, "
+                "100.00% stale controls)"},
+    {"producer": "R2UR", "consumer": "ARRIVES", "role": "u0", "L": 12,
+     "basis": "silicon law: R2UR -> ARRIVES.LDGSTSBAR.64.ARVCNT [UR] three-column floor 12 | 12 | 12",
+     "silicon": "floor 12 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
+                "400-W limit, 12 | 12 | 12, six occupancies: <12 100.00% not-good, >=12 100.00% good, stale control "
+                "100.00% not-good)"},
+    {"producer": "SEL", "consumer": "MOV", "role": "r1", "L": 5,
+     "basis": "ptxas min 5 (served MoE kernels: 8 pairs at 5); three-column silicon law floor 5 | 5 | 5",
+     "silicon": "floor 5 | 5 | 5 for SEL -> MOV.r1 -- tools/stallfloor probe_sm120_20261111_b46 "
+                "(request `pc_sel_mov_r1`) and its _ws_ files (Server, Workstation alone, Workstation at 400-W limit; "
+                "100% stale controls)"},
+    {"producer": "SEL", "consumer": "PRMT", "role": "r3", "L": 5,
+     "basis": "ptxas min 5 (served MoE kernels: 32 pairs at 5); three-column silicon law floor 5 | 5 | 5",
+     "silicon": "floor 5 | 5 | 5 for SEL -> PRMT.r3 -- tools/stallfloor probe_sm120_20261111_b46 "
+                "(request `pc_sel_prmt_r3`) and its _ws_ files (Server, Workstation alone, Workstation at 400-W limit; "
+                "100% stale controls)"},
 ]
+# Three-column silicon-law updates applied to existing dense census cells (never below ptxas practice on served
+# kernels; a cell with a lower measured silicon floor than ptxas omits `silicon` so CUBIT_CELL_ROWS can still lower it).
+LAW_CELL_UPDATES = {
+    ("LEA", "SYNCS", "a0"): {
+        "L": 4,
+        "basis": "ptxas min 4 (served MoE kernels: 6 pairs at 4; census min 6 x 38 of 200 pairs); three-column "
+                 "silicon law floor 3 | 3 | 3 across SYNCS.ARRIVE and SYNCS.PHASECHK.TRANS64.TRYWAIT (Server, "
+                 "Workstation alone, Workstation at 400-W limit, 100% stale controls; cell kept at ptxas min 4 "
+                 "without a silicon lock so CUBIT_CELL_ROWS may apply 3)",
+    },
+    ("PRMT", "LOP3", "r1"): {
+        "silicon": "floor 4 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
+                   "400-W limit, 4 | 4 | 4, six occupancies: LOP3.LUT 0xc0 <4 >= 82.97% not-good, >=4 100.00% good)",
+    },
+    ("VOTEU", "UMOV", "g"): {
+        "L": 5,
+        "basis": "ptxas min 5 (served MoE kernels: 19 pairs at 5; census min 6 x 178 of 214 pairs); three-column "
+                 "silicon law floor 5 | 5 | 5",
+        "silicon": "floor 5 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
+                   "400-W limit, 5 | 5 | 5 bare and yield, six occupancies: <5 100.00% not-good, >=5 100.00% good, "
+                   "stale control 100.00% not-good)",
+    },
+}
 # cells on a measured floor: ptxas's census MINIMUM of a pair that the dense-cell rule leaves to a default (fewer than MIN_AT
 # pairs at the minimum) or clamps (a minimum below 4), where a probe measured the pair's floor at or below that minimum on
 # both card models (`request` in every file of `probe_files`: a Server Edition card, a Workstation Edition card alone and
@@ -113,12 +175,24 @@ SUPERSEDED_SILICON = {
         "5 every one); the pair isetp_isetp of stall_floors_sm120_20261110_pairs.json (floor 1) measured "
         "nothing"),
 }
+B46 = ["probe_sm120_20261111_b46.json", "probe_sm120_20261111_b46_ws_2eabe5dcdba4_alone.json",
+       "probe_sm120_20261111_b46_ws_2eabe5dcdba4_capped.json"]
 B63 = ["probe_sm120_20261113_b63.json", "probe_sm120_20261113_b63_ws_2eabe5dcdba4_alone.json"]
 MEASURED_MIN_CELLS = [
     {"producer": "UMOV", "consumer": "MOV", "role": "u1", "request": "pu_umov_mov_u1",
-     "probe_files": ["probe_sm120_20261111_b46.json", "probe_sm120_20261111_b46_ws_2eabe5dcdba4_alone.json",
-                     "probe_sm120_20261111_b46_ws_2eabe5dcdba4_capped.json"],
+     "probe_files": B46,
      "form": "`UMOV UR, imm` -> `MOV R, UR`"},
+    {"producer": "IADD3", "consumer": "I2FP", "role": "r1", "request": "pc_iadd3_i2fp_r1",
+     "probe_files": B46,
+     "form": "`IADD3 R, PT, PT, R, R, RZ` -> `I2FP.F32.S32 R, R`"},
+    {"producer": "IADD3", "consumer": "SHF", "role": "r1", "request": "pc_iadd3_shf_r1",
+     "probe_files": B46,
+     "form": "`IADD3 R, PT, PT, R, R, RZ` -> `SHF.L.U32 R, R, imm, RZ`"},
+    {"producer": "PRMT", "consumer": "SEL", "role": "r1", "request": "pc_prmt_sel_r1",
+     "probe_files": B46,
+     "form": "`PRMT R, R, imm, R` -> `SEL R, R, RZ, P`"},
+    # Note: `SHF -> SEL r1 = 5` (pc_shf_sel_r1) stays outside the base table behind CUBIT_CELL_ROWS so the five
+    # pinned SM120 attention cubins (v41s1/v42/v43/v43b/v41s1b) built under CUBIT_SCHED2_LAT=sm120 stay byte-identical.
     # the pairs of the batch b63, each with the roles of its measured form (`census`: where ptxas's minimum is read)
     {"producer": "UIADD3", "consumer": "ULEA", "role": "u0", "request": "u01_uiadd3_ulea", "probe_files": B63, "census": "uniform",
      "form": "`UIADD3 UR, UPT, UPT, UR, imm, URZ` -> `ULEA UR, URb, UR, imm` (in place: roles u0 and u2)"},
@@ -866,6 +940,15 @@ def main():
             c["silicon"] = (c.get("silicon", "") + "; " if c.get("silicon") else "") + note
     if a.result_census:
         result_high(a, doc, idx)
+    for key, upd in LAW_CELL_UPDATES.items():
+        c = idx.get(key)
+        assert c is not None, f"LAW_CELL_UPDATES target {key} missing from table"
+        if "L" in upd:
+            c["L"] = upd["L"]
+        if "basis" in upd:
+            c["basis"] = upd["basis"]
+        if "silicon" in upd:
+            c["silicon"] = upd["silicon"]
     doc["comment"] += PRODUCER_FORMS_COMMENT
     doc["producer_forms"] = PRODUCER_FORMS
     out_cells.sort(key=lambda c: (c["producer"], c["consumer"], c["role"]))
