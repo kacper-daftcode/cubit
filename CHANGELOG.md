@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-05 (B300 `sm_103a` K4-L4 promotion: `45 -> 75` silicon cells in `tables/dep_latency_sm103a.json`)
+
+- **Promote all 30 newly silicon-measured non-`BRA.DIV` K4-L4 `sm_103a` cells (`45 -> 75` source cells, `162 -> 252` exported rows, `633 -> 668` pair cells) into `tables/dep_latency_sm103a.json`** (`tables/dep_latency_sm103a.json`, `src/dep_stall.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A84):
+  adds full `1w`/`8w` `d0/d1/d2` provenance (`32/32` `100 %` stale-control sensitivity, `0` memcheck errors, `0` probe Xids, export SHA-256 `f29038b9…`) and silicon-locks all 30 K4-L4 cells (`19` tighter than defaults including `UMOV -> UMOV = 1`, `UIADD3 -> UMOV = 6`, `HMUL2 / F2FP.PACK -> STS.128 r1h = 2`, `FFMA2 -> MUFU = 4`, `FADD2 -> FADD2 = 4`, `IMAD / VIADD -> VIADD = 4`, `USHF -> IMAD = 6`, `ULEA -> LDS = 8`, `VOTEU -> @UP = 5`; `9` confirmed at default including `I2FP -> FMUL = 5/4/0`; `2` stricter `64-bit CS2R -> IADD3` low/high = `6/4/0`). Preserves the `STS`/`STS.128` `a0 = 5` aliasing guardrail (never lowered while allowing `r1h = 2`), all `8` explicit unmeasured `BRA.DIV` exclusions, and all `3` live B300 floors from A81; cuts CUTLASS FlashAttention-4 `hdim64` `DEP_VERIFY` false defaults from `300 -> 208` (`-92`) with zero changes to `tables/dep_latency_sm120.json` or the default path.
+
 ## Unreleased — 2026-12-05 (B300 `sm_103a` carry/guard yield-hazard guardrail and `LDS.128 R44/R52` `__raw__` caveat)
 
 - **Guard `sm_103a` fixed-latency predicate-carry and `@P`-guard holds against yield (`Y`) emission at `stall >= 3`** (`src/flag_rule.rs`, `src/main.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A83):

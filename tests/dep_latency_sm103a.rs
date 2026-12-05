@@ -1029,3 +1029,277 @@ fn sm103a_carry_yield_survives_intervening_isetp_pt_dest_reader() {
         "{log2}"
     );
 }
+
+const K4L4_CELL_IDS: [&str; 30] = [
+    "K4L4_01_fmul2_f2fppack_r2",
+    "K4L4_02_f2fpunpack_hadd2f32_r2",
+    "K4L4_03_f2fppack_imad_r3",
+    "K4L4_04_ffma2_mufu_r1",
+    "K4L4_05_fadd2_fadd2_r1",
+    "K4L4_06_fadd_fmul2_r2",
+    "K4L4_07_viadd_viadd_r1",
+    "K4L4_08_viadd_isetp_r0",
+    "K4L4_09_viadd_r2ur_r1",
+    "K4L4_10_imad_viadd_r1",
+    "K4L4_11_hadd2f32_f2fppack_r1",
+    "K4L4_12_f2fppack_hmul2_r1",
+    "K4L4_13_fmnmx3_fmnmx3_r1",
+    "K4L4_14_fmul2_imad_r3",
+    "K4L4_15_lop3_isetp_r0",
+    "K4L4_16_uiadd3_umov_u1",
+    "K4L4_17_umov_umov_u1",
+    "K4L4_18_uiadd3_uiadd3x_p",
+    "K4L4_19_r2ur_umov_u1",
+    "K4L4_20_hmul2_sts128_r1h",
+    "K4L4_21_f2fppack_sts128_r1h",
+    "K4L4_22_shf_f2fpunpack_r1",
+    "K4L4_23_lop3_fsel_p",
+    "K4L4_24_fadd_ffma_r1",
+    "K4L4_25_i2fp_fmul_r1",
+    "K4L4_26_voteu_uguard",
+    "K4L4_27_cs2r_iadd3_r1",
+    "K4L4_28_cs2r_hi_iadd3_r1",
+    "K4L4_29_ushf_imad_u2",
+    "K4L4_30_ulea_lds_u1",
+];
+
+#[test]
+fn sm103a_table_carries_all_75_k4l_through_k4l4_cells_and_preserves_guardrails() {
+    let text = std::fs::read_to_string(TABLE_PATH)
+        .unwrap_or_else(|e| panic!("missing {TABLE_PATH}: {e}"));
+    let doc: Value = serde_json::from_str(&text).expect("valid JSON");
+
+    // 22 K4-L + 10 K4-L2 + 13 K4-L3 + 30 K4-L4 = 75 total source cells (252 exported rows).
+    let k4l = doc["provenance"]["k4l_cells"].as_object().expect("provenance.k4l_cells");
+    let k4l2 = doc["provenance"]["k4l2_cells"].as_object().expect("provenance.k4l2_cells");
+    let k4l3 = doc["provenance"]["k4l3_cells"].as_object().expect("provenance.k4l3_cells");
+    let k4l4 = doc["provenance"]["k4l4_cells"].as_object().expect("provenance.k4l4_cells");
+    for id in K4L4_CELL_IDS {
+        assert!(k4l4.contains_key(id), "missing K4-L4 cell {id} in provenance.k4l4_cells");
+    }
+    assert_eq!(k4l.len() + k4l2.len() + k4l3.len() + k4l4.len(), 75);
+
+    let exp = &doc["provenance"]["k4l4_export"];
+    assert_eq!(exp["source_cells"].as_u64(), Some(30));
+    assert_eq!(exp["total_source_cells"].as_u64(), Some(75));
+    assert_eq!(exp["exported_rows"].as_u64(), Some(90));
+    assert_eq!(exp["total_exported_rows"].as_u64(), Some(252));
+    assert_eq!(exp["unmeasured_bra_div_pairs"].as_u64(), Some(8));
+    assert_eq!(exp["memcheck_errors"].as_u64(), Some(0));
+    assert_eq!(exp["probe_new_xids"].as_u64(), Some(0));
+    assert_eq!(
+        exp["floors_sha256"].as_str(),
+        Some("f29038b9cddb68018c21e7bd3a632cb54cae3a2d3b3bd4560318261d5ca65971")
+    );
+
+    // All 30 K4-L4 silicon cells + VOTEU uniform-guarded siblings present and silicon-locked.
+    let cells = doc["cells"].as_array().expect("cells array");
+    let find = |p: &str, c: &str, r: &str| {
+        cells
+            .iter()
+            .find(|x| x["producer"] == p && x["consumer"] == c && x["role"] == r)
+    };
+    for (p, c, r, want) in [
+        ("FMUL2", "F2FP.PACK", "r2", 5u64),
+        ("F2FP.UNPACK", "HADD2.F32", "r2", 5),
+        ("F2FP.PACK", "IMAD", "r3", 5),
+        ("FFMA2", "MUFU", "r1", 4),
+        ("FADD2", "FADD2", "r1", 4),
+        ("FADD", "FMUL2", "r2", 4),
+        ("VIADD", "VIADD", "r1", 4),
+        ("VIADD", "ISETP", "r0", 5),
+        ("VIADD", "R2UR", "r1", 5),
+        ("IMAD", "VIADD", "r1", 4),
+        ("HADD2.F32", "F2FP.PACK", "r1", 5),
+        ("F2FP.PACK", "HMUL2", "r1", 5),
+        ("FMNMX3", "FMNMX3", "r1", 4),
+        ("FMUL2", "IMAD", "r3", 4),
+        ("LOP3", "ISETP", "r0", 4),
+        ("UIADD3", "UMOV", "u1", 6),
+        ("UMOV", "UMOV", "u1", 1),
+        ("UIADD3", "UIADD3.X", "p", 4),
+        ("R2UR", "UMOV", "u1", 10),
+        ("HMUL2", "STS", "r1h", 2),
+        ("F2FP.PACK", "STS", "r1h", 2),
+        ("SHF", "F2FP.UNPACK", "r1", 4),
+        ("LOP3", "FSEL", "p", 4),
+        ("FADD", "FFMA", "r1", 4),
+        ("I2FP", "FMUL", "r1", 5),
+        ("VOTEU", "UIADD3", "g", 5),
+        ("VOTEU", "ULEA", "g", 5),
+        ("VOTEU", "UMOV", "g", 5),
+        ("VOTEU", "ULOP3", "g", 5),
+        ("VOTEU", "USHF", "g", 5),
+        ("VOTEU", "UIMAD", "g", 5),
+        ("VOTEU", "BRA", "gc", 5),
+        ("CS2R", "IADD3", "r1", 6),
+        ("CS2R", "IADD3", "r1h", 6),
+        ("USHF", "IMAD", "u2", 6),
+        ("ULEA", "LDS", "u1", 8),
+        // Guardrails MUST stay locked at 5:
+        ("LEA", "STS", "a0", 5),
+        ("IADD3", "STS", "a0", 5),
+        ("IMAD", "STS", "a0", 5),
+        ("IMAD.WIDE", "LDG", "a1", 5),
+        ("IMAD.WIDE", "LDG", "a1h", 5),
+        ("LOP3", "VIADD", "r1", 5),
+        ("IMAD", "LOP3", "r1", 5),
+    ] {
+        let cell = find(p, c, r).unwrap_or_else(|| panic!("missing sm_103a cell {p} -> {c} {r}"));
+        assert_eq!(cell["L"].as_u64(), Some(want), "{p} -> {c} {r} must be {want}");
+        assert!(
+            cell["silicon"].as_str().is_some_and(|s| !s.is_empty()),
+            "{p} -> {c} {r} must carry a silicon lock note"
+        );
+    }
+
+    // All 8 unmeasured BRA.DIV exclusions preserved untouched.
+    let pairs = doc["provenance"]["unmeasured_exclusions"]["pairs"]
+        .as_array()
+        .expect("unmeasured_exclusions.pairs");
+    assert_eq!(pairs.len(), 8);
+}
+
+#[test]
+fn sm103a_k4l4_schedules_new_floors_and_preserves_sts128_a0_vs_r1h_split() {
+    let kernel = "\
+.entry sm103a_k4l4_floor_probe
+    .reg R0-R39
+    .param ptr out
+    LDCU.64 UR8, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    S2R R4, SR_TID.X ;
+    MOV R5, R4 ;
+    MOV R16, R4 ;
+    MOV R17, R5 ;
+    MOV R18, R4 ;
+    MOV R19, R5 ;
+    MOV R28, R4 ;
+    MOV R29, R5 ;
+    UMOV UR10, 0x10 ;
+    UMOV UR11, UR10 ;
+    UIADD3 UR12, UPT, UPT, UR11, 0x7, URZ ;
+    UMOV UR13, UR12 ;
+    UIADD3 UR14, UP0, UPT, UR13, UR10, URZ ;
+    UIADD3.X UR15, UPT, UPT, URZ, UR10, URZ, UP0, !UPT ;
+    R2UR UR16, R4 ;
+    UMOV UR17, UR16 ;
+    USHF.L.U32 UR18, UR17, 0x1, URZ ;
+    IMAD R6, R4, UR18, R5 ;
+    ULEA UR19, UR15, URZ, 0x2 ;
+    LDS R7, [R4+UR19] ;
+    FFMA2 R20, R16.F32x2.HI_LO, R18.F32, R19.F32 ;
+    MUFU.EX2 R21, R20 ;
+    FADD2 R22, R16.F32x2.HI_LO, R18.F32x2.HI_LO ;
+    FADD2 R23, R22.F32x2.HI_LO, R18.F32x2.HI_LO ;
+    FADD.FTZ R24, R16, R18 ;
+    FMUL2 R25, R16.F32x2.HI_LO, R24.F32 ;
+    FADD.FTZ R26, R16, R17 ;
+    FFMA R27, R26, R18, R19 ;
+    IMAD R30, R4, 0x3, R5 ;
+    VIADD R31, R30, 0x7 ;
+    VIADD R32, R31, 0x3 ;
+    ISETP.GE.U32.AND P4, PT, R32, R5, PT ;
+    VIADD R33, R4, 0x5 ;
+    R2UR UR20, R33 ;
+    FMNMX3 R34, R16, R17, R18, !PT ;
+    FMNMX3 R35, R34, R17, R19, !PT ;
+    FMUL2 R36, R16.F32x2.HI_LO, R18.F32 ;
+    IMAD.MOV.U32 R37, RZ, RZ, R36 ;
+    LOP3.LUT R38, R4, R5, RZ, 0x3c, !PT ;
+    ISETP.NE.U32.AND P5, PT, R38, R6, PT ;
+    LOP3.LUT P1, RZ, R4, 0x1, RZ, 0xc0, !PT ;
+    FSEL R39, R16, R18, P1 ;
+    SHF.R.U32.HI R8, R28, 0x8, R28 ;
+    F2FP.F16.E4M3.UNPACK_B R9, R8 ;
+    I2FP.F32.S32 R10, R4 ;
+    FMUL R11, R10, R18 ;
+    VOTEU.ALL UP1, P4 ;
+    @UP1 UIADD3 UR21, UPT, UPT, UR20, UR10, URZ ;
+    LEA R12, R4, URZ, 0x4 ;
+    STS.128 [R12], R20 ;
+    HMUL2.BF16_V2 R21, R29, R29 ;
+    STS.128 [R12+0x10], R20 ;
+    F2FP.BF16.F32.PACK_AB R21, R16, R17 ;
+    STS.128 [R12+0x20], R20 ;
+    IADD3 R13, PT, PT, R7, R21, R23 ;
+    IADD3 R14, PT, PT, R25, R27, R35 ;
+    IADD3 R15, PT, PT, R37, R39, R9 ;
+    IADD3 R13, PT, PT, R13, R14, R15 ;
+    IADD3 R13, PT, PT, R13, UR21, R11 ;
+    STG.E desc[UR8][R2.64], R13 ;
+    EXIT ;
+.endentry
+";
+    let env = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm103a"),
+        ("CUBIT_DEP_VERIFY", "1"),
+    ];
+    let (ok, _fz, w, _, log) = build_sm103a(kernel, ISA_SM103A, &env);
+    assert!(ok, "asm sm103a K4-L4 floor probe failed:\n{log}");
+
+    // Tightened uniform & cross-domain K4-L4 floors:
+    assert_eq!(dist(&w, "UMOV UR10", "UMOV UR11"), 1, "K4L4_17 UMOV->UMOV u1 = 1:\n{w:?}");
+    assert_eq!(dist(&w, "UIADD3 UR12", "UMOV UR13"), 6, "K4L4_16 UIADD3->UMOV u1 = 6:\n{w:?}");
+    assert_eq!(dist(&w, "UIADD3 UR14, UP0", "UIADD3.X UR15"), 4, "K4L4_18 UIADD3->UIADD3.X p = 4:\n{w:?}");
+    assert_eq!(dist(&w, "R2UR UR16", "UMOV UR17"), 10, "K4L4_19 R2UR->UMOV u1 = 10:\n{w:?}");
+    assert_eq!(dist(&w, "USHF.L.U32 UR18", "IMAD R6"), 6, "K4L4_29 USHF->IMAD u2 = 6:\n{w:?}");
+    assert_eq!(dist(&w, "ULEA UR19", "LDS R7"), 8, "K4L4_30 ULEA->LDS u1 = 8:\n{w:?}");
+
+    // Tightened FP32x2 / VIADD / FMNMX3 / predicate / SHF K4-L4 floors:
+    assert_eq!(dist(&w, "FFMA2 R20", "MUFU.EX2 R21"), 4, "K4L4_04 FFMA2->MUFU r1 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "FADD2 R22", "FADD2 R23"), 4, "K4L4_05 FADD2->FADD2 r1 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "FADD.FTZ R24", "FMUL2 R25"), 4, "K4L4_06 FADD->FMUL2 r2 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "FADD.FTZ R26", "FFMA R27"), 4, "K4L4_24 FADD->FFMA r1 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "IMAD R30", "VIADD R31"), 4, "K4L4_10 IMAD->VIADD r1 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "VIADD R31", "VIADD R32"), 4, "K4L4_07 VIADD->VIADD r1 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "VIADD R32", "ISETP.GE.U32.AND P4"), 5, "K4L4_08 VIADD->ISETP r0 = 5:\n{w:?}");
+    assert_eq!(dist(&w, "VIADD R33", "R2UR UR20"), 5, "K4L4_09 VIADD->R2UR r1 = 5:\n{w:?}");
+    assert_eq!(dist(&w, "FMNMX3 R34", "FMNMX3 R35"), 4, "K4L4_13 FMNMX3->FMNMX3 r1 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "FMUL2 R36", "IMAD.MOV.U32 R37"), 4, "K4L4_14 FMUL2->IMAD r3 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "LOP3.LUT R38", "ISETP.NE.U32.AND P5"), 4, "K4L4_15 LOP3->ISETP r0 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "LOP3.LUT P1", "FSEL R39"), 4, "K4L4_23 LOP3->FSEL p = 4:\n{w:?}");
+    assert_eq!(dist(&w, "SHF.R.U32.HI R8", "F2FP.F16.E4M3.UNPACK_B R9"), 4, "K4L4_22 SHF->F2FP.UNPACK r1 = 4:\n{w:?}");
+    assert_eq!(dist(&w, "I2FP.F32.S32 R10", "FMUL R11"), 5, "K4L4_25 I2FP->FMUL r1 = 5:\n{w:?}");
+    assert_eq!(dist(&w, "VOTEU.ALL UP1", "@UP1 UIADD3 UR21"), 5, "K4L4_26 VOTEU->@UP UIADD3 g = 5:\n{w:?}");
+
+    // STS.128 split: address a0 MUST stay locked at 5 while upper store data r1h tightens to 2!
+    assert_eq!(dist(&w, "LEA R12", "STS.128 [R12], R20"), 5, "STS.128 a0 MUST stay locked at 5:\n{w:?}");
+    assert_eq!(dist(&w, "HMUL2.BF16_V2 R21", "STS.128 [R12+0x10]"), 2, "K4L4_20 HMUL2->STS.128 r1h = 2:\n{w:?}");
+    assert_eq!(dist(&w, "F2FP.BF16.F32.PACK_AB R21", "STS.128 [R12+0x20]"), 2, "K4L4_21 F2FP.PACK->STS.128 r1h = 2:\n{w:?}");
+
+    assert!(
+        log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "{log}"
+    );
+
+    // CUBIT_CELL_ROWS must refuse undercutting newly silicon-locked K4-L4 cells.
+    let dir = std::env::temp_dir().join(format!("sm103a_k4l4_cr_{}_{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("k.sass");
+    let out = dir.join("k.cubin");
+    std::fs::write(&src, kernel).unwrap();
+    for (p, c, role, l) in [
+        ("UIADD3", "UMOV", "u1", 5u8),
+        ("ULEA", "LDS", "u1", 7),
+        ("VOTEU", "UIADD3", "g", 4),
+        ("CS2R", "IADD3", "r1", 5),
+        ("LEA", "STS", "a0", 2),
+    ] {
+        let rf = dir.join(format!("refuse_{p}_{c}_{role}_{l}.json"));
+        std::fs::write(
+            &rf,
+            format!(
+                r#"{{"schema":"cubit-cell-rows-1","arch":"sm_103a","name":"bad","rows":[{{"kind":"trial","producer":"{p}","consumer":"{c}","role":"{role}","L":{l}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let mut cenv = env.to_vec();
+        cenv.push(("CUBIT_CELL_ROWS", rf.to_str().unwrap()));
+        let (rok, rlog) = cubit(&["asm", "-t", ISA_SM103A, src.to_str().unwrap(), "-o", out.to_str().unwrap()], &cenv);
+        assert!(!rok && rlog.contains("silicon note"), "{p} -> {c} {role} at {l} must be refused:\n{rlog}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

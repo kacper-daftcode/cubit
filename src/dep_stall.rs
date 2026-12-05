@@ -216,7 +216,7 @@ pub struct DepLatTable {
 
 /// The bundled sm_120 table (ptxas census + silicon floors; see its `provenance`).
 pub const SM120_TABLE: &str = include_str!("../tables/dep_latency_sm120.json");
-/// The bundled sm_103a table (B300 silicon K4-L + K4-L2 + K4-L3 stall floors; see its `provenance`).
+/// The bundled sm_103a table (B300 silicon K4-L + K4-L2 + K4-L3 + K4-L4 stall floors; see its `provenance`).
 pub const SM103A_TABLE: &str = include_str!("../tables/dep_latency_sm103a.json");
 
 impl DepLatTable {
