@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-05 (B300 `sm_103a` carry/guard yield-hazard guardrail and `LDS.128 R44/R52` `__raw__` caveat)
+
+- **Guard `sm_103a` fixed-latency predicate-carry and `@P`-guard holds against yield (`Y`) emission at `stall >= 3`** (`src/flag_rule.rs`, `src/main.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A83):
+  adds `flag_rule::guard_sm103a_carry_yield` for non-frozen `sm_103a` assemblies (`table.target_sm() == 103 && !fully_frozen`), clearing `yield_flag` (and dropping `.reuse` on cleared words) on plain fixed-latency ALU holds (`stall >= 3`) that produce or hold a live vector predicate (`P0..P6`) consumed by a `.X` carry-in / `SEL` / `FSEL` or `@P` guard within the fixed-latency window (extending K4-L `L5-2` below `S12` after live B300 silicon bisected `25 164` bad bits to `IADD3 (P2/P3) -> IADD3.X` @ `S04:Y`/`S05:Y` under `CUBIT_FLAG_RULE=none`). Leaves non-carry ALU holds, hand-scheduled words, and SM120 / SM121a / SM100a builds byte-for-byte unchanged, and documents the `BUG-088` `LDS.128 R44/R52` `__raw__` rescheduling caveat in `docs/KNOWN_ISSUES.md` A83.
+
 ## Unreleased — 2026-12-05 (B300 `sm_103a` `variable_latency` soundness fix, uniform `[UR]` `LDL`/`STL` address pricing, and 64-bit `CS2R` floor `6`)
 
 - **Fix `tables/dep_latency_sm103a.json` `variable_latency` mismatch, uniform-only `[UR]` `LDL`/`STL` address pricing, and 64-bit `CS2R` floor `6`** (`src/scheduling_pass.rs`, `src/dep_stall.rs`, `tables/dep_latency_sm103a.json`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A82):

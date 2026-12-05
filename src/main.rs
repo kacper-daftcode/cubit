@@ -6093,6 +6093,19 @@ fn cmd_asm_directive_format(
             }
         }
 
+        // B300 sm_103a carry/guard yield guardrail (extending K4-L L5-2 below S12):
+        // clear Y on fixed-latency predicate-carry / guard holds (stall >= 3) on non-frozen
+        // sm_103a builds; SM120 / SM121a / SM100a stay 100% untouched.
+        if table.target_sm() == 103 && !fully_frozen {
+            let cy = cubit::flag_rule::guard_sm103a_carry_yield(&mut insns_with_ctrl);
+            if cy.cleared > 0 {
+                println!(
+                    "  {}: sm_103a carry/guard yield guard: cleared Y on {} fixed-latency hold(s) (stall >= 3), {} reuse flag(s) dropped",
+                    def.name, cy.cleared, cy.reuse_dropped
+                );
+            }
+        }
+
         // CUBIT_DUMP_STALL=1 (a look, stderr): why every stall field has the value it has -- the schedule as it
         // is written, behind every pass that moves a stall (`stall_lower::reasons`); no byte changes
         if std::env::var("CUBIT_DUMP_STALL").is_ok() {

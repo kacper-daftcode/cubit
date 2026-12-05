@@ -813,3 +813,219 @@ fn sm103a_uniform_only_ldl_stl_address_operands_are_priced_and_waited() {
         "DEP_VERIFY must catch lowered ULEA UR10 -> STL.128 [UR10]:\n{vlog2}"
     );
 }
+
+#[test]
+fn sm103a_carry_yield_guardrail_forbids_y_on_predicate_carry_holds() {
+    // Reproduces the exact k4_deepgemm_mxfp8 carry chains (T1-BUG-04):
+    //   @!P1 IADD3 R14, P2 -> @!P1 IADD3.X R15 (P2) @ d0 (S05)
+    //   @!P0 IADD3 R12, P3 -> LDG -> @!P0 IADD3.X R13 (P3) @ d1 (S04)
+    //   IADD3 R16, P2 -> LEA.HI.X.SX32 R17 (P2) @ d0 (S05)
+    // plus an ordinary non-carry ALU hold (IMAD R28 -> IADD3 R29 @ S05) which keeps Y under
+    // CUBIT_FLAG_RULE=none.
+    let kernel = "\
+.entry sm103a_carry_yield_probe
+    .reg R0-R31
+    .param ptr out
+    LDCU.64 UR12, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    LDC.64 R12, c[0x0][0x398] ;
+    LDC.64 R14, c[0x0][0x388] ;
+    S2R R18, SR_TID.X ;
+    UMOV UR6, 0x10 ;
+    MOV R16, R18 ;
+    MOV R17, RZ ;
+    MOV R19, R18 ;
+    ISETP.GT.U32.AND P1, PT, R18, 0x3f, PT ;
+    ISETP.NE.U32.AND P0, PT, R18, 0x40, PT ;
+    IADD3 R20, P2, PT, R18, UR6, RZ ;
+    LEA.HI.X.SX32 R21, R20, RZ, 0x1, P2 ;
+    @!P1 IADD3 R14, P2, PT, R19, R14, RZ ;
+    @!P1 IADD3.X R15, PT, PT, RZ, R15, RZ, P2, !PT ;
+    @!P0 IADD3 R12, P3, PT, R16, R12, RZ ;
+    @!P1 LDG.E.U8.CONSTANT R22, desc[UR12][R14.64] ;
+    @!P0 IADD3.X R13, PT, PT, R17, R13, RZ, P3, !PT ;
+    IMAD R28, R18, 0x3, R21 ;
+    IADD3 R29, PT, PT, R28, R15, R13 ;
+    IADD3 R30, PT, PT, R29, R22, RZ ;
+    STG.E desc[UR12][R2.64], R30 ;
+    EXIT ;
+.endentry
+";
+
+    for rule in ["none", "mma"] {
+        let env = [
+            ("CUBIT_SYNC_CLASSES", "1"),
+            ("CUBIT_SCHED2", "1"),
+            ("CUBIT_SCHED2_LAT", "sm103a"),
+            ("CUBIT_SCHED2_MEMSTALL", "table"),
+            ("CUBIT_SCHED2_LOWER", "1"),
+            ("CUBIT_FLAG_RULE", rule),
+            ("CUBIT_DEP_VERIFY", "1"),
+        ];
+        let (ok, fz, w, _, log) = build_sm103a(kernel, ISA_SM103A, &env);
+        assert!(ok, "asm sm103a carry yield probe ({rule}) failed:\n{log}");
+
+        for carry_prod in [
+            "IADD3 R20, P2,",
+            "@!P1 IADD3 R14, P2,",
+            "@!P0 IADD3 R12, P3,",
+        ] {
+            let pw = w
+                .iter()
+                .find(|x| x.3.starts_with(carry_prod))
+                .unwrap_or_else(|| panic!("missing `{carry_prod}` in:\n{fz}"));
+            assert!(
+                pw.2 >= 3,
+                "carry hold `{carry_prod}` should hold >= 3 cycles ({rule}): {pw:?}"
+            );
+            assert!(
+                !pw.1,
+                "T1-BUG-04 guardrail ({rule}): sm_103a carry hold `{carry_prod}` at S{:02} MUST be flagless (-), got Y:\n{fz}",
+                pw.2
+            );
+        }
+
+        // Plain non-carry ALU hold keeps Y under CUBIT_FLAG_RULE=none/mma (surgical guard).
+        let imad_w = w.iter().find(|x| x.3.starts_with("IMAD R28,")).unwrap();
+        assert!(imad_w.2 >= 3 && imad_w.2 < 12, "IMAD R28 stall={}", imad_w.2);
+        assert!(
+            imad_w.1,
+            "non-carry IMAD R28 hold under CUBIT_FLAG_RULE={rule} should keep Y:\n{fz}"
+        );
+
+        assert!(
+            log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+            "{log}"
+        );
+    }
+
+    // SM120 is unaffected: CUBIT_FLAG_RULE=none keeps Y on fixed-latency holds at S03..S11.
+    let env_sm120 = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm120"),
+        ("CUBIT_SCHED2_MEMSTALL", "table"),
+        ("CUBIT_SCHED2_LOWER", "1"),
+        ("CUBIT_FLAG_RULE", "none"),
+    ];
+    let (ok120, fz120, w120, _, log120) = build_sm103a(kernel, ISA_SM120, &env_sm120);
+    assert!(ok120, "asm sm120 carry yield probe failed:\n{log120}");
+    let p120 = w120.iter().find(|x| x.3.starts_with("@!P1 IADD3 R14, P2,")).unwrap();
+    assert!(
+        p120.1,
+        "SM120 CUBIT_FLAG_RULE=none must stay untouched (Y on S03..S11):\n{fz120}"
+    );
+}
+
+#[test]
+fn sm103a_carry_yield_survives_intervening_plop3_pt_dest_reader() {
+    let env = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm103a"),
+        ("CUBIT_SCHED2_MEMSTALL", "table"),
+        ("CUBIT_SCHED2_LOWER", "1"),
+        ("CUBIT_FLAG_RULE", "none"),
+        ("CUBIT_DEP_VERIFY", "1"),
+    ];
+
+    // PLOP3.LUT P4, PT, P2, PT, PT reads P2 with PT in destination slot 1.
+    // It must NOT kill live P2 before IADD3.X consumes P2 as carry-in.
+    let pred_kill_kernel = "\
+.entry repro_pred_kill
+    .reg R0-R15
+    .param ptr out
+    LDCU.64 UR8, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    S2R R4, SR_TID.X ;
+    MOV R5, R4 ;
+    IADD3 R6, P2, PT, R4, 0x1, RZ ;
+    PLOP3.LUT P4, PT, P2, PT, PT, 0xf0, 0x0 ;
+    IADD3.X R7, PT, PT, RZ, R5, RZ, P2, !PT ;
+    @P4 IADD3 R8, PT, PT, R6, R7, RZ ;
+    STG.E desc[UR8][R2.64], R8 ;
+    EXIT ;
+.endentry
+";
+    let (ok1, fz1, w1, _, log1) = build_sm103a(pred_kill_kernel, ISA_SM103A, &env);
+    assert!(ok1, "asm repro_pred_kill failed:\n{log1}");
+    let iadd3_p2 = w1
+        .iter()
+        .find(|x| x.3.starts_with("IADD3 R6, P2, PT,"))
+        .unwrap_or_else(|| panic!("missing IADD3 R6, P2, PT in:\n{fz1}"));
+    assert!(iadd3_p2.2 >= 3, "IADD3 P2 carry hold stall should be >= 3: {iadd3_p2:?}");
+    assert!(
+        !iadd3_p2.1,
+        "IADD3 P2 carry hold MUST be flagless (-) despite intervening PLOP3.LUT P4, PT, P2:\n{fz1}"
+    );
+    assert!(
+        log1.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "{log1}"
+    );
+
+    // SM120 stays untouched under CUBIT_FLAG_RULE=none.
+    let env_sm120 = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm120"),
+        ("CUBIT_SCHED2_MEMSTALL", "table"),
+        ("CUBIT_SCHED2_LOWER", "1"),
+        ("CUBIT_FLAG_RULE", "none"),
+    ];
+    let (ok120, fz120, w120, _, log120) = build_sm103a(pred_kill_kernel, ISA_SM120, &env_sm120);
+    assert!(ok120, "asm sm120 repro_pred_kill failed:\n{log120}");
+    let p120 = w120.iter().find(|x| x.3.starts_with("IADD3 R6, P2, PT,")).unwrap();
+    assert!(p120.1, "SM120 CUBIT_FLAG_RULE=none must keep Y:\n{fz120}");
+}
+
+#[test]
+fn sm103a_carry_yield_survives_intervening_isetp_pt_dest_reader() {
+    let env = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm103a"),
+        ("CUBIT_SCHED2_MEMSTALL", "table"),
+        ("CUBIT_SCHED2_LOWER", "1"),
+        ("CUBIT_FLAG_RULE", "none"),
+        ("CUBIT_DEP_VERIFY", "1"),
+    ];
+
+    // ISETP.GT.U32.AND P4, PT, R5, 0x3, P2 reads P2 with PT in destination slot 1.
+    // It must NOT kill live P2 before @P2 IADD3 consumes P2 as a guard.
+    let isetp_kill_kernel = "\
+.entry repro_isetp_kill
+    .reg R0-R15
+    .param ptr out
+    LDCU.64 UR8, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    S2R R4, SR_TID.X ;
+    MOV R5, R4 ;
+    ISETP.NE.U32.AND P2, PT, R4, RZ, PT ;
+    ISETP.GT.U32.AND P4, PT, R5, 0x3, P2 ;
+    @P2 IADD3 R6, PT, PT, R4, R5, RZ ;
+    @P4 IADD3 R7, PT, PT, R6, R4, RZ ;
+    STG.E desc[UR8][R2.64], R7 ;
+    EXIT ;
+.endentry
+";
+    let (ok2, fz2, w2, _, log2) = build_sm103a(isetp_kill_kernel, ISA_SM103A, &env);
+    assert!(ok2, "asm repro_isetp_kill failed:\n{log2}");
+    let isetp_p2 = w2
+        .iter()
+        .find(|x| x.3.starts_with("ISETP.NE.U32.AND P2, PT,"))
+        .unwrap_or_else(|| panic!("missing ISETP.NE P2 in:\n{fz2}"));
+    assert!(isetp_p2.2 >= 3, "ISETP P2 guard hold stall should be >= 3: {isetp_p2:?}");
+    assert!(
+        !isetp_p2.1,
+        "ISETP P2 guard hold MUST be flagless (-) despite intervening ISETP.GT P4, PT, ..., P2:\n{fz2}"
+    );
+    let isetp_p4 = w2
+        .iter()
+        .find(|x| x.3.starts_with("ISETP.GT.U32.AND P4, PT,"))
+        .unwrap_or_else(|| panic!("missing ISETP.GT P4 in:\n{fz2}"));
+    assert!(!isetp_p4.1, "ISETP P4 guard hold MUST be flagless (-):\n{fz2}");
+    assert!(
+        log2.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "{log2}"
+    );
+}

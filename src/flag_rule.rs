@@ -190,6 +190,15 @@ impl Report {
     }
 }
 
+/// Summary returned by [`guard_sm103a_carry_yield`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Sm103aCarryYieldReport {
+    /// Non-frozen fixed-latency predicate-carry / guard hold words whose `yield_flag` was cleared.
+    pub cleared: usize,
+    /// Words whose `.reuse` operand mark(s) were dropped after becoming flagless.
+    pub reuse_dropped: usize,
+}
+
 /// Parse a `CUBIT_FLAG_RULE` value: `Ok(None)` for empty or `"0"`, `Ok(Some(kinds))` for `"1"`, `"none"`, or a
 /// comma-separated list of distinct plain kinds from `{alu, mma (alias qmma), nop}`, or `Err` naming the problem.
 pub fn parse_value(raw: &str) -> Result<Option<StripKinds>, String> {
@@ -456,6 +465,185 @@ pub fn apply(insns: &mut [Instruction], labels: &HashSet<u32>, kinds: StripKinds
     rep
 }
 
+/// Bitmask of real vector predicates (`P0..P6`, bit `p`) written by a fixed-latency ALU word.
+fn vector_pred_defs(insn: &Instruction) -> u8 {
+    let mut mask = 0u8;
+    match insn.opcode.as_str() {
+        "IADD3" | "ISETP" | "FSETP" | "DSETP" | "HSETP2" | "PLOP3" | "IMNMX" => {
+            // First two predicate operands (counting PT slots as well) are outputs;
+            // any 3rd+ predicate operand is an input and must never shift into ord < 2.
+            let mut ord = 0usize;
+            for o in &insn.operands {
+                if let Operand::Pred { num, .. } = o {
+                    if ord < 2 && *num < 7 {
+                        mask |= 1u8 << *num;
+                    }
+                    ord += 1;
+                }
+            }
+        }
+        "LEA" | "IADD" | "IMAD" => {
+            // Carry-out sits at operand index 1 (behind the register destination); trailing predicate on .X is carry-in.
+            if let Some(Operand::Pred { num, .. }) = insn.operands.get(1) {
+                if *num < 7 {
+                    mask |= 1u8 << *num;
+                }
+            }
+        }
+        "LOP3" | "ELECT" => {
+            if let Some(Operand::Pred { num, .. }) = insn.operands.first() {
+                if *num < 7 {
+                    mask |= 1u8 << *num;
+                }
+            }
+        }
+        "VOTE" => match insn.operands.first() {
+            Some(Operand::Pred { num, .. }) => {
+                if *num < 7 {
+                    mask |= 1u8 << *num;
+                }
+            }
+            Some(Operand::Reg { .. }) => {
+                if let Some(Operand::Pred { num, .. }) = insn.operands.get(1) {
+                    if *num < 7 {
+                        mask |= 1u8 << *num;
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    mask
+}
+
+/// Bitmasks `(carry_operand_uses, guard_uses)` of real vector predicates (`P0..P6`) read by `insn`.
+fn vector_pred_carry_and_guard_uses(insn: &Instruction) -> (u8, u8) {
+    let mut carry = 0u8;
+    let mut guard = 0u8;
+    if let Some(g) = &insn.guard {
+        if !g.uniform && g.pred < 7 {
+            guard |= 1u8 << g.pred;
+        }
+    }
+    let is_x = insn.modifiers.iter().any(|m| m == ".X");
+    let op = insn.opcode.as_str();
+    if is_x {
+        if op == "IADD3" {
+            let mut ord = 0usize;
+            for o in &insn.operands {
+                if let Operand::Pred { num, .. } = o {
+                    if ord >= 2 && *num < 7 {
+                        carry |= 1u8 << *num;
+                    }
+                    ord += 1;
+                }
+            }
+        } else if let Some(Operand::Pred { num, .. }) = insn
+            .operands
+            .iter()
+            .rev()
+            .find(|o| matches!(o, Operand::Pred { .. }))
+        {
+            if *num < 7 {
+                carry |= 1u8 << *num;
+            }
+        }
+    } else if matches!(op, "SEL" | "FSEL" | "DSEL") {
+        if let Some(Operand::Pred { num, .. }) = insn
+            .operands
+            .iter()
+            .rev()
+            .find(|o| matches!(o, Operand::Pred { .. }))
+        {
+            if *num < 7 {
+                carry |= 1u8 << *num;
+            }
+        }
+    }
+    (carry, guard)
+}
+
+/// B300 `sm_103a` carry/guard yield-hazard guardrail (extending K4-L `L5-2` below `S12`):
+/// clears `yield_flag` (and drops `.reuse` marks on newly flagless words) on any non-frozen
+/// plain fixed-latency ALU hold (`stall >= 3`, no barrier armed) that produces or holds a
+/// live vector predicate (`P0..P6`) consumed by a carry-in (`.X` / `SEL` / `FSEL`) or `@P`
+/// guard consumer within the fixed-latency hold window.
+///
+/// On `sm_103a`, forcing `Y` on fixed-latency carry holds (`IADD3 Rd, P2 -> IADD3.X ... P2`
+/// at `S04:Y`/`S05:Y`, e.g. under `CUBIT_FLAG_RULE=none`) causes silent data corruption,
+/// whereas flagless holds (`-`) are bit-exact. Hand-scheduled (`hand_sched`) words, stalls,
+/// wait masks, and barriers are never modified.
+pub fn guard_sm103a_carry_yield(insns: &mut [Instruction]) -> Sm103aCarryYieldReport {
+    const WINDOW: usize = 24;
+    const MAX_CARRY_DIST: u32 = 11;
+    const MAX_GUARD_DIST: u32 = 13;
+
+    let n = insns.len();
+    let mut clear_mask = vec![false; n];
+
+    for d in 0..n {
+        if kind(&insns[d]) != Kind::Alu || arms_barrier(&insns[d]) {
+            continue;
+        }
+        let mut live = vector_pred_defs(&insns[d]);
+        if live == 0 {
+            continue;
+        }
+        let mut dist: u32 = insns[d].ctrl.stall as u32;
+        let end = (d + 1 + WINDOW).min(n);
+        for c in (d + 1)..end {
+            let (carry_u, guard_u) = vector_pred_carry_and_guard_uses(&insns[c]);
+            let hit_carry = (live & carry_u) != 0 && dist <= MAX_CARRY_DIST;
+            let hit_guard = (live & guard_u) != 0 && dist <= MAX_GUARD_DIST;
+            if hit_carry || hit_guard {
+                for (k, ins) in insns.iter().enumerate().take(c).skip(d) {
+                    if !ins.hand_sched
+                        && kind(ins) == Kind::Alu
+                        && !arms_barrier(ins)
+                        && ins.ctrl.stall >= 3
+                        && ins.ctrl.yield_flag
+                    {
+                        clear_mask[k] = true;
+                    }
+                }
+            }
+            // Stop at unconditional control transfers.
+            let is_uncond_branch = kind(&insns[c]) == Kind::Branch
+                && insns[c].guard.as_ref().is_none_or(|g| g.pred >= 7)
+                && !insns[c].operands.iter().any(|o| {
+                    matches!(o, Operand::Pred { num, .. } | Operand::UPred { num, .. } if *num < 7)
+                });
+            if is_uncond_branch {
+                break;
+            }
+            // An unguarded writer of a predicate kills our earlier definition of that predicate.
+            if insns[c].guard.as_ref().is_none_or(|g| g.pred >= 7) {
+                live &= !vector_pred_defs(&insns[c]);
+                if live == 0 {
+                    break;
+                }
+            }
+            dist = dist.saturating_add(insns[c].ctrl.stall as u32);
+            if dist > MAX_GUARD_DIST {
+                break;
+            }
+        }
+    }
+
+    let mut rep = Sm103aCarryYieldReport::default();
+    for (i, ins) in insns.iter_mut().enumerate() {
+        if clear_mask[i] {
+            ins.ctrl.yield_flag = false;
+            rep.cleared += 1;
+            if drop_reuse(ins) {
+                rep.reuse_dropped += 1;
+            }
+        }
+    }
+    rep
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +743,170 @@ mod tests {
             .map(|x| (x.ctrl.stall, x.ctrl.read_bar, x.ctrl.write_bar, x.ctrl.wait_mask))
             .collect();
         assert_eq!(before_ctrl, after_ctrl, "no non-flag control field may move");
+    }
+
+    #[test]
+    fn guard_sm103a_carry_yield_clears_carry_and_guard_holds_only() {
+        let mut k = vec![
+            mk("@!P1 IADD3 R14, P2, PT, R19.reuse, R14, RZ", 0x00, 5, true), // direct carry hold -> clear + drop reuse
+            mk("@!P1 IADD3.X R15, PT, PT, RZ, R15, RZ, P2, !PT", 0x10, 1, true),
+            mk("@!P0 IADD3 R12, P3, PT, R16, R12, RZ", 0x20, 4, true),       // d1 carry hold -> clear
+            mk("@!P1 LDG.E.U8.CONSTANT R22, desc[UR12][R14.64]", 0x30, 1, true),
+            mk("@!P0 IADD3.X R13, PT, PT, R17, R13, RZ, P3, !PT", 0x40, 5, true), // reads P3, writes PT -> stays Y
+            mk("IMAD R28, R18, 0x3, R21", 0x50, 5, true),                     // ordinary ALU hold -> stays Y
+        ];
+        let mut frozen = mk("IADD3 R20, P4, PT, R18, R19, RZ", 0x60, 5, true);
+        frozen.hand_sched = true;
+        k.push(frozen);
+        k.push(mk("IADD3.X R21, PT, PT, RZ, R21, RZ, P4, !PT", 0x70, 1, true));
+
+        let rep = guard_sm103a_carry_yield(&mut k);
+        assert_eq!(rep.cleared, 2);
+        assert_eq!(rep.reuse_dropped, 1);
+        assert!(!k[0].ctrl.yield_flag, "d0 IADD3 P2 carry hold must be flagless");
+        assert!(
+            k[0].operands.iter().all(|o| !matches!(o, Operand::Reg { reuse: true, .. })),
+            "cleared carry hold must drop .reuse"
+        );
+        assert!(!k[2].ctrl.yield_flag, "d1 IADD3 P3 carry hold must be flagless");
+        assert!(k[4].ctrl.yield_flag, "IADD3.X (writes PT) keeps Y");
+        assert!(k[5].ctrl.yield_flag, "non-carry IMAD hold keeps Y");
+        assert!(k[6].ctrl.yield_flag, "hand_sched carry producer stays untouched");
+    }
+
+    #[test]
+    fn vector_pred_defs_counts_pt_slots_and_handles_vote_and_elect() {
+        // Pure consumer with PT in both destination slots must NOT shift input P2 into defs.
+        assert_eq!(
+            vector_pred_defs(&mk("IADD3.X R15, PT, PT, RZ, R15, RZ, P2, !PT", 0x00, 1, true)),
+            0,
+            "IADD3.X with PT, PT destinations must define 0 predicates"
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("IADD3 R6, P2, PT, R4, 0x1, RZ", 0x00, 1, true)),
+            1 << 2
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("IADD3 R6, PT, P2, R4, 0x1, RZ", 0x00, 1, true)),
+            1 << 2
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("IADD3 R6, P2, P3, R4, 0x1, RZ", 0x00, 1, true)),
+            (1 << 2) | (1 << 3)
+        );
+        // PLOP3 / ISETP / FSETP / DSETP / HSETP2 / IMNMX with PT in destination slot 1
+        // must report ONLY slot 0 (P4), never shifting input P2 into ord < 2.
+        assert_eq!(
+            vector_pred_defs(&mk("PLOP3.LUT P4, PT, P2, PT, PT, 0xf0, 0x0", 0x00, 1, true)),
+            1 << 4
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("PLOP3.LUT PT, PT, P2, P3, P4, 0xf0, 0x0", 0x00, 1, true)),
+            0
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("ISETP.GT.U32.AND P4, PT, R5, 0x3, P2", 0x00, 1, true)),
+            1 << 4
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("ISETP.NE.U32.AND PT, P4, R5, 0x3, P2", 0x00, 1, true)),
+            1 << 4
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("FSETP.GT.FTZ.AND P4, PT, R5, RZ, P2", 0x00, 1, true)),
+            1 << 4
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("DSETP.GT.AND P4, PT, R4, R6, P2", 0x00, 1, true)),
+            1 << 4
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("HSETP2.GT.AND P4, PT, R4, R5, P2", 0x00, 1, true)),
+            1 << 4
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("IMNMX P4, PT, R4, R5, 0x0, P2, !PT", 0x00, 1, true)),
+            1 << 4
+        );
+        // VOTE_P_P, VOTE_R_P_P, and ELECT_P_UR_P destination predicate forms.
+        assert_eq!(
+            vector_pred_defs(&mk("VOTE.ALL P1, !P0", 0x00, 1, true)),
+            1 << 1
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("VOTE.ALL PT, !P0", 0x00, 1, true)),
+            0
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("VOTE.ANY R4, P1, P0", 0x00, 1, true)),
+            1 << 1
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("VOTE.ANY R4, PT, P0", 0x00, 1, true)),
+            0
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("ELECT P1, UR79, P2", 0x00, 1, true)),
+            1 << 1
+        );
+        assert_eq!(
+            vector_pred_defs(&mk("ELECT PT, UR79, P2", 0x00, 1, true)),
+            0
+        );
+    }
+
+    #[test]
+    fn guard_sm103a_carry_yield_preserves_live_pred_across_pt_dest_readers() {
+        // Intervening PLOP3.LUT P4, PT, P2, PT, PT reads P2 without defining it; IADD3 P2 hold must clear Y.
+        let mut k = vec![
+            mk("IADD3 R6, P2, PT, R4, 0x1, RZ", 0x00, 5, true),
+            mk("PLOP3.LUT P4, PT, P2, PT, PT, 0xf0, 0x0", 0x10, 1, true),
+            mk("IADD3.X R7, PT, PT, RZ, R5, RZ, P2, !PT", 0x20, 1, true),
+        ];
+        let rep = guard_sm103a_carry_yield(&mut k);
+        assert_eq!(rep.cleared, 1);
+        assert!(
+            !k[0].ctrl.yield_flag,
+            "IADD3 P2 carry hold must be cleared despite intervening PLOP3 reading P2"
+        );
+
+        // Intervening ISETP.GT P4, PT, ..., P2 reads P2 without defining it; ISETP.NE P2 hold must clear Y.
+        let mut k2 = vec![
+            mk("ISETP.NE.U32.AND P2, PT, R4, RZ, PT", 0x00, 5, true),
+            mk("ISETP.GT.U32.AND P4, PT, R5, 0x3, P2", 0x10, 8, true),
+            mk("@P2 IADD3 R6, PT, PT, R4, R5, RZ", 0x20, 5, true),
+            mk("@P4 IADD3 R7, PT, PT, R6, R4, RZ", 0x30, 5, true),
+        ];
+        let rep2 = guard_sm103a_carry_yield(&mut k2);
+        assert_eq!(rep2.cleared, 3);
+        assert!(!k2[0].ctrl.yield_flag, "ISETP P2 guard hold must be cleared");
+        assert!(!k2[1].ctrl.yield_flag, "ISETP P4 guard hold must be cleared");
+        assert!(!k2[2].ctrl.yield_flag, "hold ahead of @P4 consumer must be cleared");
+        assert!(k2[3].ctrl.yield_flag, "@P4 consumer keeps Y");
+
+        // VOTE_R_P_P and ELECT predicate producers are tracked both as defs and as kills.
+        let mut k3 = vec![
+            mk("VOTE.ANY R4, P2, P0", 0x00, 5, true),
+            mk("@P2 IADD3 R6, PT, PT, R4, R5, RZ", 0x10, 1, true),
+        ];
+        assert_eq!(guard_sm103a_carry_yield(&mut k3).cleared, 1);
+        assert!(!k3[0].ctrl.yield_flag, "VOTE_R_P_P P2 guard hold must be cleared");
+
+        let mut k4 = vec![
+            mk("ELECT P2, UR79, PT", 0x00, 5, true),
+            mk("@P2 IADD3 R6, PT, PT, R4, R5, RZ", 0x10, 1, true),
+        ];
+        assert_eq!(guard_sm103a_carry_yield(&mut k4).cleared, 1);
+        assert!(!k4[0].ctrl.yield_flag, "ELECT P2 guard hold must be cleared");
+
+        let mut k5 = vec![
+            mk("IADD3 R6, P2, PT, R4, 0x1, RZ", 0x00, 5, true),
+            mk("VOTE.ANY R4, P2, P0", 0x10, 5, true),
+            mk("@P2 IADD3 R7, PT, PT, R4, R5, RZ", 0x20, 1, true),
+        ];
+        assert_eq!(guard_sm103a_carry_yield(&mut k5).cleared, 1);
+        assert!(k5[0].ctrl.yield_flag, "killed earlier P2 hold stays Y");
+        assert!(!k5[1].ctrl.yield_flag, "live VOTE_R_P_P P2 hold is cleared");
     }
 
     #[test]
