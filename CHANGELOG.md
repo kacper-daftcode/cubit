@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-05 (B300 `sm_103a` `variable_latency` soundness fix, uniform `[UR]` `LDL`/`STL` address pricing, and 64-bit `CS2R` floor `6`)
+
+- **Fix `tables/dep_latency_sm103a.json` `variable_latency` mismatch, uniform-only `[UR]` `LDL`/`STL` address pricing, and 64-bit `CS2R` floor `6`** (`src/scheduling_pass.rs`, `src/dep_stall.rs`, `tables/dep_latency_sm103a.json`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A82):
+  removes the six fixed-latency (`W-`) opcodes (`CS2R`, `I2FP`, `VOTEU`, `VOTE`, `FRND`, `UFLO`) erroneously listed in `tables/dep_latency_sm103a.json["variable_latency"]` (`38 -> 32`), adds a structural soundness invariant test checking both `dep_latency_sm103a.json` and `dep_latency_sm120.json` against `scheduling_pass::is_scoreboarded_producer_sched2`, extracts uniform-only `[URn]` address operands on `LDL` / `STL` in `src_regs_plain` and `mem_addr_base_regs` (pricing `ULEA -> LDL [UR]` / `STL [UR]` and tracking `S2UR -> LDL [UR]` write barriers), and adds `producer_forms` for 64-bit `CS2R` (without `.32`) at silicon floor `L = 6` (`K4L4_27`/`K4L4_28`, 1 cycle above `defaults.data = 5`). Zero changes to `tables/dep_latency_sm120.json`, all six SM120 attention cubins, `memstall`, or the default path.
+
 ## Unreleased — 2026-12-04 (B300 `sm_103a` K4-L3 `32 -> 45` cells + `STS.128` aliasing & three new silicon-floor guardrails in `tables/dep_latency_sm103a.json`)
 
 - **Extend `tables/dep_latency_sm103a.json` with all 13 K4-L3 silicon cells (`32 -> 45` source cells, `162` rows) and three new live B300 silicon guardrails** (`tables/dep_latency_sm103a.json`, `src/dep_stall.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A81):

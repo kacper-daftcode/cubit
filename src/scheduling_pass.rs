@@ -1372,15 +1372,39 @@ fn base_latency(op: &str) -> u8 {
 /// barrier here breaks the pipelined PV at 1 CTA/SM) and FP64 (DADD/DMUL/DFMA, "mixed":
 /// kept on their existing ctrl_class-driven handling). LDS is also "mixed" and stays on
 /// its existing handling (it is already a load, barriered when ctrl_class says so).
-fn is_variable_latency_sched2(op: &str) -> bool {
+fn is_variable_latency_sched2_base(op: &str) -> bool {
     matches!(op,
         "S2UR" | "B2R" |
         "MUFU" |
         "F2I" | "I2F" |
         "FLO" | "POPC"
     )
+}
+
+fn is_variable_latency_sched2(op: &str) -> bool {
+    is_variable_latency_sched2_base(op)
     // CUBIT_SYNC_CLASSES: `F2F` and `BREV` belong to the set (their own barrier, never in a load batch)
     || (crate::sync_class::enabled() && crate::sync_class::unlisted_scoreboard_result(op))
+}
+
+/// Structural soundness predicate for dependency-latency tables: returns `true` iff
+/// `scheduling_pass` (`CUBIT_SCHED2=1`) assigns a scoreboard write barrier to base
+/// opcode `op` (when `sync_classes` is `true`, also includes `CUBIT_SYNC_CLASSES=1`
+/// scoreboard producers such as `F2F`, `BREV`, `SYNCS`, and `USETMAXREG`).
+///
+/// Every opcode listed in `tables/dep_latency_*.json["variable_latency"]` must satisfy
+/// this predicate; otherwise `dep_stall` silently skips fixed-latency producers that
+/// `scheduling_pass` emits with `W-`.
+pub fn is_scoreboarded_producer_sched2(op: &str, sync_classes: bool) -> bool {
+    if matches!(op, "CS2R" | "CS2UR" | "IMAD" | "UIMAD") || is_warp_mma(op) || is_store(op) {
+        return false;
+    }
+    if is_long_latency(op) || is_udp_async_result(op) || is_variable_latency_sched2_base(op) {
+        return true;
+    }
+    sync_classes
+        && (crate::sync_class::unlisted_scoreboard_result(op)
+            || matches!(op, "SYNCS" | "USETMAXREG"))
 }
 
 // ── CUBIT_SCHED2 stage-3 learned rules ────────────────────────────────────────
@@ -2174,6 +2198,11 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                 out.push((false, *r as u16));
                 if let Some(u) = ur_reg { out.push((true, *u as u16)); }
             }
+            Operand::Addr { base_reg: None, ur_reg: Some(u), .. }
+                if matches!(op, "LDL" | "STL") && *u < 63 =>
+            {
+                out.push((true, *u as u16));
+            }
             Operand::Desc { ur_idx, base_reg, .. } => {
                 out.push((true, *ur_idx as u16));
                 if let Some(r) = base_reg { out.push((false, *r as u16)); }
@@ -2278,6 +2307,11 @@ fn mem_addr_base_regs(insn: &Instruction) -> Vec<(bool, u8)> {
             Operand::Addr { base_reg: Some(r), ur_reg, .. } => {
                 out.push((false, *r));
                 if let Some(u) = ur_reg { out.push((true, *u)); }
+            }
+            Operand::Addr { base_reg: None, ur_reg: Some(u), .. }
+                if matches!(op, "LDL" | "STL") && *u < 63 =>
+            {
+                out.push((true, *u));
             }
             Operand::Desc { base_reg, ur_idx, .. } => {
                 if let Some(r) = base_reg { out.push((false, *r)); }

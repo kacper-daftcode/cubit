@@ -584,3 +584,232 @@ fn sm103a_k4l3_lds_sts128_aliasing_guardrail_and_hw_levers_floors() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sm103a_variable_latency_excludes_fixed_latency_and_cs2r_producer_form_enforces_floor6() {
+    const TABLE_SM120: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tables/dep_latency_sm120.json");
+    const FIXED_LATENCY_BUG_OPS: [&str; 6] = ["CS2R", "I2FP", "VOTEU", "VOTE", "FRND", "UFLO"];
+
+    let doc103: Value = serde_json::from_str(&std::fs::read_to_string(TABLE_PATH).unwrap()).unwrap();
+    let doc120: Value = serde_json::from_str(&std::fs::read_to_string(TABLE_SM120).unwrap()).unwrap();
+    let vl103: Vec<&str> = doc103["variable_latency"]
+        .as_array()
+        .expect("sm103a variable_latency")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let vl120: Vec<&str> = doc120["variable_latency"]
+        .as_array()
+        .expect("sm120 variable_latency")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+
+    for op in FIXED_LATENCY_BUG_OPS {
+        assert!(
+            !vl103.contains(&op),
+            "fixed-latency opcode {op} must NOT appear in tables/dep_latency_sm103a.json variable_latency (scheduling_pass assigns W-)"
+        );
+        assert!(
+            !vl120.contains(&op),
+            "fixed-latency opcode {op} must NOT appear in tables/dep_latency_sm120.json variable_latency"
+        );
+    }
+
+    // 64-bit CS2R (without .32) carries producer_forms L=6 (> defaults.data=5) on sm_103a.
+    let forms = doc103["producer_forms"]
+        .as_array()
+        .expect("sm103a table must carry producer_forms for 64-bit CS2R");
+    assert!(
+        forms.iter().any(|f| {
+            f["producer"] == "CS2R"
+                && f["without"] == serde_json::json!([".32"])
+                && f["L"].as_u64() == Some(6)
+        }),
+        "missing 64-bit CS2R producer_form L=6 in sm103a producer_forms: {forms:?}"
+    );
+
+    // End-to-end sm_103a scheduling: I2FP, VOTEU, and 64-bit CS2R all get W- and MUST be
+    // priced by dep_stall (never dropped to S01 with DEP_VERIFY [0,0,0,0]!).
+    let kernel = "\
+.entry sm103a_varlat_soundness_probe
+    .reg R0-R31
+    .param ptr out
+    LDCU.64 UR8, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    S2R R4, SR_TID.X ;
+    MOV R5, RZ ;
+    I2FP.F32.S32 R6, R4 ;
+    FMUL R7, R6, R5 ;
+    ISETP.NE.U32.AND P0, PT, R4, RZ, PT ;
+    VOTEU.ALL UP0, P0 ;
+    @!UP0 ULEA UR6, UR8, URZ, 0x2 ;
+    CS2R R20, SRZ ;
+    IADD3 R22, PT, PT, R20, 0x1, RZ ;
+    CS2R R24, SRZ ;
+    IADD3 R26, PT, PT, R25, 0x1, RZ ;
+    CS2R R28, SRZ ;
+    STG.E.64 desc[UR8][R2.64], R28 ;
+    CS2R.32 R16, SRZ ;
+    MOV R17, R16 ;
+    IADD3 R18, PT, PT, R7, R22, R26 ;
+    IADD3 R19, PT, PT, R18, UR6, R17 ;
+    STG.E desc[UR8][R2.64+0x8], R19 ;
+    EXIT ;
+.endentry
+";
+    let env = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm103a"),
+        ("CUBIT_DEP_VERIFY", "1"),
+    ];
+    let (ok, fz, w, _, log) = build_sm103a(kernel, ISA_SM103A, &env);
+    assert!(ok, "asm sm103a varlat soundness probe failed:\n{log}");
+
+    // I2FP -> FMUL must be >= 5 (was S01 on b9443184 when I2FP was in variable_latency).
+    let i2fp_w = w.iter().find(|x| x.3.starts_with("I2FP.F32.S32 R6")).unwrap();
+    assert!(i2fp_w.0.contains(":W-:"), "I2FP is fixed-latency W-: {i2fp_w:?}");
+    assert!(dist(&w, "I2FP.F32.S32 R6", "FMUL R7") >= 5, "I2FP->FMUL must be >= 5:\n{w:?}");
+
+    // VOTEU -> @!UP0 ULEA must be >= 5 (was S01 on b9443184 when VOTEU was in variable_latency).
+    let voteu_w = w.iter().find(|x| x.3.starts_with("VOTEU.ALL UP0")).unwrap();
+    assert!(voteu_w.0.contains(":W-:"), "VOTEU is fixed-latency W-: {voteu_w:?}");
+    assert!(dist(&w, "VOTEU.ALL UP0", "@!UP0 ULEA UR6") >= 5, "VOTEU->@!UP0 must be >= 5:\n{w:?}");
+
+    // 64-bit CS2R -> IADD3 (low & high) and STG.E.64 must be == 6 (producer_forms L=6 > default 5).
+    for (prod, cons) in [
+        ("CS2R R20, SRZ", "IADD3 R22"),
+        ("CS2R R24, SRZ", "IADD3 R26"),
+        ("CS2R R28, SRZ", "STG.E.64"),
+    ] {
+        let cw = w.iter().find(|x| x.3.starts_with(prod)).unwrap();
+        assert!(cw.0.contains(":W-:"), "{prod} is fixed-latency W-: {cw:?}");
+        assert_eq!(dist(&w, prod, cons), 6, "64-bit {prod} -> {cons} must be 6:\n{w:?}");
+    }
+    // 32-bit CS2R.32 -> MOV keeps defaults.data = 5 (not raised by 64-bit producer_form).
+    assert_eq!(dist(&w, "CS2R.32 R16, SRZ", "MOV R17"), 5, "CS2R.32 -> MOV must be 5:\n{w:?}");
+
+    assert!(
+        log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "{log}"
+    );
+
+    // Lowering I2FP -> FMUL to S01 or 64-bit CS2R -> IADD3 to S05 MUST be caught by DEP_VERIFY.
+    let bad_i2fp = fz.replacen("S05] I2FP.F32.S32 R6,", "S01] I2FP.F32.S32 R6,", 1);
+    assert_ne!(bad_i2fp, fz, "expected S05 on I2FP in:\n{fz}");
+    let (vok, _, _, _, vlog) = build_sm103a(
+        &bad_i2fp,
+        ISA_SM103A,
+        &[("CUBIT_SYNC_CLASSES", "1"), ("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+    );
+    assert!(vok, "{vlog}");
+    assert!(
+        !vlog.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "DEP_VERIFY must catch I2FP -> FMUL at S01:\n{vlog}"
+    );
+
+    let bad_cs2r = fz.replacen("S06] CS2R R20, SRZ", "S05] CS2R R20, SRZ", 1);
+    assert_ne!(bad_cs2r, fz, "expected S06 on 64-bit CS2R R20 in:\n{fz}");
+    let (vok2, _, _, _, vlog2) = build_sm103a(
+        &bad_cs2r,
+        ISA_SM103A,
+        &[("CUBIT_SYNC_CLASSES", "1"), ("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+    );
+    assert!(vok2, "{vlog2}");
+    assert!(
+        vlog2.contains("DEP_VERIFY 1 below a table cell"),
+        "DEP_VERIFY must catch 64-bit CS2R -> IADD3 at S05 (< 6):\n{vlog2}"
+    );
+}
+
+#[test]
+fn sm103a_uniform_only_ldl_stl_address_operands_are_priced_and_waited() {
+    let kernel = "\
+.entry sm103a_ldl_stl_auri_probe
+    .reg R0-R31
+    .param ptr out
+    LDCU.64 UR8, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    S2R R4, SR_TID.X ;
+    UMOV UR4, 0x0 ;
+    UMOV UR5, 0x10 ;
+    ISETP.NE.U32.AND P2, PT, R4, RZ, PT ;
+    @!P2 MOV R18, R4 ;
+    ULEA UR6, UR5, UR4, 0x2 ;
+    @!P2 LDL R20, [UR6] ;
+    ULEA UR10, UR5, UR4, 0x2 ;
+    STL.128 [UR10], R20 ;
+    S2UR UR7, SR_CgaCtaId ;
+    @!P2 LDL R23, [UR7+0x8] ;
+    IADD3 R24, PT, PT, R20, R23, R18 ;
+    STG.E desc[UR8][R2.64], R24 ;
+    EXIT ;
+.endentry
+";
+    let env = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm103a"),
+        ("CUBIT_DEP_VERIFY", "1"),
+        ("CUBIT_VERIFY", "1"),
+        ("CUBIT_VERIFY_FLOW", "1"),
+    ];
+    let (ok, fz, w, _, log) = build_sm103a(kernel, ISA_SM103A, &env);
+    assert!(ok, "asm sm103a LDL/STL [UR] probe failed:\n{log}");
+
+    // ULEA UR6 -> @!P2 LDL [UR6] and ULEA UR10 -> STL.128 [UR10] MUST be priced at >= 10
+    // (defaults.uniform = 10 on sm_103a; previously dropped to S01 with DEP_VERIFY [0,0,0,0]).
+    assert!(
+        dist(&w, "ULEA UR6", "@!P2 LDL R20, [UR6]") >= 10,
+        "ULEA UR6 -> LDL [UR6] must be priced (>= 10):\n{w:?}"
+    );
+    assert!(
+        dist(&w, "ULEA UR10", "STL.128 [UR10]") >= 10,
+        "ULEA UR10 -> STL.128 [UR10] must be priced (>= 10):\n{w:?}"
+    );
+    // S2UR UR7 -> @!P2 LDL [UR7+0x8] must carry a write barrier on S2UR, waited before/on LDL.
+    let s2ur_w = w.iter().find(|x| x.3.starts_with("S2UR UR7")).unwrap();
+    assert!(!s2ur_w.0.contains(":W-:"), "S2UR UR7 feeding LDL [UR7+0x8] must carry a write barrier: {s2ur_w:?}");
+    let ldl_ur7 = w.iter().find(|x| x.3.starts_with("@!P2 LDL R23, [UR7+0x8]")).unwrap();
+    let wb_char = s2ur_w.0.split(':').nth(2).unwrap().strip_prefix('W').unwrap();
+    assert!(
+        ldl_ur7.0.split(':').next().unwrap().contains(wb_char),
+        "LDL [UR7+0x8] must wait S2UR UR7 write barrier W{wb_char}: s2ur={s2ur_w:?} ldl={ldl_ur7:?}"
+    );
+    assert!(
+        log.contains("CUBIT_VERIFY_FLOW: 0 unprotected RAW, 0 broken WAR"),
+        "S2UR -> LDL [UR7+0x8] flow check failed:\n{log}"
+    );
+    assert!(
+        log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "{log}"
+    );
+
+    // Lowering ULEA UR6 -> LDL [UR6] or ULEA UR10 -> STL.128 [UR10] to S01 MUST be caught by DEP_VERIFY.
+    let bad_ldl = fz.replacen("S10] ULEA UR6,", "S01] ULEA UR6,", 1);
+    assert_ne!(bad_ldl, fz, "expected S10 on ULEA UR6 in:\n{fz}");
+    let (vok1, _, _, _, vlog1) = build_sm103a(
+        &bad_ldl,
+        ISA_SM103A,
+        &[("CUBIT_SYNC_CLASSES", "1"), ("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+    );
+    assert!(vok1, "{vlog1}");
+    assert!(
+        vlog1.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 1 below a default"),
+        "DEP_VERIFY must catch lowered ULEA UR6 -> LDL [UR6]:\n{vlog1}"
+    );
+
+    let bad_stl = fz.replacen("S10] ULEA UR10,", "S01] ULEA UR10,", 1);
+    assert_ne!(bad_stl, fz, "expected S10 on ULEA UR10 in:\n{fz}");
+    let (vok2, _, _, _, vlog2) = build_sm103a(
+        &bad_stl,
+        ISA_SM103A,
+        &[("CUBIT_SYNC_CLASSES", "1"), ("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+    );
+    assert!(vok2, "{vlog2}");
+    assert!(
+        vlog2.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 1 below a default"),
+        "DEP_VERIFY must catch lowered ULEA UR10 -> STL.128 [UR10]:\n{vlog2}"
+    );
+}

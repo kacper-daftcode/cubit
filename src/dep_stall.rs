@@ -441,7 +441,7 @@ impl DepLatTable {
             *l
         } else if self.is_mma_class(consumer) {
             self.defaults.mma_input
-        } else if (role == "g" || role == "gc") && matches!(producer, "UISETP" | "UFSETP" | "UPLOP3") {
+        } else if (role == "g" || role == "gc") && matches!(producer, "UISETP" | "UFSETP" | "UPLOP3" | "VOTEU") {
             self.defaults.uguard.unwrap_or(self.defaults.guard)
         } else if role == "g" || role == "gc" || (role == "p" && consumer == "LDGSTS") {
             self.defaults.guard
@@ -546,6 +546,13 @@ impl DepLatTable {
     /// A producer of a variable-latency class of the table (its result is a scoreboard result).
     pub(crate) fn is_variable(&self, insn: &Instruction) -> bool {
         self.variable.contains(insn.opcode.as_str())
+    }
+
+    /// Base opcodes listed in this table's `"variable_latency"` section, sorted alphabetically.
+    pub fn variable_latency_opcodes(&self) -> Vec<&str> {
+        let mut ops: Vec<&str> = self.variable.iter().map(|s| s.as_str()).collect();
+        ops.sort_unstable();
+        ops
     }
 
     /// Latency of one dependency edge; `defaulted` = no cell names the pair.
@@ -2249,5 +2256,46 @@ mod tests {
         assert_eq!(t.latency(&ins("R2UR UR4, R6"), &ins("IMAD.U32 R8, R4, 0x3, UR4"), KEY_UNI + 4), (10, false));
         assert_eq!(t.latency(&ins("ISETP.NE.U32.AND P0, PT, R4, RZ, PT"), &ins("@P0 IADD3 R8, PT, PT, R4, 0x1, RZ"), KEY_PRED), (13, false));
         assert_eq!(t.latency(&ins("UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT"), &ins("@UP0 UIADD3 UR5, UPT, UPT, UR4, 0x1, URZ"), KEY_UNI + 64), (10, false));
+    }
+
+    /// Structural soundness invariant: every opcode listed in `"variable_latency"` of a bundled
+    /// dependency-latency table must be genuinely scoreboarded by `scheduling_pass` under
+    /// `CUBIT_SCHED2=1`. Listing a fixed-latency (`W-`) opcode in `"variable_latency"` causes
+    /// `dep_stall` and `CUBIT_DEP_VERIFY` to skip it silently while `scheduling_pass` assigns
+    /// no write barrier (`CS2R`, `I2FP`, `VOTEU`, `VOTE`, `FRND`, `UFLO`).
+    #[test]
+    fn variable_latency_tables_match_sched2_scoreboarded_producers() {
+        let sm120 = DepLatTable::from_json(SM120_TABLE).expect("parse sm120 table");
+        let bad_sm120: Vec<&str> = sm120
+            .variable_latency_opcodes()
+            .into_iter()
+            .filter(|op| !sp::is_scoreboarded_producer_sched2(op, false))
+            .collect();
+        assert!(
+            bad_sm120.is_empty(),
+            "tables/dep_latency_sm120.json variable_latency lists non-barriered sched2 opcodes: {bad_sm120:?}"
+        );
+
+        let sm103a = DepLatTable::from_json(SM103A_TABLE).expect("parse sm103a table");
+        let bad_sm103a: Vec<&str> = sm103a
+            .variable_latency_opcodes()
+            .into_iter()
+            .filter(|op| !sp::is_scoreboarded_producer_sched2(op, true))
+            .collect();
+        assert!(
+            bad_sm103a.is_empty(),
+            "tables/dep_latency_sm103a.json variable_latency lists non-barriered sched2 opcodes: {bad_sm103a:?}"
+        );
+        // Only sync-class-gated scoreboard producers (F2F, SYNCS) may differ from unconditional sched2.
+        let sync_only_sm103a: Vec<&str> = sm103a
+            .variable_latency_opcodes()
+            .into_iter()
+            .filter(|op| !sp::is_scoreboarded_producer_sched2(op, false))
+            .collect();
+        assert_eq!(
+            sync_only_sm103a,
+            vec!["F2F", "SYNCS"],
+            "unexpected CUBIT_SYNC_CLASSES-only entries in sm103a variable_latency"
+        );
     }
 }
