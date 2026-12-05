@@ -292,7 +292,7 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             }
             true
         }
-        "UISETP" => {
+        "UISETP" | "UFSETP" => {
             for (ord, &idx) in has_up.iter().enumerate() {
                 if mode != XferMode::Strict { break; }
                 if let Some(n) = pred_num_at(insn, idx, true) {

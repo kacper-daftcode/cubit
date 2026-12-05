@@ -2052,6 +2052,18 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
             }
         }
     }
+    // UFSETP UPd0, UPd1, URa, URb/imm, UPs: writes up to two uniform predicates
+    // (skipping UPT = 7). Not yet in the ISA table's operand_roles section, so
+    // record its UP destinations here to keep UFSETP -> @UPn / UPs dependencies priced.
+    if op == "UFSETP" {
+        for idx in 0..2 {
+            if let Some(Operand::UPred { num, .. }) = insn.operands.get(idx) {
+                if *num < 7 {
+                    out.push((true, 64 + *num as u16));
+                }
+            }
+        }
+    }
     // Pred outputs for ISETP, LEA, IADD3, etc.
     // ISETP: operand 0 = P0 (primary result), operand 1 = PT (secondary)
     // IADD3: operand 1 = carry pred, operand 2 = overflow pred
@@ -2133,9 +2145,14 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     // `R2UR Pd, URd, Rs`: operand 0 is the predicate result, operand 1 the uniform result
     // (`dest_regs_plain`); the one source is the register behind them.
     let r2ur_pd_urd = op == "R2UR" && matches!(insn.operands.first(), Some(Operand::Pred { .. }));
+    // `UFSETP UPd0, UPd1, URa, URb/imm, UPs`: operands 0 and 1 are both uniform predicate
+    // destinations (`dest_regs_plain`); sources start at operand 2.
+    let ufsetp_2up = op == "UFSETP"
+        && matches!(insn.operands.first(), Some(Operand::UPred { .. }))
+        && matches!(insn.operands.get(1), Some(Operand::UPred { .. }));
     let start = if is_store(op) || is_reduction(op) { 0 }
         else if let Some(rd) = atom_rd_index(insn) { rd + 1 }
-        else if shfl_pd_rd || r2ur_pd_urd
+        else if shfl_pd_rd || r2ur_pd_urd || ufsetp_2up
             || (insn.opcode_full.contains(".256")
                 && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
                 && matches!(insn.operands.get(1), Some(Operand::Reg { .. }))) { 2 }

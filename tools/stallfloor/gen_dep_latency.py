@@ -60,7 +60,9 @@ PRODUCER_FORMS = [
                 "Edition card, a Workstation Edition card alone and at its 400-W limit, 6 | 6 | 6, right at 6 / 7 / 8 / 11 / 26 "
                 "on every grid, not right at 5 -- and into IMAD r1 / IADD3 r1 / LOP3 r1 (probe_sm120_20261110_b3, Server): the "
                 "default 6 is the floor itself, without a margin -- a trial floor, not a number of this table; -> STS data "
-                "floor 3 | 3 | 3 (probe_sm120_20261111_b35 and its _ws_ files): the exception keeps the default 6"},
+                "floor 3 | 3 | 3 (probe_sm120_20261111_b35 and its _ws_ files): the exception keeps the default 6; single-GPU "
+                "SM120 Server Edition b114 re-confirmed 64-bit CS2R -> IADD3 low 6/4/0 @1w, 6/4/2 @8w and high 6/4/0 @1w, "
+                "6/4/0 @8w (100% stale controls; table keeps ptxas L=7 margin)"},
     {"producer": "CS2UR", "without": [], "L": 6, "except": [],
      "basis": "ptxas: the 190 CS2UR words of the census (each a read of the global timer in the timeout check "
               "of a spin-wait) carry no write barrier and have their first reader 6 issue cycles behind them "
@@ -223,6 +225,74 @@ LAW_CELL_UPDATES = {
         "silicon": "floor 5 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
                    "400-W limit, 5 | 5 | 5 bare and yield, six occupancies: <5 100.00% not-good, >=5 100.00% good, "
                    "stale control 100.00% not-good)",
+    },
+}
+# Single-GPU SM120 silicon-measured cells (batch b114: NVIDIA RTX PRO 6000 Blackwell Server Edition, sm_120,
+# driver 610.43.02, 1w 81 920 & 8w 655 360 thread-runs/rung across d0/d1/d2, 22/22 100% stale-control sensitivity,
+# 0 memcheck errors, 0 certified probe Xids; honestly classified as single-GPU SM120 silicon, NOT 3-column law).
+SINGLE_GPU_B114_PROVENANCE = (
+    "SM120 single-GPU silicon probes (b114, RTX PRO 6000 Blackwell Server Edition, sm_120, driver 610.43.02; "
+    "not 3-column law): 20 cells + 2 exact calibration controls (IMAD -> IMAD r1 = 4, IADD3 -> IMAD r1 = 5), "
+    "d0/d1/d2 at 1w (81 920 thread-runs/rung) & 8w (655 360 thread-runs/rung), 22/22 100% stale-control sensitivity, "
+    "0 memcheck errors, 0 certified probe Xids; promotes 14 new cells (covering USHF -> UIMAD / UIMAD.WIDE, UFFMA / "
+    "UFMUL / UFADD / UF2FP / UFSETP / R2UR, I2FP -> FMUL, VOTEU -> UIADD3, ULEA -> LDL, R2UR -> UMOV), updates 2 "
+    "dense census cells (UMOV -> UMOV 4 -> 1, UIADD3 -> UMOV 7 -> 6), confirms 3-column ULEA -> LDS u1 = 8 (8/6/4), "
+    "and confirms 64-bit CS2R -> IADD3 lo/hi (6/4/2 & 6/4/0, keeping ptxas producer_form L=7)"
+)
+SINGLE_GPU_B114_WRITTEN_CELLS = [
+    {"producer": "I2FP", "consumer": "FMUL", "role": "r1", "L": 5,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): I2FP.F32.S32 -> FMUL r1 floor 5/3/0 @1w, 5/4/0 @8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 5 (d0/d1/d2 = 5/3/0 @1w, 5/4/0 @8w; d0 S04 dirty 655 360/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "R2UR", "consumer": "UFFMA", "role": "u1", "L": 8,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): R2UR -> UFFMA u1 floor 8/6/4 @1w/8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 8 (d0/d1/d2 = 8/6/4 @1w & @8w; d0 S07 dirty 594 752/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "R2UR", "consumer": "UIMAD", "role": "u1", "L": 8,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): R2UR -> UIMAD u1 floor 8/6/4 @1w/8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 8 (d0/d1/d2 = 8/6/4 @1w & @8w; d0 S07 dirty 648 064/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "R2UR", "consumer": "UMOV", "role": "u1", "L": 10,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): R2UR -> UMOV u1 floor 10/8/6 @1w/8w (+2 cy UMOV read-port asymmetry)",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 10 (d0/d1/d2 = 10/8/6 @1w & @8w; d0 S09 dirty 655 360/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "UF2FP", "consumer": "UIADD3", "role": "u1", "L": 4,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UF2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C -> UIADD3 u1 floor 4/0/0 @1w, 4/3/0 @8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 651 552/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "UF2FP", "consumer": "UMOV", "role": "u1", "L": 6,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UF2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C -> UMOV u1 floor 6/4/0 @1w, 6/4/2 @8w (+2 cy UMOV read-port asymmetry)",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 6 (d0/d1/d2 = 6/4/0 @1w, 6/4/2 @8w; d0 S05 dirty 642 592/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "UFADD", "consumer": "UFFMA", "role": "u1", "L": 4,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFADD -> UFFMA u1 floor 4/0/0 @1w, 4/3/0 @8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 646 272/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "UFFMA", "consumer": "FFMA", "role": "u2", "L": 6,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFFMA -> FFMA u2 cross-domain floor 6/4/0 @1w, 6/5/3 @8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 6 (d0/d1/d2 = 6/4/0 @1w, 6/5/3 @8w; d0 S05 dirty 655 104/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "UFFMA", "consumer": "UFFMA", "role": "u1", "L": 4,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFFMA -> UFFMA u1 floor 4/0/0 @1w, 4/3/0 @8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 650 976/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "UFMUL", "consumer": "UFFMA", "role": "u1", "L": 4,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFMUL -> UFFMA u1 floor 4/0/0 @1w, 4/3/0 @8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 645 088/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "UFSETP", "consumer": "UIADD3", "role": "g", "L": 10,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFSETP.GT.FTZ.AND UP1 -> @UP1 UIADD3 g floor 10/8/6 @1w/8w (never UP0)",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 10 (d0/d1/d2 = 10/8/6 @1w & @8w, measured on UP1 never UP0; d0 S09 dirty 655 360/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "ULEA", "consumer": "LDL", "role": "u1", "L": 8,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): ULEA -> LDL [UR] u1 floor 8/6/4 @1w/8w (matches ULEA -> LDS u1 = 8)",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 8 (d0/d1/d2 = 8/6/4 @1w & @8w; d0 S07 dirty 654 144/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "USHF", "consumer": "UIMAD", "role": "u1", "L": 4,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): USHF.R.U32.HI -> UIMAD & UIMAD.WIDE.U32 u1 (shared dep_class UIMAD) floor 4/0/0 @1w, 4/3/0 @8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 for both UIMAD and UIMAD.WIDE.U32 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 652 320 & 654 496/655 360 @8w, stale control 100.00% stale)"},
+    {"producer": "VOTEU", "consumer": "UIADD3", "role": "g", "L": 5,
+     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): VOTEU.ALL UP1 -> @UP1 UIADD3 g floor 5/3/0 @1w, 5/4/0 @8w",
+     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 5 (d0/d1/d2 = 5/3/0 @1w, 5/4/0 @8w; d0 S04 dirty 655 360/655 360 @8w, stale control 100.00% stale)"},
+]
+SINGLE_GPU_B114_CELL_UPDATES = {
+    ("UMOV", "UMOV", "u1"): {
+        "L": 1,
+        "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UMOV -> UMOV u1 floor 0/0/0 @1w/8w (L=1 min issue spacing; supersedes ptxas census min 2 x 11 of 238 clamped to 4)",
+        "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 0/0/0 @1w & @8w (L=1 minimum issue spacing, clean S01..S15, stale control 100.00% stale)",
+    },
+    ("UIADD3", "UMOV", "u1"): {
+        "L": 6,
+        "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UIADD3 -> UMOV u1 floor 6/4/0 @1w, 6/4/2 @8w (+2 cy UMOV read-port asymmetry; supersedes ptxas census min 7 x 74 of 979)",
+        "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 6 (d0/d1/d2 = 6/4/0 @1w, 6/4/2 @8w; d0 S05 dirty 655 104/655 360 @8w, stale control 100.00% stale)",
     },
 }
 # cells on a measured floor: ptxas's census MINIMUM of a pair that the dense-cell rule leaves to a default (fewer than MIN_AT
@@ -894,6 +964,11 @@ def main():
     for w in WRITTEN_CELLS:
         assert (w["producer"], w["consumer"], w["role"]) not in cells and (w["producer"], w["consumer"], w["role"]) not in measured_min
         out_cells.append(dict(w))
+    for w in SINGLE_GPU_B114_WRITTEN_CELLS:
+        k = (w["producer"], w["consumer"], w["role"])
+        assert k not in cells and k not in measured_min and not any((x["producer"], x["consumer"], x["role"]) == k for x in WRITTEN_CELLS), \
+            f"SINGLE_GPU_B114_WRITTEN_CELLS collision on {k}"
+        out_cells.append(dict(w))
     out_cells += [measured_min[k] for k in sorted(measured_min)]
     doc = {
         "arch": "sm_120",
@@ -1012,6 +1087,17 @@ def main():
             c["basis"] = upd["basis"]
         if "silicon" in upd:
             c["silicon"] = upd["silicon"]
+    for key, upd in SINGLE_GPU_B114_CELL_UPDATES.items():
+        c = idx.get(key)
+        assert c is not None, f"SINGLE_GPU_B114_CELL_UPDATES target {key} missing from table"
+        assert key not in LAW_CELL_UPDATES, f"SINGLE_GPU_B114_CELL_UPDATES collides with LAW_CELL_UPDATES on {key}"
+        if "L" in upd:
+            c["L"] = upd["L"]
+        if "basis" in upd:
+            c["basis"] = upd["basis"]
+        if "silicon" in upd:
+            c["silicon"] = upd["silicon"]
+    doc["provenance"]["silicon"].append(SINGLE_GPU_B114_PROVENANCE)
     doc["comment"] += PRODUCER_FORMS_COMMENT
     doc["producer_forms"] = PRODUCER_FORMS
     out_cells.sort(key=lambda c: (c["producer"], c["consumer"], c["role"]))

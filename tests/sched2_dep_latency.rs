@@ -307,7 +307,8 @@ fn the_latency_is_a_property_of_the_pair() {
     let v = dep_verify("pairs_new", &new);
     assert_eq!((v.0, v.1, v.2, v.3), (0, 0, 0, 0), "{}", v.4);
     // pairs the table has no cell for are priced with its default and named
-    assert!(new.log.contains("priced with a default") && new.log.contains("I2FP -> FMUL"), "{}", new.log);
+    // (`I2FP -> FMUL` entered the table at L = 5 in b114; `SEL -> I2FP` stays uncelled)
+    assert!(new.log.contains("priced with a default") && new.log.contains("SEL -> I2FP"), "{}", new.log);
 
     let old = build("pairs", &[("CUBIT_SCHED2", "1")]);
     assert_eq!(old.listing, pinned("pairs", "sched2_e6bdbb2"));
