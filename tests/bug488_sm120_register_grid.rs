@@ -232,8 +232,14 @@ fn the_word_level_encoder_is_not_guarded_and_the_other_architectures_keep_their_
     guard("LDC.64 R9, c[0x0][0x388]", &t103).unwrap();
     let (written, log) = asm("LDC.64 R9, c[0x0][0x388]", "sm103a", &[]);
     assert!(!written && log.contains("BUG-088") && !log.contains("BUG-488"), "{log}");
-    // ... R204 is on sm_120's quad grid and off sm_103a's
+    // ... unscaled R204 is on both sm_120's and sm_103a's quad grids; scaled .X16 R204 and R252 stay off sm_103a's
     guard("STS.128 [R5], R204", t120()).unwrap();
     assert!(asm("STS.128 [R5], R204", "sm120", &[]).0);
-    assert!(!asm("STS.128 [R5], R204", "sm103a", &[]).0);
+    assert!(asm("STS.128 [R5], R204", "sm103a", &[]).0);
+    guard("STS.128 [R5.X16], R204", t120()).unwrap();
+    assert!(asm("STS.128 [R5.X16], R204", "sm120", &[]).0);
+    assert!(!asm("STS.128 [R5.X16], R204", "sm103a", &[]).0);
+    guard("LDS.128 R252, [R5]", t120()).unwrap();
+    assert!(asm("LDS.128 R252, [R5]", "sm120", &[]).0);
+    assert!(!asm("LDS.128 R252, [R5]", "sm103a", &[]).0);
 }

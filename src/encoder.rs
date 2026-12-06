@@ -1874,9 +1874,17 @@ fn check_imnmx_sm103_erratum(insn: &Instruction, table: &IsaTable) -> Result<()>
 ///   LDCU.64 dest UR: ODD URn -> II (UR5/UR61 -- REAL UR63 traps too),
 ///     even OK, URZ exempt.
 ///   LDS.64 dest / STS.64 data R: ODD -> II (R5/R201), even OK, RZ exempt.
-///   LDS.128 dest / STS.128 data R: legal iff RZ, Rn%8==0, or
-///     (Rn<44 && Rn%4==0). Rn%4!=0 -> II everywhere (R13/41/45/46/49/126);
-///     odd-quad (Rn/4)%2==1 with Rn>=44 -> II (R44/52/60/68/100/132/196/204).
+///   LDS.128 dest / STS.128 data R:
+///     - Unscaled `[R]`, `[R+imm]`, `[UR]`, `[UR+imm]`, `[R+UR+imm]` (100% of
+///       shipping CUDA 13.3 sm_103 code): legal iff RZ or (Rn%4==0 && Rn<=248).
+///       62/62 live sm_103a silicon probes PASS across R36..R248 (0 bad bits,
+///       0 sentinel clobbers, 0 memcheck errors) alongside 16,863 native sm_103
+///       CUDA 13.3 odd-quad >= 44 instructions; Rn%4!=0 traps everywhere, and
+///       R252..R255 overlaps the top-2 shadow registers (R253..R254, BUG-075)
+///       and RZ (R255).
+///     - Scaled `.X4`/`.X8`/`.X16` address forms: conservative 2026-08-22 law
+///       preserved (`Rn%8==0 || (Rn<44 && Rn%4==0)`), keeping `STS.128
+///       [R5.X16+0x10], R204` fail-closed.
 ///   LDC.128 R-form: the 088 campaign's "NO constraint observed" conclusion is
 ///     VACUOUS (BUG-135): those probes ran width-dropped plain-LDC words (the
 ///     era encoder silently dropped .128 pre-BUG-132). nvdisasm renders
@@ -1945,11 +1953,31 @@ fn check_wide_mem_reg_align_sm103(insn: &Instruction, table: &IsaTable) -> Resul
         );
     }
     if w128 && insn.opcode != "LDC" {
-        let legal128 = num % 8 == 0 || (num < 44 && num % 4 == 0);
+        let has_scaled_addr = insn.operands.iter().any(|o| {
+            matches!(
+                o,
+                Operand::Addr {
+                    base_reg_suffix: Some(s),
+                    ..
+                } if s.starts_with('X') || s.starts_with(".X")
+            )
+        });
+        let legal128 = if has_scaled_addr {
+            num % 8 == 0 || (num < 44 && num % 4 == 0)
+        } else {
+            num % 4 == 0 && num <= 248
+        };
         if !legal128 {
             anyhow::bail!(
-                "{}.128 data/destination register R{} violates the sm_103a alignment law                 -- SILICON-ILLEGAL (BUG-088; B300 krunp matrix 2026-08-22: legal iff RZ,                 Rn%8==0, or Rn<44 with Rn%4==0; Rn%4!=0 traps EVERYWHERE tested                 (R13/41/45/46/49/126), odd-quad (Rn/4)>=11 traps (R44/52/60/68/100/132/196/204)).                 Renumber (RA pin) instead of assembling the word. NOTE: the era corpus carries                 exactly one such word (`STS.128 [R5.X16+0x10], R204`, quad 51) on a runtime-                 dead path; LDC.128 R-form is NOT under this guard -- it is outright                 REJECTED upstream (BUG-135: no such encoding exists; the 088-era 'no constraint' claim came from width-dropped probes). Decode stays full-fidelity for RE."
-                , insn.opcode, num
+                "{}.128 data/destination register R{} violates the sm_103a alignment law \
+                 -- SILICON-ILLEGAL (BUG-088; unscaled forms legal iff RZ or (Rn%4==0 && Rn<=248) \
+                 [62/62 sm_103a silicon probes & 16,863 CUDA 13.3 words; R252..R255 overlaps \
+                 BUG-075 shadow R253..R254 & RZ]; scaled .X4/.X8/.X16 forms keep the conservative \
+                 2026-08-22 law Rn%8==0 || (Rn<44 && Rn%4==0); Rn%4!=0 traps everywhere). \
+                 Renumber (RA pin) instead of assembling the word. LDC.128 R-form is NOT under \
+                 this guard -- it is rejected upstream (BUG-135). Decode stays full-fidelity for RE.",
+                insn.opcode,
+                num
             );
         }
     }

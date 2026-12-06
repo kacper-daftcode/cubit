@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-06 (`BUG-088` `sm_103a` unscaled `LDS.128`/`STS.128` odd-quad `>= 44` relaxation)
+
+- **Relax `BUG-088` (`src/encoder.rs::check_wide_mem_reg_align_sm103`) strictly for unscaled `LDS.128` / `STS.128` on `sm_103a` (`Rn % 4 == 0 && Rn <= 248`)** (`src/encoder.rs`, `tests/bug088_wide_mem_reg_align.rs`, `tests/bug488_sm120_register_grid.rs`, `tests/bug094_lds_ldl_stl_cas.rs`, `docs/KNOWN_ISSUES.md` A83 & A86):
+  permits unscaled `LDS.128` and `STS.128` odd-quad registers `R44..R244` (and `R248` / `RZ`) on `sm_103a` after `62/62` live `sm_103a` silicon probes (`R36..R248`, `0` bad bits, `0` sentinel clobbers, `0` memcheck errors, `0` new Xids) and a `1 568`-cubin CUDA 13.3 Blackwell census (`16 863` native `sm_103` odd-quad `>= 44` instructions across `71` shipping cubins), closing the A83 item 2 `__raw__` fallback caveat. Preserves all validated guards unchanged: `LDCU.64` (`URn % 2 == 1`), `LDC.64`/`LDS.64`/`STS.64` (`Rn % 2 == 1`), off-quad `Rn % 4 != 0`, `R252` (`R252..R255` overlaps `BUG-075` shadow `R253..R254` & `RZ`), and conservative scaled `.X4`/`.X8`/`.X16` address forms (`Rn % 8 == 0 || (Rn < 44 && Rn % 4 == 0)`). Zero changes to SM120, SM121a, SM100a, or ISA/latency tables.
+
 ## Unreleased — 2026-12-05 (SM120 single-GPU silicon-measured `b114` promotion: `tables/dep_latency_sm120.json` 573 -> 587 cells + `UFSETP` uniform-predicate tracking)
 
 - **Promote 20 single-GPU SM120 silicon-measured `b114` cells (`14` new cells, `2` dense census cells updated, `1` existing 3-column cell confirmed, `2` 64-bit `CS2R` probes recorded while keeping `L = 7`; `573 -> 587` cells, byte-for-byte via `tools/stallfloor/gen_dep_latency.py`) and wire `UFSETP` uniform-predicate tracking** (`tables/dep_latency_sm120.json`, `tools/stallfloor/gen_dep_latency.py`, `src/scheduling_pass.rs`, `src/pred_liveness.rs`, `src/dep_stall.rs`, `tests/dep_latency_sm120_b114.rs`, `docs/KNOWN_ISSUES.md` A85):

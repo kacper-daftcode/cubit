@@ -1,13 +1,19 @@
 //! BUG-088 (F2Q-088-kand; b12-full-2 preflight + dedicated B300 krunp probe
-//! matrix 2026-08-22, work/f2-088/probes + the internal fix archive wide
-//! const/shared-memory accesses enforce destination/data register alignment
-//! laws that the encoder used to accept silently; the word then traps
-//! CUDA_ERROR_ILLEGAL_INSTRUCTION at execution:
+//! matrix 2026-08-22 + 2026-12-06 sm_103a CUDA 13.3 census & 62/62 live
+//! silicon sweep): wide const/shared-memory accesses enforce destination/data
+//! register alignment laws that the encoder used to accept silently; illegal
+//! words trap CUDA_ERROR_ILLEGAL_INSTRUCTION at execution:
 //!   * LDC.64 dest R odd -> II (cAI + cARI; even OK, RZ exempt)
 //!   * LDCU.64 dest UR odd -> II (UR5/UR61/REAL UR63; even OK, URZ exempt)
 //!   * LDS.64 dest / STS.64 data odd -> II (even OK, RZ exempt)
-//!   * LDS.128 dest / STS.128 data: legal iff RZ | Rn%8==0 | (Rn<44 & %4==0)
-//!     (%4!=0 traps everywhere tested; odd-quad >=11 traps)
+//!   * LDS.128 dest / STS.128 data:
+//!       - unscaled `[R]`, `[R+imm]`, `[UR]`, `[UR+imm]`, `[R+UR+imm]`: legal
+//!         iff RZ or (Rn%4==0 && Rn<=248) (62/62 live sm_103a silicon probes
+//!         PASS across R36..R248 with 0 bad bits & 16,863 native sm_103 CUDA
+//!         13.3 instructions; R252..R255 overlaps BUG-075 shadow R253..R254 &
+//!         RZ; %4!=0 traps everywhere)
+//!       - scaled `.X4`/`.X8`/`.X16` address forms: conservative historical
+//!         law preserved (RZ | Rn%8==0 | (Rn<44 && Rn%4==0))
 //!   * LDC.128 R-form: 2026-08-24 BUG-135 nullifies "unguarded/no constraint"
 //!     (probes were width-dropped plain loads); authoring is now fail-closed
 //!     (no such encoding; nvdisasm INVALID6/7) -- pins in bug135.
@@ -116,20 +122,30 @@ fn t3_sm103a_lds_sts_64_parity() {
     assert_eq!(enc("STS.64 [R8], RZ", t103a()).unwrap(), W_STS64_RZ);
 }
 
-// (4) the .128 law: %4!=0 rejected everywhere; odd-quad >=11 rejected; the
-// legal window (RZ, Rn%8==0, Rn<44 aligned) fixed points byte-exact.
+// (4) the .128 law: %4!=0 and R252 rejected everywhere; scaled .X4/.X8/.X16
+// keeps conservative odd-quad >=44 rejection; legal fixed points byte-exact.
 #[test]
 fn t4_sm103a_lds_sts_128_alignment_law() {
     let _env_guard = ENV_LOCK.lock().unwrap();
     for text in [
-        "STS.128 [R5.X16], R44",        // quad 11 (first illegal odd quad)
-        "STS.128 [R5.X16+0x10], R204",  // verbatim era word (quad 51; dead path at runtime)
+        "STS.128 [R5.X16], R44",        // scaled .X16 quad 11 (historical conservative reject)
+        "STS.128 [R5.X16+0x10], R204",  // verbatim era word (quad 51; scaled .X16)
+        "STS.128 [R5.X8], R44",         // scaled .X8 odd quad >= 44
+        "STS.128 [R5.X4], R204",        // scaled .X4 odd quad >= 44
+        "LDS.128 R44, [R5.X16]",        // scaled .X16 LDS odd quad >= 44
+        "LDS.128 R52, [R5.X8]",         // scaled .X8 LDS odd quad >= 44
+        "LDS.128 R204, [R5.X4]",        // scaled .X4 LDS odd quad >= 44
         "STS.128 [R5.X16], R45",        // %4=1
         "STS.128 [R5.X16], R46",        // %4=2
         "STS.128 [R5.X16], R49",        // even quad but %4!=0
         "STS.128 [R5.X16], R13",        // low window does NOT exempt %4!=0
-        "LDS.128 R52, [R5]",            // LDS dest same law (quad 13)
-        "LDS.128 R13, [R5]",
+        "LDS.128 R13, [R5]",            // unscaled %4!=0
+        "LDS.128 R45, [R5]",            // unscaled %4!=0
+        "STS.128 [R8], R46",            // unscaled %4!=0
+        "STS.128 [R8], R249",           // unscaled %4!=0
+        "LDS.128 R252, [R5]",           // R252..R255 overlaps shadow R253..R254 & RZ
+        "STS.128 [R8], R252",           // R252..R255 overlaps shadow R253..R254 & RZ
+        "STS.128 [R5.X16], R252",       // R252 rejected on scaled form too
     ] {
         let e = enc(text, t103a())
             .expect_err(&format!("128-bit LDS/STS illegal alignment must not encode: {text}"));
@@ -190,4 +206,62 @@ fn t6_scope_and_env_unlock() {
     // guard active again after env removal
     enc("LDC.64 R53, c[0x0][0x380]", t103a())
         .expect_err("guard must re-engage once CUBIT_DISABLE_ERRATA is unset");
+}
+
+// (7) unscaled LDS.128 / STS.128 odd quads >= 44 through R248 are legal on
+// sm_103a (62/62 live silicon probes PASS across R36..R248, 0 bad bits, and
+// 16,863 native sm_103 CUDA 13.3 words); payload bits match nvcc 13.3.73.
+#[test]
+fn t7_sm103a_lds_sts_128_unscaled_odd_quad_legal() {
+    let _env_guard = ENV_LOCK.lock().unwrap();
+    let t = t103a();
+    const LO96: u128 = (1u128 << 96) - 1;
+    for text in [
+        "LDS.128 R44, [R5]",
+        "LDS.128 R52, [R5]",
+        "LDS.128 R124, [R5]",
+        "LDS.128 R204, [R5]",
+        "LDS.128 R244, [R5]",
+        "LDS.128 R248, [R5]",
+        "LDS.128 RZ, [R5]",
+        "LDS.128 R52, [R42+0x510]",
+        "LDS.128 R44, [R8+UR6+0x10]",
+        "LDS.128 R124, [UR4+0x10]",
+        "STS.128 [R8], R44",
+        "STS.128 [R8], R52",
+        "STS.128 [R8], R124",
+        "STS.128 [R8], R204",
+        "STS.128 [R8], R244",
+        "STS.128 [R8], R248",
+        "STS.128 [R8], RZ",
+        "STS.128 [R64+0x2000], R44",
+        "STS.128 [R8+UR6+0x10], R204",
+        "STS.128 [UR4+0x10], R244",
+    ] {
+        let w = enc(text, t).unwrap_or_else(|e| panic!("unscaled .128 quad must encode on sm_103a: {text}: {e}"));
+        assert_eq!(dec_text(t, w), text, "round-trip mismatch for {text}");
+    }
+    // Exact payload match against nvcc 13.3.73 sm_103a encodings.
+    assert_eq!(
+        enc("LDS.128 R52, [R42+0x510]", t).unwrap() & LO96,
+        0x0000_0c00_0005_1000_2a34_7984u128,
+        "LDS.128 R52 payload must match nvcc 13.3.73"
+    );
+    assert_eq!(
+        enc("STS.128 [R64+0x2000], R44", t).unwrap() & LO96,
+        0x0000_0c00_0020_002c_4000_7388u128,
+        "STS.128 R44 payload must match nvcc 13.3.73"
+    );
+    // R252 and scaled .X4/.X8/.X16 odd-quad >= 44 stay fail-closed with BUG-088.
+    for bad in [
+        "LDS.128 R252, [R5]",
+        "STS.128 [R8], R252",
+        "STS.128 [R5.X16], R44",
+        "STS.128 [R5.X16+0x10], R204",
+        "LDS.128 R44, [R5.X4]",
+        "LDS.128 R52, [R5.X8]",
+    ] {
+        let e = enc(bad, t).expect_err(&format!("must stay refused on sm_103a: {bad}"));
+        assert!(format!("{e}").contains("BUG-088"), "{bad}: got: {e}");
+    }
 }
