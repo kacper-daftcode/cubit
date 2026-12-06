@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-06 (B300 `sm_103a` conservative `ISETP -> VOTEU` soundness floor `L = 13`, A89)
+
+- **Add conservative `ISETP`/`FSETP`/`DSETP`/`HSETP2`/`PLOP3`/`ELECT`/`LOP3` -> `VOTEU` (`role = "p"`, `L = 13`) soundness cells to `tables/dep_latency_sm103a.json` (`668 -> 675` pair cells) and guard `VOTEU` vector-predicate holds in `flag_rule::guard_sm103a_carry_yield`** (`tables/dep_latency_sm103a.json`, `src/flag_rule.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A89):
+  prevents `CUBIT_SCHED2_LAT=sm103a` from lowering `ISETP.LT.AND P2, ... -> VOTEU.ALL UP0, P2` from `ptxas`'s `S13` down to `defaults.pred_operand = 5` (`S05`), which caused `VOTEU.ALL` to read stale `P2` and `@!P2 LDL R20, [UR6]` to fault with `Out Of Range Address` (`Xid 13`) in `k3_fullreg_prefill`. Honestly documented as `ptxas=13 / conservative soundness floor` (without claiming a `K4-L` silicon sweep, keeping `K4-L..K4-L4` provenance at `75` source cells / `252` rows), raising `ISETP -> VOTEU` to `>= 13` cycles (`S13`, `no-Y`) and catching lowered `S05`/`S12` via `CUBIT_DEP_VERIFY=1` (`below a table cell`). Zero changes to `tables/dep_latency_sm120.json`, SM120 / SM121a / SM100a, or the default path.
+
 ## Unreleased — 2026-12-06 (Retire false `BUG-080` guarded-atomic encoder ban on `sm_103a`, A88)
 
 - **Retire the false `BUG-080` guarded-atomic encoder refusal on `sm_103a` and align `stallfix` v3 `"atomic"` guard-D1 with `"data"` (`11+2=13` cycles)** (`src/encoder.rs`, `src/stallfix.rs`, `tests/bug080_guarded_atomic.rs`, `tests/stallfix_sm103a_v3.rs`, `tests/corpus_pins.rs`, `tests/sm120_rows_common.inc`, `tests/bug128_redg_pt_alias.rs`, `tests/bug161_atom_dari_imm_windows.rs`, `tests/bug195_atom_scope_width.rs`, `tests/bug196_atom_pred_windows.rs`, `tests/bug203_atom_coverage.rs`, `tests/bug204_atoms_auri_watch.rs`, `tests/bug206_redg_scope.rs`, `tests/bug454_redg_plain_aruri.rs`, `tests/sm103a_sm100a_redg_aruri.rs`, `tests/hidden_b300_atom*_production.rs`, `docs/KNOWN_ISSUES.md` A88 & V1):

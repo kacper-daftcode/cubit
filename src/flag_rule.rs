@@ -560,6 +560,17 @@ fn vector_pred_carry_and_guard_uses(insn: &Instruction) -> (u8, u8) {
                 carry |= 1u8 << *num;
             }
         }
+    } else if op == "VOTEU" {
+        if let Some(Operand::Pred { num, .. }) = insn
+            .operands
+            .iter()
+            .rev()
+            .find(|o| matches!(o, Operand::Pred { .. }))
+        {
+            if *num < 7 {
+                guard |= 1u8 << *num;
+            }
+        }
     }
     (carry, guard)
 }
@@ -907,6 +918,15 @@ mod tests {
         assert_eq!(guard_sm103a_carry_yield(&mut k5).cleared, 1);
         assert!(k5[0].ctrl.yield_flag, "killed earlier P2 hold stays Y");
         assert!(!k5[1].ctrl.yield_flag, "live VOTE_R_P_P P2 hold is cleared");
+
+        // VOTEU reading vector predicate P2 keeps preceding fixed-latency hold flagless.
+        let mut k6 = vec![
+            mk("ISETP.LT.AND P2, PT, R24, UR6, PT", 0x00, 11, true),
+            mk("MOV R12, R24", 0x10, 2, true),
+            mk("VOTEU.ALL UP0, P2", 0x20, 5, true),
+        ];
+        assert_eq!(guard_sm103a_carry_yield(&mut k6).cleared, 1);
+        assert!(!k6[0].ctrl.yield_flag, "ISETP P2 hold feeding VOTEU must be flagless");
     }
 
     #[test]

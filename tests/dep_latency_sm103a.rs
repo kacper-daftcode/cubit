@@ -1303,3 +1303,135 @@ fn sm103a_k4l4_schedules_new_floors_and_preserves_sts128_a0_vs_r1h_split() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sm103a_table_carries_conservative_pred_to_voteu_floor_13_cells() {
+    let text = std::fs::read_to_string(TABLE_PATH)
+        .unwrap_or_else(|e| panic!("missing {TABLE_PATH}: {e}"));
+    let doc: Value = serde_json::from_str(&text).expect("valid JSON");
+    let cells = doc["cells"].as_array().expect("cells array");
+    for prod in ["ISETP", "FSETP", "DSETP", "HSETP2", "PLOP3", "ELECT", "LOP3"] {
+        let cell = cells
+            .iter()
+            .find(|x| x["producer"] == prod && x["consumer"] == "VOTEU" && x["role"] == "p")
+            .unwrap_or_else(|| panic!("missing conservative {prod} -> VOTEU p cell in {TABLE_PATH}"));
+        assert_eq!(cell["L"].as_u64(), Some(13), "{prod} -> VOTEU p must be L=13");
+        assert!(
+            cell.get("silicon").is_none(),
+            "{prod} -> VOTEU p must NOT claim a K4-L silicon sweep (omit `silicon` field): {cell}"
+        );
+        let basis = cell["basis"].as_str().unwrap_or("");
+        assert!(
+            basis.contains("ptxas=13") && basis.contains("conservative soundness floor"),
+            "{prod} -> VOTEU p basis must honestly document conservative ptxas=13 floor: {basis:?}"
+        );
+    }
+    // K4-L..K4-L4 silicon-swept source cell count stays honestly at 75.
+    assert_eq!(doc["provenance"]["k4l4_export"]["total_source_cells"].as_u64(), Some(75));
+}
+
+#[test]
+fn sm103a_isetp_to_voteu_enforces_13_cycles_and_no_y_in_scheduler() {
+    // Reproduces the live sm_103a k3_fullreg_prefill S2_lower sequence:
+    //   ISETP.LT.AND P2, PT, R24, UR6, PT -> VOTEU.ALL UP0, P2 -> @!UP0 ULEA UR6 -> @!P2 LDL R20, [UR6]
+    // plus d1 separation and sibling predicate producers (FSETP, DSETP, HSETP2, PLOP3).
+    let kernel = "\
+.entry sm103a_voteu_pred_floor_probe
+    .reg R0-R31
+    .param ptr out
+    LDCU.64 UR8, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    S2R R24, SR_TID.X ;
+    UMOV UR6, 0x10 ;
+    MOV R4, R24 ;
+    MOV R5, R24 ;
+    MOV R6, R24 ;
+    MOV R7, R24 ;
+    ISETP.LT.AND P2, PT, R24, UR6, PT ;
+    VOTEU.ALL UP0, P2 ;
+    @!UP0 ULEA UR6, UR8, URZ, 0x2 ;
+    @!P2 LDL R20, [UR6] ;
+    ISETP.NE.U32.AND P3, PT, R24, RZ, PT ;
+    MOV R12, R24 ;
+    VOTEU.ALL UP1, P3 ;
+    FSETP.GT.FTZ.AND P4, PT, R4, RZ, PT ;
+    VOTEU.ALL UP2, P4 ;
+    DSETP.GT.AND P5, PT, R4, R6, PT ;
+    VOTEU.ALL UP3, P5 ;
+    HSETP2.GT.AND P6, PT, R4, R5, PT ;
+    VOTEU.ALL UP4, P6 ;
+    PLOP3.LUT P1, PT, P2, P3, PT, 0x80, 0x0 ;
+    VOTEU.ALL UP5, P1 ;
+    @UP1 UMOV UR10, 0x1 ;
+    @UP2 UMOV UR11, 0x2 ;
+    @UP3 UMOV UR12, 0x3 ;
+    @UP4 UMOV UR13, 0x4 ;
+    @UP5 UMOV UR14, 0x5 ;
+    IADD3 R26, PT, PT, R20, UR10, R12 ;
+    IADD3 R27, PT, PT, R26, UR11, RZ ;
+    IADD3 R27, PT, PT, R27, UR12, RZ ;
+    IADD3 R28, PT, PT, R27, UR13, RZ ;
+    IADD3 R28, PT, PT, R28, UR14, RZ ;
+    STG.E desc[UR8][R2.64], R28 ;
+    EXIT ;
+.endentry
+";
+    for extra in [
+        vec![],
+        vec![("CUBIT_SCHED2_MEMSTALL", "table"), ("CUBIT_SCHED2_LOWER", "1"), ("CUBIT_FLAG_RULE", "none")],
+    ] {
+        let mut env = vec![
+            ("CUBIT_SYNC_CLASSES", "1"),
+            ("CUBIT_SCHED2", "1"),
+            ("CUBIT_SCHED2_LAT", "sm103a"),
+            ("CUBIT_DEP_VERIFY", "1"),
+        ];
+        env.extend(extra.iter().copied());
+        let (ok, fz, w, _, log) = build_sm103a(kernel, ISA_SM103A, &env);
+        assert!(ok, "asm sm103a VOTEU probe failed ({extra:?}):\n{log}");
+
+        // Every producer -> VOTEU.ALL UPn, Pm MUST hold >= 13 effective cycles and be flagless (no-Y).
+        for (prod, cons) in [
+            ("ISETP.LT.AND P2,", "VOTEU.ALL UP0, P2"),
+            ("ISETP.NE.U32.AND P3,", "VOTEU.ALL UP1, P3"),
+            ("FSETP.GT.FTZ.AND P4,", "VOTEU.ALL UP2, P4"),
+            ("DSETP.GT.AND P5,", "VOTEU.ALL UP3, P5"),
+            ("HSETP2.GT.AND P6,", "VOTEU.ALL UP4, P6"),
+            ("PLOP3.LUT P1,", "VOTEU.ALL UP5, P1"),
+        ] {
+            let d = dist(&w, prod, cons);
+            assert!(d >= 13, "{prod} -> {cons} dist={d} < 13 ({extra:?}):\n{fz}");
+            let pw = w.iter().find(|x| x.3.starts_with(prod)).unwrap();
+            if pw.2 >= 3 {
+                assert!(!pw.1, "{prod} feeding {cons} must be flagless ({extra:?}): {pw:?}\n{fz}");
+            }
+        }
+        assert!(
+            log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+            "{log}"
+        );
+
+        // Lowering ISETP.LT.AND P2 -> VOTEU.ALL UP0, P2 from S13 to S05 or S12 MUST be caught
+        // as `1 below a table cell` by CUBIT_DEP_VERIFY=1.
+        if extra.is_empty() {
+            for bad_s in ["S05", "S12"] {
+                let broken = fz.replacen(
+                    "S13] ISETP.LT.AND P2,",
+                    &format!("{bad_s}] ISETP.LT.AND P2,"),
+                    1,
+                );
+                assert_ne!(broken, fz, "expected S13 on ISETP.LT.AND P2 in:\n{fz}");
+                let (vok, _, _, _, vlog) = build_sm103a(
+                    &broken,
+                    ISA_SM103A,
+                    &[("CUBIT_SYNC_CLASSES", "1"), ("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+                );
+                assert!(vok, "{bad_s}: {vlog}");
+                assert!(
+                    vlog.contains("DEP_VERIFY 1 below a table cell"),
+                    "DEP_VERIFY must catch ISETP -> VOTEU lowered to {bad_s} as below a table cell:\n{vlog}"
+                );
+            }
+        }
+    }
+}
