@@ -1375,15 +1375,18 @@ pub fn errata_warnings(insn: &Instruction, table: &IsaTable) -> Vec<String> {
 /// target with silicon evidence (sm_103a). UIMNMX/UVIMNMX (uniform path) are
 /// NOT covered -- no silicon probe either way.
 /// BUG-060 (silicon, B300/sm_103a): LDG.E.NA.EFL2.256.STRONG.GPU[.HINT] in the
-/// descriptor addressing form (desc[URm][Rn.64], vendor: [Rn.U32+URm]) requires
-/// an ODD address base register Rn on sm_103a. krun probes 7/7, 100% correlation
-/// with Rn LSB (bit24 of the word): even Rn -> CUDA_ERROR_ILLEGAL_INSTRUCTION,
-/// odd Rn -> executes (faults only on the dereference). Same era bytes ran fine
-/// on sm120, so this is a per-field silicon legality delta, subtler than BUG-059.
+/// 32-bit uniform-indexed addressing form (`[Rn.U32+URm]`, historically
+/// mis-decoded pre-BUG-447 as `desc[URm][Rn.64]`) requires an ODD address base
+/// register Rn on sm_103a. krun probes 7/7, 100% correlation with Rn LSB
+/// (bit24 of the word): even Rn -> CUDA_ERROR_ILLEGAL_INSTRUCTION, odd Rn ->
+/// executes (faults only on the dereference). Scoped strictly to 32-bit
+/// (`.U32` / non-`.64`) address forms on sm_103a: 64-bit pointer pairs
+/// `desc[UR][Rn.64]` and `[Rn.64+URm]` use even Rn (`nvcc 13.3.73` legally
+/// emits `LDG.E.EF.EFL2.256 R20, R16, desc[UR8][R34.64]` on sm_103a, executing
+/// cleanly with 0 bad bits, 0 memcheck errors, and 0 Xids).
 /// The table rows stay decode-capable (RE of legacy cubins works); the encoder
-/// fails closed on the even-Rn form, scoped to sm_103a (the only target with
-/// silicon evidence). Sibling classes (ELL2/ENL2/LTC128B) are NOT covered --
-/// no parity probes for them yet (krun-audit queue from BUG-060).
+/// fails closed on the even-Rn `.U32` form, scoped to sm_103a (the only target
+/// with silicon evidence). Sibling classes (ELL2/ENL2/LTC128B) are NOT covered.
 fn check_efl2_addr_parity_sm103(insn: &Instruction, table: &IsaTable) -> Result<()> {
     if insn.opcode != "LDG" {
         return Ok(());
@@ -1398,36 +1401,52 @@ fn check_efl2_addr_parity_sm103(insn: &Instruction, table: &IsaTable) -> Result<
     }
     for op in &insn.operands {
         if let Operand::Desc {
-            base_reg: Some(r), ..
+            base_reg: Some(r),
+            base_reg_suffix,
+            ..
         } = op
         {
-            if r % 2 == 0 {
+            let is_64 = base_reg_suffix
+                .as_deref()
+                .is_some_and(|s| s.trim_start_matches('.') == "64");
+            if !is_64 && r % 2 == 0 {
                 anyhow::bail!(
-                    "LDG.E.NA.EFL2.256 desc-form address base R{} is EVEN -- SILICON-ILLEGAL on sm_103a                     (BUG-060; B300 krun probes 7/7: the [Rn.U32+URm] form requires an ODD Rn on sm_103a,                     even Rn traps CUDA_ERROR_ILLEGAL_INSTRUCTION; R{} likely encodes a 64-bit pair where                     only the odd upper half carries a low partner). Renumber the address register (RA pin)                     instead of assembling the era word; decode stays full-fidelity for RE."
-                , r, r);
+                    "LDG.E.NA.EFL2.256 desc-form address base R{} is EVEN -- SILICON-ILLEGAL on sm_103a \
+                     (BUG-060; B300 krun probes 7/7: the 32-bit [Rn.U32+URm] form requires an ODD Rn on sm_103a, \
+                     even Rn traps CUDA_ERROR_ILLEGAL_INSTRUCTION; 64-bit desc[UR][Rn.64] pairs are exempt). \
+                     Renumber the address register (RA pin) instead of assembling the era word; decode stays full-fidelity for RE.",
+                    r
+                );
             }
         }
     }
     // BUG-447 companion arm (F2-iter252): the canonical graft 099faa0 moved the
     // x3 EFL2.256 NA family off the era dARI desc rows onto the plain
-    // `[Rn.U32+URm]` donor keys cloned from sm121a. The silicon trap is
-    // word-level (Rn LSB = bit24 parity; the desc spelling and the plain
-    // spelling assemble the SAME word), so the guard must fire on the plain
-    // address operand too -- otherwise the graft would have silently lifted a
-    // measured silicon guard. Same scope as the desc arm (LDG + EFL2 + 256,
-    // sm_103a only; BUG-060 krun 7/7). Escape hatch CUBIT_DISABLE_ERRATA
+    // `[Rn.U32+URm]` donor keys cloned from sm121a. Scoped strictly to 32-bit
+    // (`.U32` / non-`.64`) address forms on sm_103a so 64-bit `[Rn.64+URm]`
+    // pairs are not falsely refused. Escape hatch `CUBIT_DISABLE_ERRATA`
     // unchanged (RE/probe byte-mapping).
     for op in &insn.operands {
         if let Operand::Addr {
             base_reg: Some(r),
+            base_reg_suffix,
             ur_reg: Some(_),
             ..
         } = op
         {
-            if r % 2 == 0 {
+            let is_64 = base_reg_suffix
+                .as_deref()
+                .is_some_and(|s| s.trim_start_matches('.') == "64");
+            if !is_64 && r % 2 == 0 {
                 anyhow::bail!(
-                    "LDG.E.NA.EFL2.256 address base R{} is EVEN -- SILICON-ILLEGAL on sm_103a                     (BUG-060 word-level, keeper arm added F2-iter252 alongside canonical graft 099faa0:                     B300 krun probes 7/7 -- the [Rn.U32+URm] form requires an ODD Rn on sm_103a; even Rn                     traps CUDA_ERROR_ILLEGAL_INSTRUCTION; the plain and the old desc spelling assemble                     the same word). Renumber the address register (RA pin) instead of assembling the era                     word; CUBIT_DISABLE_ERRATA=1 stays available for RE tooling; decode full-fidelity."
-                , r);
+                    "LDG.E.NA.EFL2.256 address base R{} is EVEN -- SILICON-ILLEGAL on sm_103a \
+                     (BUG-060 word-level, keeper arm added F2-iter252 alongside canonical graft 099faa0: \
+                     B300 krun probes 7/7 -- the [Rn.U32+URm] form requires an ODD Rn on sm_103a; even Rn \
+                     traps CUDA_ERROR_ILLEGAL_INSTRUCTION; 64-bit `.64` pairs are exempt). \
+                     Renumber the address register (RA pin) instead of assembling the era word; \
+                     CUBIT_DISABLE_ERRATA=1 stays available for RE tooling; decode full-fidelity.",
+                    r
+                );
             }
         }
     }

@@ -109,9 +109,8 @@ fn t3_exemptions_and_060_polarity() {
     // 2026-11-08 (T-21 batch 4; tools/probes/re_sm120_ldg256.py --form dARI --arch SM103 / SM100, nvdisasm 13.1): the
     // NA.EFL2 descriptor form of the 256-bit load is a legal word the vendor names on SM103 / SM100 / SM120
     // (`LDG.E.NA.EFL2.256.STRONG.GPU R8, R12, desc[UR4][R5.64]` = group `256,E,EFL2,GPU,NA,STRONG` of the measured
-    // `LDG_R_R_dARI`, 0x000fc2000850f908fe000004050c797e). The 2026-09 "era desc spelling must be dead" stood on the
-    // harvest's silence (the sm120 precedent: G batch 10, bug466 t466_8). BUG-060 keeps its arm on the desc form too:
-    // the odd base mints, the even base fails closed with the citation (asserted above for the plain spelling).
+    // `LDG_R_R_dARI`, 0x000fc2000850f908fe000004050c797e). BUG-060 is scoped strictly to 32-bit `.U32` address forms
+    // (asserted above for `[R4.U32+UR4]`), so 64-bit `desc[UR][Rn.64]` even pairs assemble cleanly on sm_103a too.
     assert_eq!(
         enc(
             "LDG.E.NA.EFL2.256.STRONG.GPU R8, R12, desc[UR4][R5.64]",
@@ -121,12 +120,15 @@ fn t3_exemptions_and_060_polarity() {
         0x000fc2000850f908fe000004050c797eu128,
         "NA.EFL2 desc-form word (nvdisasm 13.1 -b SM103)"
     );
-    let e = enc(
-        "LDG.E.NA.EFL2.256.STRONG.GPU R8, R12, desc[UR4][R4.64]",
-        &t103a(),
-    )
-    .expect_err("EFL2 even base fails closed on the desc form too (BUG-060)");
-    assert!(format!("{e}").contains("BUG-060"), "got: {e}");
+    assert_eq!(
+        enc(
+            "LDG.E.NA.EFL2.256.STRONG.GPU R8, R12, desc[UR4][R4.64]",
+            &t103a()
+        )
+        .expect("64-bit desc[UR][Rn.64] even base mints cleanly on sm_103a (BUG-060 scoped to .U32)"),
+        0x000fc2000850f908fe000004040c797eu128,
+        "NA.EFL2 even desc-form word"
+    );
 }
 
 // (4) arch scoping: sm120 has no verdict -> odd trap form stays encodable.

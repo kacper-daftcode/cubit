@@ -4752,7 +4752,7 @@ pub static MINTELIDE474: &[(&str, &str)] = &[
     ),
 ];
 pub static ENCTAIL474: &[(&str, &str)] = &[(
-    "LDG.E.EFL2.256 R44, R48, desc[UR38][R28.64], 0x99",
+    "LDG.E.EFL2.256 R44, R48, [R28.U32+UR38], 0x99",
     "sm103a",
 )];
 /// (text, leg, cold_word_hex) -- desc-formy plain-L2 mintuja pre==post bajtowo identycznym slowem (sealed parity; brak klaima 474)
@@ -4760,6 +4760,11 @@ pub static MINTDESC474: &[(&str, &str, &str)] = &[
     (
         "LDG.E.EFL2.256 R44, R48, desc[UR38][R28.64], 0x99",
         "sm100a",
+        "000fc2000810192c320000261c30797e",
+    ),
+    (
+        "LDG.E.EFL2.256 R44, R48, desc[UR38][R28.64], 0x99",
+        "sm103a",
         "000fc2000810192c320000261c30797e",
     ),
     (

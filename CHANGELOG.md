@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-06 (`BUG-060` `sm_103a` `.U32`-only scoping for `LDG.E.*.EFL2.256` 64-bit `desc[UR][Rn.64]`)
+
+- **Scope `BUG-060` (`src/encoder.rs::check_efl2_addr_parity_sm103`) strictly to 32-bit `.U32` (non-`.64`) address forms on `sm_103a`** (`src/encoder.rs`, `tests/bug060_efl2_desc64.rs`, `tests/bug077_ldg_desc_pair_parity.rs`, `tests/b4fill3_rows.rs`, `tests/bug450_efl2_dari_nonna.rs`, `tests/bug450_data.inc`, `tests/bug453_data.inc`, `tests/bug474_data.inc`, `tests/sm103a_sm100a_ldg256_dari.rs`, `tests/sm103a_sm100a_ldg256_aruri64.rs`, `docs/KNOWN_ISSUES.md` A87):
+  exempts 64-bit pointer pairs (`desc[UR][Rn.64]` and `[Rn.64+URm]`, matching both `"64"` and `".64"`) from the 32-bit `[Rn.U32+URm]` odd-base guard so `nvcc 13.3.73`-emitted `LDG.E.EF.EFL2.256 R20, R16, desc[UR8][R34.64]` (and `LDG.E.NA.EFL2.256 ... desc[UR][Rn.64]`) assemble cleanly without falling back to `__raw__` (`71` instructions executing cleanly on `sm_103a` silicon at `10.43 TB/s`, `0` bad bits, `0` memcheck errors, `0` Xids). Preserves all 32-bit `[Rn.U32+URm]` `BUG-060` odd-parity rejections and all `BUG-077` non-exempt `desc[UR][Rn.64]` even-pair requirements unchanged.
+
 ## Unreleased — 2026-12-06 (`BUG-088` `sm_103a` unscaled `LDS.128`/`STS.128` odd-quad `>= 44` relaxation)
 
 - **Relax `BUG-088` (`src/encoder.rs::check_wide_mem_reg_align_sm103`) strictly for unscaled `LDS.128` / `STS.128` on `sm_103a` (`Rn % 4 == 0 && Rn <= 248`)** (`src/encoder.rs`, `tests/bug088_wide_mem_reg_align.rs`, `tests/bug488_sm120_register_grid.rs`, `tests/bug094_lds_ldl_stl_cas.rs`, `docs/KNOWN_ISSUES.md` A83 & A86):

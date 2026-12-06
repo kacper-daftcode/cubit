@@ -1286,7 +1286,7 @@ pub const MINT453: &[(&str, &str, u128, bool)] = &[
         "LDG.E.EFL2.256 R45, R48, desc[UR38][R28.64], 0x99",
         "sm103a",
         0x000fc2000810192d320000261c30797e,
-        true,
+        false,
     ),
     (
         "LDG.E.EFL2.256 R45, R48, desc[UR38][R28.64], 0x99",
@@ -1334,7 +1334,7 @@ pub const MINT453: &[(&str, &str, u128, bool)] = &[
         "LDG.E.EFL2.256 R44, R48, desc[UR38][R28.64+-0x20], 0x0",
         "sm103a",
         0x000fc2000810182c01ffff261c30797e,
-        true,
+        false,
     ),
     (
         "LDG.E.EFL2.256 R44, R48, desc[UR38][R28.64+-0x20], 0x0",
@@ -1358,7 +1358,7 @@ pub const MINT453: &[(&str, &str, u128, bool)] = &[
         "LDG.E.EFL2.256 R45, R52, desc[UR38][R28.64], 0xf7, !PT",
         "sm103a",
         0x000fc2000c10192dee0000261c34797e,
-        true,
+        false,
     ),
     (
         "LDG.E.EFL2.256 R45, R52, desc[UR38][R28.64], 0xf7, !PT",
@@ -1382,7 +1382,7 @@ pub const MINT453: &[(&str, &str, u128, bool)] = &[
         "LDG.E.EFL2.256 R45, R48, desc[UR38][R28.64]",
         "sm103a",
         0x000fc2000810192dfe0000261c30797e,
-        true,
+        false,
     ),
     (
         "LDG.E.EFL2.256 R45, R48, desc[UR38][R28.64]",
@@ -1406,7 +1406,7 @@ pub const MINT453: &[(&str, &str, u128, bool)] = &[
         "LDG.E.EFL2.256 R45, R48, desc[UR38][R28.64], !PT",
         "sm103a",
         0x000fc2000c10192dfe0000261c30797e,
-        true,
+        false,
     ),
     (
         "LDG.E.EFL2.256 R45, R48, desc[UR38][R28.64], !PT",

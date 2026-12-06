@@ -127,7 +127,7 @@ pub const MINT450: &[(&str, &str, u128, bool)] = &[
         "@P1 LDG.E.EFL2.256 R44, R48, desc[UR38][R28.64]",
         "sm103a",
         0x000fc2000810192cfe0000261c30197e,
-        true,
+        false,
     ), // F.ldg_dari_ff
     (
         "@P1 LDG.E.EFL2.256 R44, R48, desc[UR38][R28.64]",
@@ -151,7 +151,7 @@ pub const MINT450: &[(&str, &str, u128, bool)] = &[
         "@P1 LDG.E.EFL2.256 R44, R48, desc[UR38][R28.64], !PT",
         "sm103a",
         0x000fc2000c10192cfe0000261c30197e,
-        true,
+        false,
     ), // F.ldg_dari_pred90
     (
         "@P1 LDG.E.EFL2.256 R44, R48, desc[UR38][R28.64], !PT",
