@@ -93,21 +93,9 @@ fn t195_1_sm120_vendor_exact() { run_tab("tables/sm120.json", CASES_120); }
 
 #[test]
 fn t195_2_sm103a_vendor_exact() {
-    // sm103a: the guarded @P0 REDG forms are decode-exact but encode is
-    // fail-closed by the BUG-080 silicon policy (guarded non-EL atomics =
-    // silent corruption on sm_103a); pin BOTH directions explicitly.
-    run_tab("tables/sm103a.json", &CASES_103[2..]);
-    let t = tab("tables/sm103a.json");
-    let idx = DecodeIndex::build(&t);
-    for (v, lo, hi) in &CASES_103[..2] {
-        let w = ((*hi as u128) << 64) | (*lo as u128);
-        assert_eq!(&dec(&t, &idx, w), v, "guarded REDG decode-exact");
-        let insn = parse_sass(v, 0).expect("parse");
-        assert!(
-            encode_instruction(&insn, &t).is_err(),
-            "encode of guarded non-EL atomic must fail on sm103a (BUG-080)"
-        );
-    }
+    // sm103a: all cases including guarded @P0 REDG forms decode and encode
+    // byte-exact after A88 (2026-12-06 BUG-080 retirement).
+    run_tab("tables/sm103a.json", CASES_103);
 }
 
 #[test]

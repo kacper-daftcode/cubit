@@ -113,18 +113,13 @@ fn t206_1_redg_scope_decode() {
         }
     }
 }
-/// t206_2: new forms encode byte-exact to the witness word. Guard-predicated
-/// non-EL REDG on sm_103a is refused by the BUG-080 erratum lane (measured
-/// silently-broken on B300) — same posture as ATOMG t203_4.
+/// t206_2: new forms encode byte-exact to the witness word across all three
+/// tables (including guarded non-EL REDG on sm_103a after A88, 2026-12-06).
 #[test]
 fn t206_2_redg_scope_encode() {
     for tp in TABS {
         let t = tab(tp);
         for (g, lo, hi) in PROBE_NEW {
-            if g.starts_with("@P") && tp.ends_with("sm103a.json") {
-                assert!(enc(&t, g).is_none(), "{tp} guard-080 {g}");
-                continue;
-            }
             assert_eq!(enc(&t, g), Some(word(*lo, *hi) & !SCHED), "{tp} enc {g}");
         }
     }

@@ -92,9 +92,9 @@ fn reencode(table: &IsaTable, word: u128, text: &str) -> Result<u128, String> {
 /// on the B300 -- T-23), prints it only. Returns whether the word decoded through `(key, group)` itself: a word whose text elides an operand (`PT`,
 /// `RZ`, `URZ`) may decode through the sibling key that spells the elided form -- same text, same bits.
 /// An encoder refusal that cites a silicon measurement rather than a table gap: "silicon" in the message (BUG-037 /
-/// 008), "SILICON-ILLEGAL on sm_103a" (BUG-077 / 088), BUG-080's "SILENTLY BROKEN on sm_103a" guarded atomics.
+/// 008), "SILICON-ILLEGAL on sm_103a" (BUG-077 / 078 / 088).
 fn silicon_law(e: &str) -> bool {
-    e.to_lowercase().contains("silicon") || (e.contains("SILENTLY BROKEN on sm_") && e.contains("BUG-080"))
+    e.to_lowercase().contains("silicon")
 }
 
 fn check_form(word: u128, vendor: &str, key: &str, group: &str, silicon_ok: bool) -> bool {

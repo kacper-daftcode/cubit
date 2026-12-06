@@ -80,11 +80,15 @@ fn t196_2_guard_does_not_fabricate_dest() {
             let w = ((hi as u128) << 64) | (lo as u128);
             assert_eq!(&dec(&t, &idx, w), want, "{p}: guard/dest separation");
         }
-        // encode must stay fail-closed on sm103a (BUG-080 silicon policy;
-        // sm120 encodes guarded atomics fine) even though decode is exact
+        // Since A88 (2026-12-06 BUG-080 retirement), guarded non-EL ATOMG also
+        // encodes byte-exact on sm103a without guard bits leaking into dest-P.
         if p.ends_with("sm103a.json") {
-            let insn = parse_sass("@P2 ATOMG.E.EXCH.STRONG.GPU PT, RZ, desc[UR8][R10.64], R3", 0).unwrap();
-            assert!(encode_instruction(&insn, &t).is_err(), "{p}: guarded non-EL atomic encode must fail");
+            let want = (0x0c1ef108u128 << 64) | 0x800000030aff29a8u128;
+            assert_eq!(
+                enc(&t, "@P2 ATOMG.E.EXCH.STRONG.GPU PT, RZ, desc[UR8][R10.64], R3"),
+                want,
+                "{p}: guarded non-EL atomic must round-trip payload exact"
+            );
         }
     }
 }

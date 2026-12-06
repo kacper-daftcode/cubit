@@ -128,40 +128,33 @@ fn t454_4_standing() {
 }
 
 /// t454_5: mints -- encode(vendor text) == carrier lo96 (era excluded) +
-/// decode == text. Cells z ghatch=true biora BUG-080 refuse-assert +
-/// hatch CUBIT_DISABLE_ERRATA na sm103a (wzorzec t450_4).
+/// decode == text. Since A88 (2026-12-06 BUG-080 retirement) guarded non-EL
+/// REDG on sm_103a encodes directly without CUBIT_DISABLE_ERRATA.
 #[test]
 fn t454_5_mints() {
     let _test_env_guard = ERRATA_LOCK.lock().unwrap();
-    for (text, leg, w, ghatch) in MINT454 {
+    for (text, leg, w, _ghatch) in MINT454 {
         let t = tab(leg);
         let idx = cached_index(t);
-        let got = if *ghatch {
-            let e = enc(t, text).expect_err("[sm103a] BUG-080 keeper must refuse");
-            assert!(e.to_string().contains("BUG-080"), "guard msg: {e}");
-            std::env::set_var("CUBIT_DISABLE_ERRATA", "1");
-            let r = enc(t, text);
-            std::env::remove_var("CUBIT_DISABLE_ERRATA");
-            r.unwrap_or_else(|e| panic!("[{leg}] hatch mint refuse {text}: {e}"))
-        } else {
-            enc(t, text).unwrap_or_else(|e| panic!("[{leg}] mint refuse {text}: {e}"))
-        };
+        let got = enc(t, text).unwrap_or_else(|e| panic!("[{leg}] mint refuse {text}: {e}"));
         assert_eq!(got & !ERA454, *w & !ERA454, "[{leg}] mint lo96 drift {text}");
         let back = dec(t, idx, got).unwrap_or_else(|| panic!("[{leg}] mint HOLE {text}"));
         assert_eq!(&back, text, "[{leg}] circle drift {text} -> {back}");
     }
 }
 
-/// t454_6: refuse grid -- teksty non-EL guarded na sm103a refuse z
-/// cytowaniem BUG-080 (keeper parity, wzorzec t450_5).
+/// t454_6: guarded non-EL REDG plain-ARURI texts on sm103a now assemble and
+/// round-trip cleanly after A88 (2026-12-06 BUG-080 retirement).
 #[test]
 fn t454_6_refuse_grid() {
     let _test_env_guard = ERRATA_LOCK.lock().unwrap();
     let t = tab("sm103a");
+    let idx = cached_index(t);
     for (text, leg) in REFUSE454 {
         assert_eq!(*leg, "sm103a");
-        let e = enc(t, text).expect_err("[sm103a] BUG-080 keeper must refuse");
-        assert!(e.to_string().contains("BUG-080"), "guard msg: {e}");
+        let w = enc(t, text).unwrap_or_else(|e| panic!("[sm103a] guarded REDG must encode: {text}: {e}"));
+        let back = dec(t, idx, w).unwrap_or_else(|| panic!("[sm103a] decode HOLE {text}"));
+        assert_eq!(&back, text, "[sm103a] circle drift {text} -> {back}");
     }
 }
 

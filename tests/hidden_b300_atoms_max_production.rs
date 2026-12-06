@@ -34,7 +34,7 @@ fn measured_production_and_field_words_roundtrip() {
         let (table, index) = &tables()[index];
         let (mut production, mut guards, mut bytes, mut cross, mut total) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut guarded_encode_refusals = 0usize;
+        let mut guarded_encoded = 0usize;
         for row in rows(fixture) {
             if row["kind"] != "positive" { continue; }
             total += 1;
@@ -59,22 +59,14 @@ fn measured_production_and_field_words_roundtrip() {
             let parsed = cubit::parse_cuasm_line(&format!("[{control}] {text} ;"), 0).unwrap();
             let encoded = cubit::encoder::encode_instruction(&parsed, table);
             if *arch == "sm103a" && text.starts_with('@') {
-                guarded_encode_refusals += 1;
-                let error = match encoded {
-                    Err(error) => error.to_string(),
-                    Ok(value) => panic!(
-                        "{arch} {word:032x}: guarded form unexpectedly assembled {value:032x}: {text}"
-                    ),
-                };
-                assert!(error.contains("BUG-080"), "{arch} {word:032x}: {error}");
-            } else {
-                assert_eq!(encoded.unwrap(), word & !(7u128 << 125));
+                guarded_encoded += 1;
             }
+            assert_eq!(encoded.unwrap(), word & !(7u128 << 125));
         }
         assert_eq!((production, guards, bytes, cross, total),
                    (125, 15, 1784, 1620, 3564), "{arch}: positive census");
-        assert_eq!(guarded_encode_refusals, if *arch == "sm103a" { 1095 } else { 0 },
-                   "{arch}: BUG-080 guarded encode census");
+        assert_eq!(guarded_encoded, if *arch == "sm103a" { 1095 } else { 0 },
+                   "{arch}: guarded encode census (A88)");
         let raw: Value = serde_json::from_slice(&cubit::table::read_table_bytes(
             std::path::Path::new(&format!("tables/{arch}.json"))).unwrap()).unwrap();
         assert_eq!(raw["_meta"]["provenance"]["sources"][SOURCE]["rows"], 1);

@@ -83,8 +83,9 @@
 //!     `measured_guard_d0` or above without the yield flag, which is the
 //!     measured control (and what ptxas writes); the pass never writes it;
 //!   * guard d1 stays class-resolved; `guard_d1_data_floor` gives the data
-//!     consumer class its measured floor (11) instead of the ban, the ISETP
-//!     and atomic classes keep their rules;
+//!     and atomic consumer classes their measured floor (11, yielding 11+2=13
+//!     effective cycles with a no-Y filler per 2026-12-06 B300 512-kernel
+//!     silicon proof) instead of the v2 ban, while ISETP keeps its rule;
 //!   * `pred_producers_op0`: FSETP and ELECT stand next to ISETP in the
 //!     allowlist of predicate producers (they measure ISETP's floors);
 //!   * R17 `floor_alu_imad_d0` / `_d1`: a vector ALU result read by an IMAD
@@ -243,9 +244,11 @@ pub struct StallRules {
     #[serde(default)]
     pub floor_imad_imad_d0: u8,
     /// Class-resolved guard-D1 (`guard_d1_forbid`): the producer floor when
-    /// the guard consumer is of the data class (sm_103a: measured 11 --
-    /// S01..S10 not clean, S11..S15 clean). 0 = the site is a violation, as
-    /// before. The ISETP and atomic consumer classes keep their own rules.
+    /// the guard consumer is of the data or atomic class (sm_103a: measured
+    /// 11 -- S01..S10 not clean, S11..S15 clean; 2026-12-06 B300 512-kernel
+    /// silicon proof confirmed guarded atomics share the same 11+2=13 cycle
+    /// floor). 0 = the site is a violation, as in v2. The ISETP consumer
+    /// class keeps its own rule.
     #[serde(default)]
     pub guard_d1_data_floor: u8,
     /// More predicate producers of the measured allowlist, by base opcode,
@@ -534,9 +537,11 @@ fn guard_pred(ins: &Instruction) -> Option<u8> {
         .and_then(|g| if !g.uniform && g.pred <= 6 { Some(g.pred) } else { None })
 }
 
-/// v1: measured consumer-class of a guard consumer (F-SS4 census-hi):
+/// v1/v3: measured consumer-class of a guard consumer:
 /// ISETP.* consumers are their own physics class (P -> P path), ATOM*/RED*
-/// are the atomic-memory class (guarded forms silicon-gated on sm_103a),
+/// are the atomic-memory class (under v3 `guard_d1_data_floor = 11`, matching
+/// the data class 11+2=13 effective cycles per 2026-12-06 B300 silicon proof;
+/// under legacy v2 rules with `guard_d1_data_floor == 0`, hard violation),
 /// everything else is the generic data class of STALLSUF-1.
 fn guard_consumer_class(ins: &Instruction) -> &'static str {
     let op = ins.opcode_full.as_str();
@@ -1126,6 +1131,26 @@ pub fn run_file(text: &str, plan: &StallFixPlan, rules: &StallRules) -> Result<S
                                                         cannot lower -- eliminate the D1 \
                                                         distance instead."
                                                 }));
+                                            }
+                                            // 2026-12-06 (A88): B300 silicon proof (512
+                                            // kernels / 81.85M thread-runs) confirmed
+                                            // guarded ATOM*/RED* obey the same 13-cycle
+                                            // guard law as data consumers (S11 + no-Y
+                                            // filler = 11+2 = 13 PASS vs 12 FAIL). Under
+                                            // sm_103a v3 (`guard_d1_data_floor > 0`),
+                                            // match the data-class floor; legacy v2 rules
+                                            // (`guard_d1_data_floor == 0`) keep the ban.
+                                            "atomic" if rules.guard_d1_data_floor > 0 => {
+                                                meets(f, rules.guard_d1_data_floor,
+                                                      "R3-guard-d1-data");
+                                                site.action =
+                                                    if prod_stall < rules.guard_d1_data_floor {
+                                                        format!("floor-raise:S{:02}->S{:02}",
+                                                                prod_stall,
+                                                                rules.guard_d1_data_floor)
+                                                    } else {
+                                                        "noop".to_string()
+                                                    };
                                             }
                                             "atomic" => {
                                                 site.action = "violation".to_string();

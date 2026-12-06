@@ -180,13 +180,6 @@ fn t203_4_atomg_probe_encode() {
     for tp in TABS {
         let t = tab(tp);
         for (g, lo, hi) in PROBE_ATOMG {
-            if g.starts_with("@P") && tp.ends_with("sm103a.json") {
-                // BUG-080 erratum lane: guarded non-EL ATOMG encode is refused
-                // (fail-closed by design); decode stays full-fidelity (t203_3).
-                let insn = parse_sass(&format!("{g} ;"), 0).expect("parse");
-                assert!(encode_instruction(&insn, &t).is_err(), "{tp} guard-080 {g}");
-                continue;
-            }
             assert_eq!(enc(&t, g), word(*lo, *hi) & !SCHED, "{tp} ATOMG {g}");
         }
     }

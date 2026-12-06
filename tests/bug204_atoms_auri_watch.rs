@@ -123,9 +123,9 @@ fn t204_4_b72_vendor_inert_decode_parity() {
 #[test]
 fn t204_5_auri_urz_gen_and_encode_byte_exact_sm120() {
     // 0xff = URZ elision retention on the pure-UR form + guarded AURI encode
-    // byte-exact vs the corpus anchor words (sm120 + sm100a; sm103a refuses
-    // guarded ATOMS by BUG-080 policy — pinned separately).
-    for p in [T120, T100] {
+    // byte-exact vs the corpus anchor words across all three tables
+    // (sm103a unblocked by A88, 2026-12-06 BUG-080 retirement).
+    for p in TABS {
         let t = tab(p);
         for (glyph, lo, hi) in &AURI_ANCHORS[..8] {
             let w = enc(&t, glyph).unwrap_or_else(|| panic!("{p} encode HOLE: {glyph}"));
@@ -136,12 +136,21 @@ fn t204_5_auri_urz_gen_and_encode_byte_exact_sm120() {
 
 #[test]
 fn t204_6_guarded_atoms_refusal_stays_closed_on_sm103a() {
-    // BUG-080 policy: guarded non-EL ATOMS on sm103a = silicon-broken; encode
-    // was refusing before this fix and must keep refusing (ata: both ctl and
-    // fix refuse; encode-only behavior, decode untouched).
+    // Since A88 (2026-12-06 BUG-080 retirement), guarded non-EL ATOMS on
+    // sm103a encode byte-exact to the corpus anchors (while @UPn guards stay
+    // refused by A16 predicate-bank mismatch).
     let t = tab(T103);
-    assert!(enc(&t, "@P6 ATOMS.MAX.S32 RZ, [UR6], R0").is_none(), "103a guarded ATOMS must refuse");
-    assert!(enc(&t, "@P0 ATOMS.OR RZ, [UR4], R2").is_none(), "103a guarded ATOMS must refuse");
+    assert_eq!(
+        enc(&t, "@P6 ATOMS.MAX.S32 RZ, [UR6], R0").map(|w| w & M96),
+        Some(word(0x00000000ffff698c, 0x0001e40009000206) & M96),
+        "103a guarded ATOMS.MAX.S32 must encode byte-exact"
+    );
+    assert_eq!(
+        enc(&t, "@P0 ATOMS.OR RZ, [UR4], R2").map(|w| w & M96),
+        Some(word(0x00000002ffff098c, 0x0001e4000b000004) & M96),
+        "103a guarded ATOMS.OR must encode byte-exact"
+    );
+    assert!(enc(&t, "@UP0 ATOMS.OR RZ, [UR4], R2").is_none(), "103a @UP0 ATOMS must stay refused (A16)");
 }
 
 #[test]
