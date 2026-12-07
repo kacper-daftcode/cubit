@@ -38,9 +38,10 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const KEY_PRED: u16 = 256; // == scheduling_pass::PRED_KEY
-pub(crate) const KEY_UNI: u16 = 300; // uniform registers 300..363, uniform predicates 364..370
-pub(crate) const KEY_RES: u16 = 400; // one pseudo-register per resource
-pub(crate) const KEY_BAR: u16 = 500; // the six scoreboards: set by a write / read barrier, used by a wait
+pub(crate) const KEY_UNI: u16 = 300; // uniform registers 300..554 (UR0..UR254)
+pub(crate) const KEY_UPRED: u16 = KEY_UNI + sp::UPRED_KEY; // uniform predicates 556..562 (UP0..UP6)
+pub(crate) const KEY_RES: u16 = 600; // one pseudo-register per resource
+pub(crate) const KEY_BAR: u16 = 700; // the six scoreboards: set by a write / read barrier, used by a wait
 /// Distances are saturated here: no latency of the table is larger.
 pub(crate) const CAP: u8 = 63;
 const MAX_STALL: u8 = 15;
@@ -441,9 +442,11 @@ impl DepLatTable {
             *l
         } else if self.is_mma_class(consumer) {
             self.defaults.mma_input
-        } else if (role == "g" || role == "gc") && matches!(producer, "UISETP" | "UFSETP" | "UPLOP3" | "VOTEU") {
+        } else if (role == "g" || role == "gc") && matches!(producer, "UISETP" | "UFSETP" | "UPLOP3" | "VOTEU" | "ULOP3") {
             self.defaults.uguard.unwrap_or(self.defaults.guard)
-        } else if role == "g" || role == "gc" || (role == "p" && consumer == "LDGSTS") {
+        } else if role == "g" || role == "gc"
+            || (role == "p" && (consumer == "LDGSTS" || (crate::sync_class::enabled() && matches!(consumer, "VOTE" | "VOTEU"))))
+        {
             self.defaults.guard
         } else if role == "p" {
             self.defaults.pred_operand
@@ -568,7 +571,7 @@ impl DepLatTable {
     /// - `UMOV URx, ... -> USHF.R.U32 URx, URx, ...` (in-place `u0+u1`) -> `Some(2)`
     /// - `UMOV URx, ... -> ULOP3.LUT URx, URx, op2, URy, lut, !UPT` (3-source in-place, `URy != URZ`) -> `Some(2)`
     fn uniform_form_latency(&self, pc: &str, cons: &Instruction, key: u16) -> Option<u8> {
-        if !self.uniform_forms || self.arch != "sm_120" || pc != "UMOV" || !(KEY_UNI..KEY_UNI + 64).contains(&key) {
+        if !self.uniform_forms || self.arch != "sm_120" || pc != "UMOV" || !(KEY_UNI..KEY_UPRED).contains(&key) {
             return None;
         }
         let ur = (key - KEY_UNI) as u8;
@@ -647,9 +650,11 @@ impl DepLatTable {
                 role_defaulted = true;
                 if cons_mma {
                     self.defaults.mma_input
-                } else if (role == "g" || role == "gc") && key >= KEY_UNI + 64 {
+                } else if (role == "g" || role == "gc") && key >= KEY_UPRED {
                     self.defaults.uguard.unwrap_or(self.defaults.guard)
-                } else if role == "g" || role == "gc" || (role == "p" && cc == "LDGSTS") {
+                } else if role == "g" || role == "gc"
+                    || (role == "p" && (cc == "LDGSTS" || (crate::sync_class::enabled() && matches!(cc.as_str(), "VOTE" | "VOTEU"))))
+                {
                     self.defaults.guard
                 } else if role == "p" {
                     self.defaults.pred_operand
@@ -830,9 +835,9 @@ fn upper_result_register(prod: &Instruction, key: u16) -> bool {
 fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let is_ctrl = sp::is_control_flow(cons.opcode.as_str());
-    if (KEY_PRED..KEY_UNI).contains(&key) || key >= KEY_UNI + 64 {
+    if (KEY_PRED..KEY_UNI).contains(&key) || key >= KEY_UPRED {
         let uniform = key >= KEY_UNI;
-        let n = if uniform { key - KEY_UNI - 64 } else { key - KEY_PRED } as u8;
+        let n = if uniform { key - KEY_UPRED } else { key - KEY_PRED } as u8;
         if let Some(g) = &cons.guard {
             if g.pred == n && g.uniform == uniform {
                 out.push(if is_ctrl { "gc".into() } else { "g".into() });
@@ -892,21 +897,30 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
                     out.push(if key > bb { format!("a{pos}h") } else { format!("a{pos}") });
                 }
             }
-            Operand::UReg { num, .. } if (KEY_UNI..KEY_UNI + 64).contains(&key) => {
+            Operand::UReg { num, is_zero, .. } if !*is_zero && (KEY_UNI..KEY_UPRED).contains(&key) => {
                 if *num as u16 == key - KEY_UNI || (*num as u16) + 1 == key - KEY_UNI {
                     out.push(format!("u{pos}"));
                 }
             }
             Operand::Addr { ur_reg: Some(u), .. } | Operand::ConstMem { ur_reg: Some(u), .. }
-                if (KEY_UNI..KEY_UNI + 64).contains(&key) =>
+                if *u < 255 && (KEY_UNI..KEY_UPRED).contains(&key) =>
             {
-                if *u as u16 == key - KEY_UNI {
+                let rel = (key - KEY_UNI) as i32 - (*u as i32);
+                if rel == 0 || (rel > 0 && rel <= 6 && matches!(cons.opcode.as_str(), "UTMALDG" | "UTMASTG" | "UBLKCP" | "CCTL" | "UTMACCTL")) {
                     out.push(format!("u{pos}"));
                 }
             }
-            Operand::Desc { ur_idx, .. } if (KEY_UNI..KEY_UNI + 64).contains(&key) => {
-                if *ur_idx as u16 == key - KEY_UNI {
+            Operand::Desc { ur_idx, .. } if *ur_idx < 255 && (KEY_UNI..KEY_UPRED).contains(&key) => {
+                if *ur_idx as u16 == key - KEY_UNI || (*ur_idx as u16) + 1 == key - KEY_UNI {
                     out.push(format!("u{pos}"));
+                }
+            }
+            Operand::Label(s) if (KEY_UNI..KEY_UPRED).contains(&key) => {
+                if let Some((u, is_pair)) = crate::sync_class::desc_label_ur(s) {
+                    let target = key - KEY_UNI;
+                    if u as u16 == target || ((is_pair || (pos == 5 && cons.opcode.starts_with("UTC"))) && (u as u16) + 1 == target) {
+                        out.push(format!("u{pos}"));
+                    }
                 }
             }
             _ => {}
@@ -1011,13 +1025,10 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
             let mut defs: Vec<u16> = dest_regs(ins).into_iter().map(|(u, k)| key_of(u, k)).collect();
             defs.sort_unstable();
             defs.dedup();
-            // PT / RZ / URZ never carry a dependency (`@!UPT UIADD3 URZ, ...` writes nothing)
-            uses.retain(|k| *k != 255 && *k != KEY_PRED + 7);
-            defs.retain(|k| *k != 255 && *k != KEY_PRED + 7);
-            if ins.operands.iter().any(|o| matches!(o, Operand::UReg { is_zero: true, .. })) {
-                defs.retain(|k| *k != KEY_UNI + 63);
-                uses.retain(|k| *k != KEY_UNI + 63);
-            }
+            // PT / UPT / RZ / URZ never carry a dependency (`@!UPT UIADD3 URZ, ...` writes nothing).
+            // On sm_103a UR63 is a real register (URZ is 255 / is_zero=true), never strip KEY_UNI + 63!
+            uses.retain(|k| *k != 255 && *k != KEY_PRED + 7 && *k != KEY_UNI + 255 && *k != KEY_UPRED + 7);
+            defs.retain(|k| *k != 255 && *k != KEY_PRED + 7 && *k != KEY_UNI + 255 && *k != KEY_UPRED + 7);
             let (mut res_uses, mut res_defs) = t.resource_use_def(ins);
             // CUBIT_SYNC_CLASSES: an instruction under `@!PT` never executes (ptxas's pads in
             // front of a run of `LDGSTS`, three `@!PT LDS RZ, [RZ]` at S01): no member of a pipe
@@ -1266,7 +1277,7 @@ pub(crate) fn needs_of(
             }
             let what = if mma {
                 crate::sync_class::Landing::Mma
-            } else if (KEY_PRED..KEY_UNI).contains(&key) || key >= KEY_UNI + 64 {
+            } else if (KEY_PRED..KEY_UNI).contains(&key) || key >= KEY_UPRED {
                 crate::sync_class::Landing::Predicate
             } else {
                 crate::sync_class::Landing::Register
@@ -1693,8 +1704,8 @@ pub fn describe(insns: &[Instruction], v: &Violation) -> String {
         format!("scoreboard {}", v.key - KEY_BAR)
     } else if v.key >= KEY_RES {
         format!("resource {}", v.kind)
-    } else if v.key >= KEY_UNI + 64 {
-        format!("UP{}", v.key - KEY_UNI - 64)
+    } else if v.key >= KEY_UPRED {
+        format!("UP{}", v.key - KEY_UPRED)
     } else if v.key >= KEY_UNI {
         format!("UR{}", v.key - KEY_UNI)
     } else if v.key >= KEY_PRED {
@@ -2255,7 +2266,7 @@ mod tests {
         assert_eq!(t.latency(&wide, &ins("IADD3 R8, PT, PT, R7, 0x1, RZ"), 7), (5, false));
         assert_eq!(t.latency(&ins("R2UR UR4, R6"), &ins("IMAD.U32 R8, R4, 0x3, UR4"), KEY_UNI + 4), (10, false));
         assert_eq!(t.latency(&ins("ISETP.NE.U32.AND P0, PT, R4, RZ, PT"), &ins("@P0 IADD3 R8, PT, PT, R4, 0x1, RZ"), KEY_PRED), (13, false));
-        assert_eq!(t.latency(&ins("UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT"), &ins("@UP0 UIADD3 UR5, UPT, UPT, UR4, 0x1, URZ"), KEY_UNI + 64), (10, false));
+        assert_eq!(t.latency(&ins("UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT"), &ins("@UP0 UIADD3 UR5, UPT, UPT, UR4, 0x1, URZ"), KEY_UPRED), (10, false));
     }
 
     /// Structural soundness invariant: every opcode listed in `"variable_latency"` of a bundled

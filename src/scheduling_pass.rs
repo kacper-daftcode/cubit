@@ -221,6 +221,10 @@ pub const CS2UR_RESULT_LATENCY: u8 = 6;
 /// above the GPR file; before 2026-11-05 they were keyed as `128 + n` in a `u8`, which made every
 /// GPR R128..R254 look like a predicate (no scoreboard, no read barrier — session V's "BUG gpr128").
 pub(crate) const PRED_KEY: u16 = 256;
+/// Key of uniform predicate UP<n> in the `(uniform=true, reg)` register-key space.
+/// On sm_103a real uniform registers extend past UR63 (UR0..UR254; URZ = is_zero / 255),
+/// so uniform predicates sit at 256..262 instead of colliding with UR64..UR70.
+pub(crate) const UPRED_KEY: u16 = 256;
 // Stores latch their source operands (address + data) a few cycles after issue.
 // A following writer of a store source reg (pointer bump / accumulator re-zero)
 // must be held off this long so the store reads the intended values (WAR).
@@ -1037,7 +1041,13 @@ pub(crate) fn insn_needs_write_bar(insn: &Instruction, table: Option<&IsaTable>,
     // tcgen05 UDP-result producers (UTCATOMSWS, LDTM): asynchronous UR/UP/GPR result
     // — unconditionally need a scoreboard write barrier (takes precedence like the
     // long-latency class above; ctrl_class has no opinion for these keys).
-    if is_udp_async_result(op) { return true; }
+    // Note: `UTCATOMSWS.AND URZ, URn` (dealloc) writes nothing and uses a read barrier instead.
+    if is_udp_async_result(op) {
+        if op == "UTCATOMSWS" && dest_regs_plain(insn).is_empty() {
+            return false;
+        }
+        return true;
+    }
     // CUBIT_SCHED2: enforce the learned variable-latency set so the consumer WAITS the
     // write barrier (occupancy-robust) rather than using a fixed stall. Covers the
     // special-register / conversion / bit-count producers (S2UR/B2R/MUFU/F2I/I2F/FLO/POPC)
@@ -1426,7 +1436,7 @@ fn sched2_deficit_lat(op: &str) -> u8 {
         "IADD" => 6,
         // predicate writers (consumed by ALU/branch) — full predicate forward latency
         "ISETP" | "FSETP" | "DSETP" | "HSETP2" | "PLOP3" | "UPLOP3"
-        | "UISETP" | "UFSETP" => LATENCY_PRED,
+        | "UISETP" | "UFSETP" | "ELECT" | "VOTE" | "VOTEU" => LATENCY_PRED,
         // uniform datapath (mode column)
         "UIADD3" | "UIMAD" | "USHF" | "USEL" | "UVIMNMX" | "UPRMT" => 4,
         "UMOV" => 2,
@@ -1476,8 +1486,8 @@ fn sched2_raw_deficit(insns: &[Instruction], st: &SchedulerState, cons: usize, r
         .and_then(|s| s.parse().ok()).unwrap_or(7usize);
     let mut need: usize = 0;
     for (is_u, reg) in src_regs(&insns[cons]) {
-        if reg >= PRED_KEY {
-            // predicate RAW
+        if !is_u && reg >= PRED_KEY {
+            // vector predicate RAW (uniform predicates UP0..UP6 live in st.ureg_defs at UPRED_KEY..263)
             if let Some(pd) = st.pred_defs.get((reg - PRED_KEY) as usize).and_then(|d| d.as_ref()) {
                 let lat = if pd.is_carry {
                     if cons_is_ctrl { LATENCY_CARRY_PRED_BRANCH as usize } else { LATENCY_ALU as usize }
@@ -1637,8 +1647,8 @@ struct PredDef {
 
 struct SchedulerState {
     gpr_defs: [Option<RegDef>; 256],
-    /// 0..63 = uniform registers; 64..70 = uniform predicates UP0..UP6
-    ureg_defs: [Option<RegDef>; 72],
+    /// 0..254 = uniform registers (UR0..UR254); 256..262 = uniform predicates UP0..UP6
+    ureg_defs: [Option<RegDef>; 264],
     pred_defs: [Option<PredDef>; 8],
     barrier_age: [usize; NUM_BARRIERS],
     /// Bitmask: bit i set = barrier i has a *pending consumer* — it has been
@@ -1915,7 +1925,7 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     // `USETMAXREG.TRY_ALLOC` write their predicate -- a result the generic scan does not see.
     if crate::sync_class::enabled() && crate::sync_class::owns_operands(insn) {
         if let Some((u, p)) = crate::sync_class::result_pred(insn) {
-            out.push((u, if u { 64 + p as u16 } else { PRED_KEY + p as u16 }));
+            out.push((u, if u { UPRED_KEY + p as u16 } else { PRED_KEY + p as u16 }));
         }
         return out;
     }
@@ -1976,6 +1986,15 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                         if *num <= 255 - r { out.push((false, *num as u16 + r as u16)); }
                     }
                 }
+                // tcgen05 LDTM.xN (e.g. `LDTM.x8 R4, tmem[UR5]`): writes N consecutive GPRs Rd..Rd+N.
+                if op == "LDTM" {
+                    let w: u16 = insn.opcode_full.split('.').find_map(|seg| {
+                        seg.strip_prefix('x').and_then(|d| d.parse::<u16>().ok())
+                    }).unwrap_or(1);
+                    for r in 1..w {
+                        if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
+                    }
+                }
                 // MMA writes a multi-register accumulator: m16n8 F32 = 4 regs, F16 = 2.
                 // Without this, consumers of D[1..] (e.g. R1..R3) never see the MMA as
                 // the producer and the stall/dep tracking is wrong (stale tensor readout).
@@ -1986,13 +2005,16 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                     }
                 }
             }
-            Operand::UReg { num, .. } => {
+            Operand::UReg { num, is_zero, .. } if !*is_zero && *num < 255 => {
                 out.push((true, *num as u16));
-                // UIMAD.WIDE.* writes a 64-bit uniform result = UR pair
+                // UIMAD.WIDE.* / LDCU.64 / ULDC.64 write a 64-bit uniform result = UR pair
                 // (M3.5 doctrine). Without the +1, a consumer of the hi
                 // half (URd+1) never sees this producer (BUG-108 sibling
                 // of the BUG-101 span hole, uniform domain).
-                if insn.opcode_full.contains("WIDE") && *num < 62 {
+                if (insn.opcode_full.contains("WIDE")
+                    || (crate::sync_class::enabled() && insn.opcode_full.contains(".64")))
+                    && *num < 254
+                {
                     out.push((true, *num as u16 + 1));
                 }
             }
@@ -2008,6 +2030,15 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
             }
         }
     }
+    // ELECT Pd, URd, Pin: operand 0 is the elected lane predicate; operand 1 (if non-zero UR) is URd.
+    if crate::sync_class::enabled() && op == "ELECT" {
+        if let Some(Operand::Pred { num, .. }) = insn.operands.first() {
+            if *num < 7 { out.push((false, PRED_KEY + *num as u16)); }
+        }
+        if let Some(Operand::UReg { num, is_zero, .. }) = insn.operands.get(1) {
+            if !*is_zero && *num < 255 { out.push((true, *num as u16)); }
+        }
+    }
     // UDP async results (see is_udp_async_result): in the predicated form
     // `UTCATOMSWS.* UPk, URr, URn` the op writes BOTH its uniform predicate
     // (operand 0) and its uniform register (operand 1, the bitmap find/set result).
@@ -2016,9 +2047,9 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     // `UTCATOMSWS.* URd, URn` form is already covered by the generic UReg match.)
     if op == "UTCATOMSWS" {
         if let Some(Operand::UPred { num, .. }) = insn.operands.first() {
-            if *num < 7 { out.push((true, 64 + *num as u16)); }
-            if let Some(Operand::UReg { num, .. }) = insn.operands.get(1) {
-                if *num < 255 { out.push((true, *num as u16)); }
+            if *num < 7 { out.push((true, UPRED_KEY + *num as u16)); }
+            if let Some(Operand::UReg { num, is_zero, .. }) = insn.operands.get(1) {
+                if !*is_zero && *num < 255 { out.push((true, *num as u16)); }
             }
         }
     }
@@ -2032,8 +2063,8 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     if op == "R2UR" {
         if let Some(Operand::Pred { num, .. }) = insn.operands.first() {
             if *num < 7 { out.push((false, PRED_KEY + *num as u16)); }
-            if let Some(Operand::UReg { num, .. }) = insn.operands.get(1) {
-                if *num < 63 { out.push((true, *num as u16)); }
+            if let Some(Operand::UReg { num, is_zero, .. }) = insn.operands.get(1) {
+                if !*is_zero && *num < 255 { out.push((true, *num as u16)); }
             }
         }
     }
@@ -2059,22 +2090,62 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
         for idx in 0..2 {
             if let Some(Operand::UPred { num, .. }) = insn.operands.get(idx) {
                 if *num < 7 {
-                    out.push((true, 64 + *num as u16));
+                    let k = (true, UPRED_KEY + *num as u16);
+                    if !out.contains(&k) { out.push(k); }
                 }
             }
         }
     }
-    // Pred outputs for ISETP, LEA, IADD3, etc.
+    // Pred outputs for ISETP, LEA, IADD3, UISETP, UPLOP3, UIADD3, ULEA, VOTE, VOTEU, ULOP3, etc.
     // ISETP: operand 0 = P0 (primary result), operand 1 = PT (secondary)
     // IADD3: operand 1 = carry pred, operand 2 = overflow pred
-    if is_pred_writer(op) || op == "LEA" || is_carry_pred_writer(op) {
-        // Capture pred from operand 0 (ISETP primary result)
+    let sync_on = crate::sync_class::enabled();
+    if is_pred_writer(op) || op == "LEA" || is_carry_pred_writer(op)
+        || (sync_on && (op == "ULEA" || matches!(op, "VOTE" | "VOTEU" | "ULOP3")))
+    {
+        // Capture pred from operand 0 (ISETP / VOTE primary result)
         if let Some(Operand::Pred { num, .. }) = insn.operands.first() {
-            out.push((false, PRED_KEY + *num as u16));
+            if *num < 7 {
+                let k = (false, PRED_KEY + *num as u16);
+                if !out.contains(&k) { out.push(k); }
+            }
         }
-        // Capture pred from operand 1 (ISETP secondary / IADD3 carry)
+        if sync_on {
+            if let Some(Operand::UPred { num, .. }) = insn.operands.first() {
+                if *num < 7 {
+                    let k = (true, UPRED_KEY + *num as u16);
+                    if !out.contains(&k) { out.push(k); }
+                }
+            }
+        }
+        // Capture pred from operand 1 (ISETP / UISETP / UPLOP3 secondary, IADD3 / UIADD3 / ULEA carry,
+        // and 3-op VOTE Rd, Pd, Ps / VOTEU URd, UPd, Ps where operand 0 is a register, not a predicate).
+        let vote_2op = matches!(op, "VOTE" | "VOTEU")
+            && matches!(insn.operands.first(), Some(Operand::Pred { .. } | Operand::UPred { .. }));
         if let Some(Operand::Pred { num, .. }) = insn.operands.get(1) {
-            out.push((false, PRED_KEY + *num as u16));
+            if *num < 7 && !vote_2op && op != "VOTEU" {
+                let k = (false, PRED_KEY + *num as u16);
+                if !out.contains(&k) { out.push(k); }
+            }
+        }
+        if sync_on {
+            if let Some(Operand::UPred { num, .. }) = insn.operands.get(1) {
+                if *num < 7 && !vote_2op {
+                    let k = (true, UPRED_KEY + *num as u16);
+                    if !out.contains(&k) { out.push(k); }
+                }
+            }
+            // In reg-reg-reg ULOP3 (`ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4`), UPd prints last.
+            if op == "ULOP3" && matches!(insn.operands.first(), Some(Operand::UReg { .. }))
+                && matches!(insn.operands.get(2), Some(Operand::UReg { .. }))
+            {
+                if let Some(Operand::UPred { num, .. }) = insn.operands.last() {
+                    if *num < 7 {
+                        let k = (true, UPRED_KEY + *num as u16);
+                        if !out.contains(&k) { out.push(k); }
+                    }
+                }
+            }
         }
     }
     out
@@ -2116,7 +2187,7 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
         out = crate::sync_class::source_regs(insn);
         if let Some(g) = &insn.guard {
             if g.pred < 7 {
-                out.push((g.uniform, if g.uniform { 64 + g.pred as u16 } else { PRED_KEY + g.pred as u16 }));
+                out.push((g.uniform, if g.uniform { UPRED_KEY + g.pred as u16 } else { PRED_KEY + g.pred as u16 }));
             }
         }
         return out;
@@ -2200,33 +2271,75 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                     if *num < 255 { out.push((false, *num as u16 + 1)); }
                 }
             }
-            Operand::UReg { num, .. } if *num < 63 => {
+            Operand::UReg { num, is_zero, .. } if !*is_zero && *num < 255 => {
                 out.push((true, *num as u16));
                 // UIMAD.WIDE reads its 64-bit uniform addend as a UR pair;
                 // the addend is the last non-predicate operand — same
                 // BUG-110 doctrine as the register arm above.
-                if is_wide_src && op_idx > 1 && Some(op_idx) == wide_addend_idx && *num + 1 < 63 {
+                if is_wide_src && op_idx > 1 && Some(op_idx) == wide_addend_idx && *num + 1 < 255 {
                     out.push((true, *num as u16 + 1));
                 }
             }
-            Operand::Pred { num, .. } if *num < 7 => out.push((false, PRED_KEY + *num as u16)),
-            Operand::UPred { num, .. } if *num < 7 => out.push((true, 64 + *num as u16)),
+            Operand::Pred { num, .. } if *num < 7 => {
+                // Skip Pd destination at slot 1 of 3-op `VOTE Rd, Pd, Ps`.
+                let is_vote_pd_dest = crate::sync_class::enabled()
+                    && op == "VOTE"
+                    && op_idx == 1
+                    && matches!(insn.operands.first(), Some(Operand::Reg { .. }));
+                if !is_vote_pd_dest {
+                    out.push((false, PRED_KEY + *num as u16));
+                }
+            }
+            Operand::UPred { num, .. } if *num < 7 => {
+                // Skip trailing UPd on reg-reg-reg ULOP3 (`ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4`),
+                // carry-out destination at operand 1 of ULEA (`ULEA URd, UPd, URa, URb, imm`),
+                // and UPd destination at slot 1 of 3-op `VOTEU URd, UPd, Ps`.
+                let is_ulop3_upd = crate::sync_class::enabled()
+                    && op == "ULOP3"
+                    && op_idx + 1 == insn.operands.len()
+                    && matches!(insn.operands.first(), Some(Operand::UReg { .. }))
+                    && matches!(insn.operands.get(2), Some(Operand::UReg { .. }));
+                let is_ulea_carry_dest = crate::sync_class::enabled() && op == "ULEA" && op_idx == 1;
+                let is_voteu_upd_dest = crate::sync_class::enabled()
+                    && op == "VOTEU"
+                    && op_idx == 1
+                    && matches!(insn.operands.first(), Some(Operand::UReg { .. }));
+                if !is_ulop3_upd && !is_ulea_carry_dest && !is_voteu_upd_dest {
+                    out.push((true, UPRED_KEY + *num as u16));
+                }
+            }
             Operand::Addr { base_reg: Some(r), ur_reg, .. } => {
                 out.push((false, *r as u16));
-                if let Some(u) = ur_reg { out.push((true, *u as u16)); }
+                if let Some(u) = ur_reg {
+                    if *u < 255 { out.push((true, *u as u16)); }
+                }
             }
             Operand::Addr { base_reg: None, ur_reg: Some(u), .. }
-                if matches!(op, "LDL" | "STL") && *u < 63 =>
+                if (matches!(op, "LDL" | "STL") || crate::sync_class::enabled()) && *u < 255 =>
             {
                 out.push((true, *u as u16));
             }
             Operand::Desc { ur_idx, base_reg, .. } => {
-                out.push((true, *ur_idx as u16));
+                if *ur_idx < 255 { out.push((true, *ur_idx as u16)); }
                 if let Some(r) = base_reg { out.push((false, *r as u16)); }
             }
             Operand::ConstMem { base_reg: Some(r), ur_reg, .. } => {
                 out.push((false, *r as u16));
-                if let Some(u) = ur_reg { out.push((true, *u as u16)); }
+                if let Some(u) = ur_reg {
+                    if *u < 255 { out.push((true, *u as u16)); }
+                }
+            }
+            Operand::ConstMem { base_reg: None, ur_reg: Some(u), .. } if crate::sync_class::enabled() => {
+                if *u < 255 { out.push((true, *u as u16)); }
+            }
+            Operand::Label(s) => {
+                // tcgen05/TMA label operands: `tmem[UR5]` on LDTM/STTM, `gdesc[URn]`, `idesc[URn]`, `desc[URn]`
+                if let Some((u, is_pair)) = crate::sync_class::desc_label_ur(s) {
+                    out.push((true, u as u16));
+                    if is_pair && u < 254 {
+                        out.push((true, u as u16 + 1));
+                    }
+                }
             }
             _ => {}
         }
@@ -2239,7 +2352,7 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
         if let Some(first) = insn.operands.first() {
             match first {
                 Operand::Pred { num, .. } if *num < 7 => out.push((false, PRED_KEY + *num as u16)),
-                Operand::UPred { num, .. } if *num < 7 => out.push((true, 64 + *num as u16)),
+                Operand::UPred { num, .. } if *num < 7 => out.push((true, UPRED_KEY + *num as u16)),
                 _ => {}
             }
         }
@@ -2247,7 +2360,7 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     // Guard predicate is a source
     if let Some(g) = &insn.guard {
         if g.pred < 7 {
-            out.push((g.uniform, if g.uniform { 64 + g.pred as u16 } else { PRED_KEY + g.pred as u16 }));
+            out.push((g.uniform, if g.uniform { UPRED_KEY + g.pred as u16 } else { PRED_KEY + g.pred as u16 }));
         }
     }
     out
@@ -2326,7 +2439,7 @@ fn mem_addr_base_regs(insn: &Instruction) -> Vec<(bool, u8)> {
                 if let Some(u) = ur_reg { out.push((true, *u)); }
             }
             Operand::Addr { base_reg: None, ur_reg: Some(u), .. }
-                if matches!(op, "LDL" | "STL") && *u < 63 =>
+                if matches!(op, "LDL" | "STL") && *u < 255 =>
             {
                 out.push((true, *u));
             }
@@ -2360,13 +2473,13 @@ fn compute_addr_feeding(insns: &[Instruction]) -> Vec<bool> {
     let n = insns.len();
     let mut feeds = vec![false; n];
     let mut tg = [false; 256];
-    let mut tu = [false; 64];
+    let mut tu = [false; 256];
     for i in (0..n).rev() {
         let insn = &insns[i];
         let op = insn.opcode.as_str();
         let dests = dest_regs(insn);
         let dest_tainted = dests.iter().any(|(u, r)| {
-            if *u { (*r as usize) < 64 && tu[*r as usize] }
+            if *u { (*r as usize) < 256 && tu[*r as usize] }
             else { (*r as usize) < 256 && tg[*r as usize] }
         });
         if dest_tainted && is_long_latency(op) && !is_store(op) {
@@ -2374,19 +2487,19 @@ fn compute_addr_feeding(insns: &[Instruction]) -> Vec<bool> {
         }
         // Kill: this instruction defines its dests; taint above comes from uses above.
         for (u, r) in &dests {
-            if *u { if (*r as usize) < 64 { tu[*r as usize] = false; } }
+            if *u { if (*r as usize) < 256 { tu[*r as usize] = false; } }
             else if (*r as usize) < 256 { tg[*r as usize] = false; }
         }
         // Propagate: an instruction computing an address-feeding value taints its sources.
         if dest_tainted {
             for (u, r) in src_regs(insn) {
-                if u { if (r as usize) < 64 { tu[r as usize] = true; } }
+                if u { if (r as usize) < 256 { tu[r as usize] = true; } }
                 else if r < PRED_KEY { tg[r as usize] = true; }
             }
         }
         // Seed: the address-base registers of a memory op carry an address.
         for (u, r) in mem_addr_base_regs(insn) {
-            if u { if (r as usize) < 64 { tu[r as usize] = true; } }
+            if u { if (r as usize) < 256 { tu[r as usize] = true; } }
             else if (r as usize) < 256 { tg[r as usize] = true; }
         }
         // Seed: a value stored to SHARED/LOCAL scratch may be re-loaded and used as a
@@ -2396,7 +2509,7 @@ fn compute_addr_feeding(insns: &[Instruction]) -> Vec<bool> {
         // are final outputs — NOT tainted (so the PV dequant loads stay batchable).
         if matches!(op, "STS" | "STSM" | "STL") {
             for (u, r) in src_regs(insn) {
-                if u { if (r as usize) < 64 { tu[r as usize] = true; } }
+                if u { if (r as usize) < 256 { tu[r as usize] = true; } }
                 else if r < PRED_KEY { tg[r as usize] = true; }
             }
         }
@@ -3151,7 +3264,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
                 let dests = dest_regs(&insns[i]);
                 let what = if is_warp_mma(op) {
                     crate::sync_class::Landing::Mma
-                } else if dests.iter().all(|(u, k)| if *u { *k >= 64 } else { *k >= PRED_KEY }) {
+                } else if dests.iter().all(|(u, k)| if *u { *k >= UPRED_KEY } else { *k >= PRED_KEY }) {
                     crate::sync_class::Landing::Predicate
                 } else {
                     crate::sync_class::Landing::Register
@@ -3303,7 +3416,7 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
     // guarded by a predicate that is never rewritten on any path leaving the producer.
     let pred_flow = crate::store_paths::Flow::new(insns);
     let mut gpr_owner: [Option<(usize, Option<u8>, usize)>; 256] = [None; 256];
-    let mut ureg_owner: [Option<(usize, Option<u8>, usize)>; 72] = [None; 72];
+    let mut ureg_owner: [Option<(usize, Option<u8>, usize)>; 264] = [None; 264];
     // BUG-110: a barrier may be armed by a WHOLE BATCH of producers between
     // drains (legal vendor doctrine, BUG-102): the HW scoreboard barrier is a
     // counter, not a last-writer slot, and a wait clears all of its pending
@@ -3367,7 +3480,7 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
         }
         // 2) check sources.
         for (is_u, reg) in src_regs(insn) {
-            if reg >= PRED_KEY { continue; } // predicate — no barrier mechanism
+            if !is_u && reg >= PRED_KEY { continue; } // vector predicate — no barrier mechanism; UP0..UP6 live in ureg_owner[UPRED_KEY..263]
             let owner = if is_u { ureg_owner.get(reg as usize).copied().flatten() }
                         else { gpr_owner[reg as usize] };
             if let Some((pidx, maybe_wb, pclock)) = owner {
@@ -3445,12 +3558,12 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
         // 3) record defs.
         let wb = if insn.ctrl.write_bar < NUM_BARRIERS as u8 { Some(insn.ctrl.write_bar) } else { None };
         for (is_u, reg) in dest_regs(insn) {
-            if reg >= PRED_KEY {
+            if !is_u && reg >= PRED_KEY {
                 // predicate defs for the BUG-062 flag-latency audit: only the
                 // silicon-measured producer classes (ISETP*/PLOP3* family of the
                 // i134 census) register a floor; any other predicate writer makes
                 // the producer unknown (None) so unmeasured classes stay silent.
-                if !is_u && reg < PRED_KEY + 7 {
+                if reg < PRED_KEY + 7 {
                     let op = insn.opcode.as_str();
                     pred_owner[(reg - PRED_KEY) as usize] =
                         if op.starts_with("ISETP") || op.starts_with("PLOP3") {
@@ -3461,7 +3574,7 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
                 }
                 continue;
             }
-            if is_u { if (reg as usize) < 72 { ureg_owner[reg as usize] = Some((i, wb, my_clock)); } }
+            if is_u { if (reg as usize) < 264 { ureg_owner[reg as usize] = Some((i, wb, my_clock)); } }
             else { gpr_owner[reg as usize] = Some((i, wb, my_clock)); }
         }
         if let Some(b) = wb {
@@ -3545,17 +3658,17 @@ pub fn report_hazards_on_paths(insns: &[Instruction]) -> PathHazards {
         return none(walk.len());
     }
     let key = |is_u: bool, reg: u16| -> Option<usize> {
-        if reg >= PRED_KEY {
+        if !is_u && reg >= PRED_KEY {
             None
         } else if is_u {
-            ((reg as usize) < 72).then_some(256 + reg as usize)
+            ((reg as usize) < 264).then_some(256 + reg as usize)
         } else {
             ((reg as usize) < 256).then_some(reg as usize)
         }
     };
     // the pairs: one for every register a scoreboarded producer writes
     let mut pairs: Vec<(usize, usize)> = Vec::new();
-    let mut of_key: Vec<Vec<usize>> = vec![Vec::new(); 256 + 72];
+    let mut of_key: Vec<Vec<usize>> = vec![Vec::new(); 256 + 264];
     let mut of_bar: [Vec<usize>; NUM_BARRIERS] = std::array::from_fn(|_| Vec::new());
     let mut of_word: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, x) in insns.iter().enumerate() {
@@ -3760,7 +3873,7 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
     }
     let key = |is_u: bool, reg: u16| -> Option<usize> {
         if is_u {
-            (reg < 64).then_some(256 + reg as usize)
+            (reg < 255).then_some(256 + reg as usize)
         } else {
             (reg < 255).then_some(reg as usize)
         }
@@ -3770,7 +3883,7 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
     // the pairs: one for every register a word with a read barrier reads; `late_uniform`: the
     // readers whose uniform operands are read late
     let mut pairs: Vec<(usize, usize)> = Vec::new();
-    let mut of_key: Vec<Vec<usize>> = vec![Vec::new(); 256 + 64];
+    let mut of_key: Vec<Vec<usize>> = vec![Vec::new(); 256 + 256];
     let mut of_bar: [Vec<usize>; NUM_BARRIERS] = std::array::from_fn(|_| Vec::new());
     let mut of_word: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut late_uniform = vec![false; n];
@@ -5358,6 +5471,11 @@ fn reallocate_barriers_in(
             if let Some(crate::sync_class::WriteBar::Token(t)) = crate::sync_class::classify(&insns[i]).map(|c| c.write_bar) {
                 writes[i].push(t);
             }
+            // tcgen05 LDTM reads TMEM asynchronously: tag its write barrier with TOKEN_TMEM so a
+            // following SYNCS.ARRIVE does not release TMEM back to the MMA warp while LDTM is live.
+            if insns[i].opcode == "LDTM" {
+                writes[i].push(crate::sync_class::TOKEN_TMEM);
+            }
             for t in crate::sync_class::token_reads(&insns[i]) {
                 if !reads[i].contains(&t) { reads[i].push(t); }
             }
@@ -5396,7 +5514,7 @@ fn reallocate_barriers_in(
     // (the register key of each instruction's guard predicate, for CUBIT_SYNC_CLASSES)
     let guard_key: Vec<Option<u16>> = insns.iter()
         .map(|x| x.guard.as_ref().filter(|g| g.pred < 7)
-            .map(|g| rk(g.uniform, if g.uniform { 64 + g.pred as u16 } else { PRED_KEY + g.pred as u16 })))
+            .map(|g| rk(g.uniform, if g.uniform { UPRED_KEY + g.pred as u16 } else { PRED_KEY + g.pred as u16 })))
         .collect();
 
     let mut uses: Vec<BarUse> = Vec::new();
@@ -6851,11 +6969,25 @@ fn reallocate_barriers_in(
                     }
                 }
                 if !placed {
-                    // No waitable slot between producer and dependent: fall back to a
-                    // producer-side latch stall (occupancy-blind, last resort).
-                    let s = use_.setters.iter().copied().filter(|&s| s < w).max().unwrap_or(earliest_setter);
-                    let latch = if use_.is_rb { 9u8 } else { 6u8 };
-                    insns[s].ctrl.stall = insns[s].ctrl.stall.max(latch);
+                    // On sm_100a/sm_103a, when SYNCS.ARRIVE (in never_waits() by SM120 practice)
+                    // directly follows its barrier setter (e.g. `LDTM.xN ; SYNCS.ARRIVE` or
+                    // `FENCE.VIEW.ASYNC.S ; SYNCS.ARRIVE`), there is no intervening slot to park
+                    // the wait on; ptxas places the wait directly on SYNCS.ARRIVE itself, so
+                    // honour the wait directly on sm_100a/sm_103a while keeping SM120's
+                    // never_waits() practice unchanged.
+                    if sync_on
+                        && table.is_some_and(|t| matches!(t.target_sm(), 100 | 103))
+                        && insns[w].opcode == "SYNCS"
+                        && !insns[w].hand_sched
+                    {
+                        inject_wait[w] |= 1 << b;
+                    } else {
+                        // No waitable slot between producer and dependent: fall back to a
+                        // producer-side latch stall (occupancy-blind, last resort).
+                        let s = use_.setters.iter().copied().filter(|&s| s < w).max().unwrap_or(earliest_setter);
+                        let latch = if use_.is_rb { 9u8 } else { 6u8 };
+                        insns[s].ctrl.stall = insns[s].ctrl.stall.max(latch);
+                    }
                 }
             }
         }
@@ -6913,18 +7045,33 @@ fn reallocate_barriers_in(
             eprintln!("SHARED b={b} {} for={w} on={on} setters={:?}", if uses[u].is_rb { "rb" } else { "wb" }, uses[u].setters);
         }
     }
+    let is_sm10x = table.is_some_and(|t| matches!(t.target_sm(), 100 | 103));
     for j in 0..n {
-        if inject_wait[j] != 0 && !insns[j].hand_sched && can_wait[j] {
+        if inject_wait[j] != 0 && !insns[j].hand_sched && (can_wait[j] || (sync_on && is_sm10x && insns[j].opcode == "SYNCS")) {
             insns[j].ctrl.wait_mask |= inject_wait[j];
         }
     }
     // CUBIT_SYNC_CLASSES: the copy group's scoreboard is 0 -- `LDGDEPBAR` sets it as a write
     // barrier, `UTMACMDFLUSH` as a read barrier, `DEPBAR.LE SB0, n` names it.
     if sync_on {
-        for ins in insns.iter_mut().filter(|x| !x.hand_sched) {
-            match crate::sync_class::classify(ins) {
-                Some(c) if c.write_bar == crate::sync_class::WriteBar::Group => ins.ctrl.write_bar = 0,
-                Some(c) if c.group_read_bar => ins.ctrl.read_bar = 0,
+        for idx in 0..n {
+            if insns[idx].hand_sched { continue; }
+            match crate::sync_class::classify(&insns[idx]) {
+                Some(c) if c.write_bar == crate::sync_class::WriteBar::Group => insns[idx].ctrl.write_bar = 0,
+                Some(c) if c.group_read_bar => {
+                    insns[idx].ctrl.read_bar = 0;
+                    // On sm_103a `UTMACMDFLUSH ; [NOP] ; UTMACCTL.PF` drains the flush barrier
+                    // before the prefetch (ptxas waits on the intervening NOP).
+                    if insns[idx].opcode == "UTMACMDFLUSH" {
+                        let next_pf = ((idx + 1)..n.min(idx + 4)).find(|&k| insns[k].opcode != "NOP");
+                        if let Some(pf) = next_pf.filter(|&k| insns[k].opcode == "UTMACCTL") {
+                            let waiter = if pf > idx + 1 && !insns[pf - 1].hand_sched { pf - 1 } else { pf };
+                            if !insns[waiter].hand_sched {
+                                insns[waiter].ctrl.wait_mask |= 1 << 0;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -7286,8 +7433,8 @@ fn unresolved_edge_class(
                     any_gpr_nonzero = true;
                 }
             }
-            Operand::UReg { num, .. } => {
-                if *num == 63 {
+            Operand::UReg { is_zero, .. } => {
+                if *is_zero {
                     any_zero_reg = true;
                 } else {
                     any_ureg_nonzero = true;
@@ -7373,7 +7520,7 @@ pub fn verify_scoreboard_findings(insns: &[Instruction], table: Option<&IsaTable
         match (uniform, k) {
             (false, k) if k >= PRED_KEY => format!("P{}", k - PRED_KEY),
             (false, k) => format!("R{k}"),
-            (true, k) if k >= 64 => format!("UP{}", k - 64),
+            (true, k) if k >= UPRED_KEY => format!("UP{}", k - UPRED_KEY),
             (true, k) => format!("UR{k}"),
         }
     };
@@ -8287,5 +8434,34 @@ mod bug170_opex1_unit {
             assert!(!opex1_lop3_legalize(op, &mut c), "{op} must be out of scope");
             assert_eq!((c.stall, c.yield_flag), (13, true));
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_class_symmetry_tests {
+    use super::*;
+
+    #[test]
+    fn ulop3_trailing_upred_default_path_symmetry() {
+        assert!(
+            !crate::sync_class::enabled(),
+            "lib unit tests run with CUBIT_SYNC_CLASSES disabled"
+        );
+        let src = ".entry t\n    .param u64 io\n    ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4 ;\n    EXIT ;\n";
+        let insn = crate::sass_file::parse_sass_file_str_strict(src)
+            .unwrap()
+            .kernels[0]
+            .instructions[0]
+            .clone();
+        let defs = dest_regs_plain(&insn);
+        let uses = src_regs_plain(&insn);
+        assert!(
+            !defs.contains(&(true, UPRED_KEY + 4)),
+            "default path must not promote trailing UP4 to dest: {defs:?}"
+        );
+        assert!(
+            uses.contains(&(true, UPRED_KEY + 4)),
+            "default path must keep trailing UP4 in src_regs_plain (symmetric with dest_regs_plain): {uses:?}"
+        );
     }
 }

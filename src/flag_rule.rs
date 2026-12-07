@@ -266,15 +266,15 @@ pub fn kind(insn: &Instruction) -> Kind {
     match insn.opcode.as_str() {
         "NOP" => Kind::Nop,
         "QMMA" | "HMMA" | "IMMA" | "DMMA" | "BMMA" | "OMMA" | "QGMMA" | "HGMMA" | "IGMMA" | "BGMMA"
-        | "UTCMMA" => Kind::Mma,
+        | "UTCMMA" | "UTCQMMA" | "UTCHMMA" | "UTCIMMA" => Kind::Mma,
         "LDS" | "LDG" | "LDC" | "LDCU" | "LDL" | "LDGSTS" | "LD" | "LDGX" | "LDSM" | "LDTM" | "ATOM"
         | "ATOMG" | "ATOMS" | "RED" | "REDG" | "REDS" | "REDUX" | "S2R" | "S2UR" | "TEX" | "TLD" | "TXQ"
-        | "UTMALDG" | "UTMAPF" | "UTCATOMSWS" => Kind::Load,
+        | "UTMALDG" | "UTMAPF" | "UTCATOMSWS" | "UTCCP" | "UBLKCP" => Kind::Load,
         "STS" | "STG" | "ST" | "STL" | "STGX" | "STASYNC" | "CCTL" | "CCTLL" | "CCTLT" | "UTMASTG"
         | "UTMACCTL" => Kind::Store,
         "WARPSYNC" | "BSSY" | "BSYNC" | "ENDCOLLECTIVE" | "SYNCS" | "YIELD" | "MEMBAR" | "ARRIVES"
         | "ERRBAR" | "CGAERRBAR" | "FENCE" | "BAR" | "BARRIER" | "NANOSLEEP" | "SHFL" | "BMOV"
-        | "LDGDEPBAR" | "UTMACMDFLUSH" | "ACQBULK" | "RELBULK" | "BBREAK" => Kind::Sync,
+        | "LDGDEPBAR" | "UTMACMDFLUSH" | "ACQBULK" | "RELBULK" | "BBREAK" | "UTCBAR" => Kind::Sync,
         "BRA" | "BRX" | "BRXU" | "JMP" | "JMX" | "JMXU" | "CALL" | "CAL" | "PRET" | "RET" | "EXIT"
         | "BPT" | "BREAK" | "CONT" | "KILL" | "TRAP" => Kind::Branch,
         _ => Kind::Alu,

@@ -128,7 +128,7 @@ pub fn barrier_reads(insns: &[Instruction], table: Option<&IsaTable>, all: bool)
             x.guard
                 .as_ref()
                 .filter(|g| g.pred < 7)
-                .map(|g| rk((g.uniform, if g.uniform { 64 + g.pred as u16 } else { sp::PRED_KEY + g.pred as u16 })))
+                .map(|g| rk((g.uniform, if g.uniform { sp::UPRED_KEY + g.pred as u16 } else { sp::PRED_KEY + g.pred as u16 })))
         })
         .collect();
     // the scoreboards a word waits: its wait mask, and the one a `DEPBAR` drains (operand 0)

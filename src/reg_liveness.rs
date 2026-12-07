@@ -208,8 +208,8 @@ fn use_operand(o: &Operand, x: &mut RegXfer, width: usize) {
             }
         }
         Operand::UReg { num, is_zero, .. } => {
-            if !is_zero {
-                put(&mut x.uuses, &mut x.spans, *num, width, RegDom::UR, 64, false);
+            if !is_zero && *num < 255 {
+                put(&mut x.uuses, &mut x.spans, *num, width, RegDom::UR, 255, false);
             }
         }
         Operand::Addr {
@@ -224,7 +224,9 @@ fn use_operand(o: &Operand, x: &mut RegXfer, width: usize) {
                 }
             }
             if let Some(u) = ur_reg {
-                put(&mut x.uuses, &mut x.spans, *u, 1, RegDom::UR, 64, false);
+                if *u < 255 {
+                    put(&mut x.uuses, &mut x.spans, *u, 1, RegDom::UR, 255, false);
+                }
             }
         }
         Operand::Desc {
@@ -232,16 +234,18 @@ fn use_operand(o: &Operand, x: &mut RegXfer, width: usize) {
             base_reg,
             ..
         } => {
-            put_ns(
-                &mut x.uuses,
-                &mut x.spans,
-                *ur_idx,
-                1,
-                RegDom::UR,
-                64,
-                false,
-                true, // desc[URx] is the descriptor-table namespace, not an architectural UR
-            );
+            if *ur_idx < 255 {
+                put_ns(
+                    &mut x.uuses,
+                    &mut x.spans,
+                    *ur_idx,
+                    1,
+                    RegDom::UR,
+                    255,
+                    false,
+                    true, // desc[URx] is the descriptor-table namespace, not an architectural UR
+                );
+            }
             if let Some(b) = base_reg {
                 if *b != 255 {
                     // Q1: desc-form base is a single 32-bit offset register;
@@ -260,7 +264,9 @@ fn use_operand(o: &Operand, x: &mut RegXfer, width: usize) {
                 }
             }
             if let Some(u) = ur_reg {
-                put(&mut x.uuses, &mut x.spans, *u, 1, RegDom::UR, 64, false);
+                if *u < 255 {
+                    put(&mut x.uuses, &mut x.spans, *u, 1, RegDom::UR, 255, false);
+                }
             }
         }
         _ => {}
@@ -273,8 +279,8 @@ fn def_operand0(insn: &Instruction, x: &mut RegXfer, w: usize) {
         Some(Operand::Reg { num, .. }) if *num != 255 => {
             put(&mut x.rdefs, &mut x.spans, *num, w, RegDom::R, 255, true)
         }
-        Some(Operand::UReg { num, is_zero, .. }) if !is_zero => {
-            put(&mut x.udefs, &mut x.spans, *num, w, RegDom::UR, 64, true)
+        Some(Operand::UReg { num, is_zero, .. }) if !is_zero && *num < 255 => {
+            put(&mut x.udefs, &mut x.spans, *num, w, RegDom::UR, 255, true)
         }
         _ => {}
     }
@@ -383,8 +389,8 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                     Some(Operand::Reg { num, .. }) if *num != 255 => {
                         put(&mut x.ruses, &mut x.spans, *num, 2, RegDom::R, 255, false);
                     }
-                    Some(Operand::UReg { num, is_zero, .. }) if !is_zero => {
-                        put(&mut x.uuses, &mut x.spans, *num, 2, RegDom::UR, 64, false);
+                    Some(Operand::UReg { num, is_zero, .. }) if !is_zero && *num < 255 => {
+                        put(&mut x.uuses, &mut x.spans, *num, 2, RegDom::UR, 255, false);
                     }
                     _ => {}
                 }
@@ -565,8 +571,8 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
             for o in &insn.operands {
                 match o {
                     Operand::UReg { num, is_zero, .. } if !ureg_dst_seen => {
-                        if !is_zero {
-                            put(&mut x.udefs, &mut x.spans, *num, 1, RegDom::UR, 64, true);
+                        if !is_zero && *num < 255 {
+                            put(&mut x.udefs, &mut x.spans, *num, 1, RegDom::UR, 255, true);
                         }
                         ureg_dst_seen = true;
                     }
@@ -595,8 +601,8 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                         }
                     }
                     Operand::UReg { num, is_zero, .. } if Some(i) == slot => {
-                        if !is_zero {
-                            put(&mut x.udefs, &mut x.spans, *num, 1, RegDom::UR, 64, true);
+                        if !is_zero && *num < 255 {
+                            put(&mut x.udefs, &mut x.spans, *num, 1, RegDom::UR, 255, true);
                         }
                     }
                     _ => use_operand(o, &mut x, 1),
@@ -656,7 +662,7 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                     }
                     Operand::UReg { num, is_zero, .. } if !is_zero => {
                         let set = if is_dest { &mut x.udefs } else { &mut x.uuses };
-                        put_aligned(set, &mut x.spans, *num, 4, RegDom::UR, 64, is_dest, align);
+                        put_aligned(set, &mut x.spans, *num, 4, RegDom::UR, 255, is_dest, align);
                     }
                     _ => use_operand(o, &mut x, 1),
                 }

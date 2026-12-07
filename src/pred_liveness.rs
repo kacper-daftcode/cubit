@@ -188,23 +188,49 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             true
         }
         "VOTE" => {
-            // VOTE.ANY/ALL/EQ Pd, Ps(, ...): first predicate operand is the
-            // warp-aggregate DEF, remaining predicate operands are
-            // vote-source USEs (negation does not change the read; PT drops
-            // out via pred_num_at). BUG-072 / sm120 REQ-063 (i139/i140):
-            // hopb divstep loop-exit `VOTE.ALL P1, !P0` previously stood
-            // outside every family -> known=false -> sched fail-closed.
-            if p.first() == Some(&0) {
-                def_at(&mut x, 0);
+            // VOTE.ANY/ALL/EQ Pd, Ps(, ...) (or Rd, Pd, Ps in Strict mode):
+            // first predicate destination is the warp-aggregate DEF, remaining
+            // predicate operands are vote-source USEs (negation does not change
+            // the read; PT drops out via pred_num_at).
+            let dst_slot = if p.first() == Some(&0) {
+                Some(0)
+            } else if mode == XferMode::Strict
+                && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
+                && p.first() == Some(&1)
+            {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(ds) = dst_slot {
+                def_at(&mut x, ds);
             }
-            for &idx in p.iter().skip(if p.first() == Some(&0) { 1 } else { 0 }) {
+            for &idx in p.iter().skip(if dst_slot.is_some() { 1 } else { 0 }) {
                 use_at(&mut x, idx);
             }
             true
         }
         "VOTEU" => {
+            // VOTEU.{ANY,ALL,EQ} UPd, Ps (or URd, UPd, Ps): in Strict mode, vector
+            // predicate operands (Ps) are ALWAYS vote-source USEs, never DEFs; Compat
+            // preserves legacy predcheck.py behavior.
             for &idx in p {
-                def_at(&mut x, idx);
+                if mode == XferMode::Strict {
+                    use_at(&mut x, idx);
+                } else {
+                    def_at(&mut x, idx);
+                }
+            }
+            true
+        }
+        "ELECT" => {
+            // ELECT Pd, URd, Pin: operand 0 is the elected lane predicate DEF;
+            // remaining predicate operands (Pin) are USEs.
+            if p.first() == Some(&0) {
+                def_at(&mut x, 0);
+            }
+            for &idx in p.iter().skip(if p.first() == Some(&0) { 1 } else { 0 }) {
+                use_at(&mut x, idx);
             }
             true
         }
@@ -236,6 +262,37 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
         "SEL" | "FSEL" | "DSEL" if mode == XferMode::Strict => {
             if let Some(&last) = p.last() {
                 use_at(&mut x, last);
+            }
+            true
+        }
+        "LEA" if mode == XferMode::Strict => {
+            // LEA Rd, Pout, Ra, Rb, imm (carry-out at slot 1); LEA.HI.X Rd, ..., Pin (carry-in at last slot).
+            if matches!(insn.operands.get(1), Some(Operand::Pred { .. })) {
+                def_at(&mut x, 1);
+            }
+            if is_x {
+                if let Some(&last) = p.last() {
+                    if last != 1 {
+                        use_at(&mut x, last);
+                    }
+                }
+            }
+            true
+        }
+        "ULEA" if mode == XferMode::Strict => {
+            if matches!(insn.operands.get(1), Some(Operand::UPred { .. })) {
+                if let Some(n) = pred_num_at(insn, 1, true) {
+                    x.udefs.insert(n);
+                }
+            }
+            if is_x {
+                if let Some(&last) = has_up.last() {
+                    if last != 1 {
+                        if let Some(n) = pred_num_at(insn, last, true) {
+                            x.uuses.insert(n);
+                        }
+                    }
+                }
             }
             true
         }
@@ -305,22 +362,43 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             }
             true
         }
-        "ULOP3" => {
-            if mode == XferMode::Strict {
-            if !has_up.is_empty() && has_up[0] == 0 {
-                if let Some(n) = pred_num_at(insn, 0, true) {
-                    x.udefs.insert(n);
-                }
-                for &idx in &has_up[1..] {
-                    if let Some(n) = pred_num_at(insn, idx, true) {
+        "UPLOP3" => {
+            for (ord, &idx) in has_up.iter().enumerate() {
+                if mode != XferMode::Strict { break; }
+                if let Some(n) = pred_num_at(insn, idx, true) {
+                    if ord < 2 {
+                        x.udefs.insert(n);
+                    } else if ord < 5 {
                         x.uuses.insert(n);
                     }
                 }
-            } else if let Some(&last) = has_up.last() {
-                if let Some(n) = pred_num_at(insn, last, true) {
-                    x.uuses.insert(n);
-                }
             }
+            true
+        }
+        "ULOP3" => {
+            if mode == XferMode::Strict {
+                if !has_up.is_empty() && has_up[0] == 0 {
+                    if let Some(n) = pred_num_at(insn, 0, true) {
+                        x.udefs.insert(n);
+                    }
+                    for &idx in &has_up[1..] {
+                        if let Some(n) = pred_num_at(insn, idx, true) {
+                            x.uuses.insert(n);
+                        }
+                    }
+                } else if let Some(&last) = has_up.last() {
+                    if let Some(n) = pred_num_at(insn, last, true) {
+                        // In ULOP3_UR_UR_UR_UR_II_UP (0x292, reg-reg-reg form, e.g.
+                        // `ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4`), bits[81..84]
+                        // at the trailing UP operand are the destination UPd, NOT an input!
+                        let is_reg3_upd = matches!(insn.operands.get(2), Some(Operand::UReg { .. }));
+                        if is_reg3_upd {
+                            x.udefs.insert(n);
+                        } else {
+                            x.uuses.insert(n);
+                        }
+                    }
+                }
             }
             true
         }
