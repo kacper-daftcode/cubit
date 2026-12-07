@@ -730,7 +730,7 @@ fn fp32x2_sched_reg_xfer(ins: &Instruction) -> Option<reg_liveness::RegXfer> {
     let is_scalar_tok = |idx: usize| -> bool {
         raw_ops.get(idx).is_some_and(|tok| {
             let parts: Vec<&str> = tok.split('.').collect();
-            parts.iter().any(|&p| p == "F32") && !parts.iter().any(|&p| p == "F32x2")
+            parts.contains(&"F32") && !parts.contains(&"F32x2")
         })
     };
     for (idx, op) in ins.operands.iter().enumerate().skip(1) {
