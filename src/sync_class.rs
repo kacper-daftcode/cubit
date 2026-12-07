@@ -192,9 +192,9 @@ pub fn classify(insn: &Instruction) -> Option<SyncClass> {
         "UTMALDG" => SyncClass::new("tensor-map load", 12, false).late().waits(&[TOKEN_FENCE]),
         "UTMASTG" => SyncClass::new("tensor-map store", 1, true).late().waits(&[TOKEN_FENCE]),
         "UTMACCTL" => SyncClass::new("tma cache control", 1, true).late().waits(&[TOKEN_CCTL]),
-        "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA" => SyncClass::new("tcgen05 mma", 1, true).late(),
-        "UTCCP" => SyncClass::new("tcgen05 smem->tmem copy", 1, true).late(),
-        "UTCBAR" => SyncClass::new("tcgen05 mbarrier arrive", 1, true).late(),
+        "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA" => SyncClass::new("tcgen05 mma", 1, true).late().waits(&[TOKEN_FENCE]),
+        "UTCCP" => SyncClass::new("tcgen05 smem->tmem copy", 1, true).late().waits(&[TOKEN_FENCE]),
+        "UTCBAR" => SyncClass::new("tcgen05 mbarrier arrive", 1, true).late().waits(&[TOKEN_FENCE]),
         "UTCATOMSWS" if matches!(insn.operands.first(), Some(Operand::UReg { is_zero: true, .. })) => {
             // `UTCATOMSWS.AND URZ, URn`: deallocates TMEM without returning a result; reads URn late.
             SyncClass::new("tcgen05 tmem dealloc", 1, true).late()

@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-07 (B300 `sm_103a`: `TOKEN_FENCE` wait on `tcgen05` async-proxy ops under `CUBIT_WAIT_POLICY=1`, A94)
+
+- **Add `.waits(&[TOKEN_FENCE])` to `UTCQMMA` / `UTCHMMA` / `UTCIMMA` / `UTCMMA`, `UTCCP`, and `UTCBAR` in `src/sync_class.rs`** (`src/sync_class.rs`, `tests/sm103a_tcgen05_tma_sched.rs`, `docs/KNOWN_ISSUES.md` A94):
+  matches `UTMALDG` / `UTMASTG` / `UBLKCP` so `FENCE.VIEW.ASYNC.S` write barriers are always waited on or before `tcgen05` async-proxy operations under `CUBIT_SYNC_CLASSES=1 CUBIT_WAIT_POLICY=1` (previously `FENCE.VIEW.ASYNC.S` received a dedicated scoreboard `Wk` under `CUBIT_WAIT_POLICY=1` that `UTCHMMA` / `UTCCP` / `UTCBAR` never waited, causing silent SMEM read corruption of `2.08M–3.18M` bits on fused `sm_103a` `tcgen05` kernels). Zero changes to SM120, `tables/dep_latency_sm120.json`, or the default assembly path.
+
 ## Unreleased — 2026-12-07 (B300 `sm_103a`: `R2UR` / uniform-ALU -> `tcgen05` & TMA/bulk-copy latency cells `675 -> 724`, A93)
 
 - **Add `49` sorted `R2UR` / uniform-ALU -> `tcgen05` & TMA/bulk-copy latency cells (`25` silicon-measured + `24` conservative sibling cells; `675 -> 724` cells) to `tables/dep_latency_sm103a.json`** (`tables/dep_latency_sm103a.json`, `tests/sm103a_tcgen05_tma_sched.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A93):

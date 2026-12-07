@@ -1,7 +1,9 @@
 //! End-to-end regression tests for Blackwell `sm_103a` `tcgen05` / TMA operand, `UR64..UR254` /
 //! `UPRED_KEY=256`, predicate (`ELECT`/`UPLOP3`/`ULOP3`/`ULEA`/`VOTE`/`VOTEU`/`UFSETP`),
-//! `LDTM.xN` / `TOKEN_TMEM` / `TOKEN_CCTL` / `UTMACMDFLUSH` / `FENCE<->BAR` scheduling (A92), and
-//! `R2UR` / uniform-ALU -> `tcgen05` & TMA/bulk-copy silicon latency floors (A93).
+//! `LDTM.xN` / `TOKEN_TMEM` / `TOKEN_CCTL` / `UTMACMDFLUSH` / `FENCE<->BAR` scheduling (A92),
+//! `R2UR` / uniform-ALU -> `tcgen05` & TMA/bulk-copy silicon latency floors (A93), and
+//! `TOKEN_FENCE` waits on `tcgen05` async-proxy ops (`UTCQMMA`/`UTCHMMA`/`UTCIMMA`/`UTCMMA`/
+//! `UTCCP`/`UTCBAR`) under `CUBIT_WAIT_POLICY=1` (A94).
 
 use cubit::pred_liveness::{pred_xfer, XferMode};
 use cubit::sync_class::{classify, scheduler_xfer, source_regs, token_reads, WriteBar};
@@ -538,5 +540,112 @@ fn sm103a_r2ur_and_uiadd3_to_tcgen05_and_tma_floors_and_no_yield() {
     assert!(
         log_b2.contains("DEP_VERIFY 1 below a table cell"),
         "DEP_VERIFY must catch UIADD3->UTCQMMA u0 lowered to S07 as below a table cell:\n{log_b2}"
+    );
+}
+
+#[test]
+fn sm103a_utc_ops_wait_token_fence_under_wait_policy_1() {
+    let _guard = SYNC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("CUBIT_SYNC_CLASSES", "1");
+
+    let mut failures: Vec<String> = Vec::new();
+
+    // 1. Unit check: UTCHMMA, UTCQMMA, UTCIMMA, UTCMMA, UTCCP, and UTCBAR all wait TOKEN_FENCE.
+    for op in [
+        "UTCHMMA gdesc[UR14], gdesc[UR12], tmem[UR6], tmem[UR4], idesc[UR5], !UPT",
+        "UTCQMMA gdesc[UR14], gdesc[UR12], tmem[UR6], tmem[UR4], idesc[UR5], !UPT",
+        "UTCIMMA gdesc[UR14], gdesc[UR12], tmem[UR6], tmem[UR4], idesc[UR5], !UPT",
+        "UTCMMA gdesc[UR14], gdesc[UR12], tmem[UR6], tmem[UR4], idesc[UR5], !UPT",
+        "UTCCP.T.S tmem[UR6], gdesc[UR10]",
+        "UTCBAR [UR8], URZ",
+    ] {
+        let cls = classify(&parse_one(op)).expect(op);
+        if !cls.waits.contains(&cubit::sync_class::TOKEN_FENCE) {
+            failures.push(format!("{op} must wait TOKEN_FENCE: {cls:?}"));
+        }
+    }
+
+    // 2. End-to-end check under CUBIT_WAIT_POLICY=1: FENCE.VIEW.ASYNC.S write barrier MUST be
+    //    waited on or before UTCHMMA, UTCCP, and UTCBAR.
+    let env_wp1 = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm103a"),
+        ("CUBIT_WAIT_POLICY", "1"),
+        ("CUBIT_DEP_VERIFY", "1"),
+    ];
+    for (tag, consumer_op, consumer_needle) in [
+        (
+            "utchmma",
+            "UTCHMMA gdesc[UR14], gdesc[UR12], tmem[UR6], tmem[UR4], idesc[UR5], !UPT",
+            "UTCHMMA",
+        ),
+        ("utccp", "UTCCP.T.S tmem[UR6], gdesc[UR10]", "UTCCP"),
+        ("utcbar", "UTCBAR [UR8], URZ", "UTCBAR"),
+    ] {
+        let kernel = format!(
+            "\
+.entry sm103a_fence_before_{tag}_wp1
+    .reg R0-R15
+    .param ptr out
+    UMOV UR4, 0x0 ;
+    UMOV UR5, 0x0 ;
+    UMOV UR6, 0x0 ;
+    UMOV UR8, 0x0 ;
+    UMOV UR10, 0x0 ;
+    UMOV UR11, 0x0 ;
+    UMOV UR12, 0x0 ;
+    UMOV UR13, 0x0 ;
+    UMOV UR14, 0x0 ;
+    UMOV UR15, 0x0 ;
+    STS.128 [R2+0x200], R4 ;
+    MEMBAR.ALL.CTA ;
+    FENCE.VIEW.ASYNC.S ;
+    NOP ;
+    {consumer_op} ;
+    BAR.SYNC.DEFER_BLOCKING 0x1, 0x400 ;
+    EXIT ;
+.endentry
+"
+        );
+        let (ok, fz, log) = run_asm_sm103a(&kernel, &env_wp1);
+        assert!(ok, "FENCE->{consumer_needle} wp1 assembly failed:\n{log}");
+        let insns: Vec<&str> = fz.lines().map(str::trim).filter(|l| l.starts_with('[')).collect();
+        let fi = insns
+            .iter()
+            .position(|l| l.contains("FENCE.VIEW.ASYNC.S"))
+            .expect("FENCE line");
+        let ui = insns
+            .iter()
+            .position(|l| l.contains(consumer_needle))
+            .expect("consumer line");
+        let wb = insns[fi]
+            .split(':')
+            .nth(2)
+            .and_then(|s| s.strip_prefix('W'))
+            .and_then(|s| s.chars().next())
+            .unwrap_or('-');
+        if !wb.is_ascii_digit() {
+            failures.push(format!(
+                "FENCE.VIEW.ASYNC.S must arm a write barrier before {consumer_needle}:\n{fz}"
+            ));
+        } else {
+            let waited = (fi + 1..=ui).any(|k| {
+                let bfield = insns[k].split(':').next().unwrap_or("");
+                bfield.starts_with("[B") && bfield.contains(wb)
+            });
+            if !waited {
+                failures.push(format!(
+                    "FENCE.VIEW.ASYNC.S write barrier W{wb} must be waited on or before {consumer_needle} under CUBIT_WAIT_POLICY=1:\n{fz}"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "TOKEN_FENCE wait assertions failed ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
     );
 }
