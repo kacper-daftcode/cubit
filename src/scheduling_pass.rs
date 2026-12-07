@@ -2135,17 +2135,6 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                     if !out.contains(&k) { out.push(k); }
                 }
             }
-            // In reg-reg-reg ULOP3 (`ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4`), UPd prints last.
-            if op == "ULOP3" && matches!(insn.operands.first(), Some(Operand::UReg { .. }))
-                && matches!(insn.operands.get(2), Some(Operand::UReg { .. }))
-            {
-                if let Some(Operand::UPred { num, .. }) = insn.operands.last() {
-                    if *num < 7 {
-                        let k = (true, UPRED_KEY + *num as u16);
-                        if !out.contains(&k) { out.push(k); }
-                    }
-                }
-            }
         }
     }
     out
@@ -2291,20 +2280,16 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                 }
             }
             Operand::UPred { num, .. } if *num < 7 => {
-                // Skip trailing UPd on reg-reg-reg ULOP3 (`ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4`),
-                // carry-out destination at operand 1 of ULEA (`ULEA URd, UPd, URa, URb, imm`),
+                // Skip carry-out destination at operand 1 of ULEA (`ULEA URd, UPd, URa, URb, imm`)
                 // and UPd destination at slot 1 of 3-op `VOTEU URd, UPd, Ps`.
-                let is_ulop3_upd = crate::sync_class::enabled()
-                    && op == "ULOP3"
-                    && op_idx + 1 == insn.operands.len()
-                    && matches!(insn.operands.first(), Some(Operand::UReg { .. }))
-                    && matches!(insn.operands.get(2), Some(Operand::UReg { .. }));
+                // Canonical ULOP3 puts UPd at operand 0 (skipped by `start >= 1`) and trailing
+                // UPin at [90:87] is always a source across all four Blackwell targets (BUG-045).
                 let is_ulea_carry_dest = crate::sync_class::enabled() && op == "ULEA" && op_idx == 1;
                 let is_voteu_upd_dest = crate::sync_class::enabled()
                     && op == "VOTEU"
                     && op_idx == 1
                     && matches!(insn.operands.first(), Some(Operand::UReg { .. }));
-                if !is_ulop3_upd && !is_ulea_carry_dest && !is_voteu_upd_dest {
+                if !is_ulea_carry_dest && !is_voteu_upd_dest {
                     out.push((true, UPRED_KEY + *num as u16));
                 }
             }
@@ -8447,7 +8432,10 @@ mod sync_class_symmetry_tests {
             !crate::sync_class::enabled(),
             "lib unit tests run with CUBIT_SYNC_CLASSES disabled"
         );
-        let src = ".entry t\n    .param u64 io\n    ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4 ;\n    EXIT ;\n";
+        // Under canonical BUG-045 ULOP3 encoding across all four Blackwell targets,
+        // trailing UP on ULOP3_UR_UR_UR_UR_II_UP is always a source (UPin at [90:87]),
+        // never a destination, on both the default path and CUBIT_SYNC_CLASSES=1.
+        let src = ".entry t\n    .param u64 io\n    ULOP3.LUT UR6, UR10, UR6, UR7, 0xb8, UP4 ;\n    EXIT ;\n";
         let insn = crate::sass_file::parse_sass_file_str_strict(src)
             .unwrap()
             .kernels[0]
@@ -8457,11 +8445,11 @@ mod sync_class_symmetry_tests {
         let uses = src_regs_plain(&insn);
         assert!(
             !defs.contains(&(true, UPRED_KEY + 4)),
-            "default path must not promote trailing UP4 to dest: {defs:?}"
+            "trailing UP4 is UPin (source), never a dest: {defs:?}"
         );
         assert!(
             uses.contains(&(true, UPRED_KEY + 4)),
-            "default path must keep trailing UP4 in src_regs_plain (symmetric with dest_regs_plain): {uses:?}"
+            "trailing UP4 must stay in src_regs_plain: {uses:?}"
         );
     }
 }

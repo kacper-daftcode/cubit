@@ -1347,14 +1347,17 @@ mod tests {
         let px = crate::pred_liveness::pred_xfer(&ulea, crate::pred_liveness::XferMode::Strict);
         assert!(px.known && px.udefs.contains(&1), "ULEA UP1 carry def must be tracked: {px:?}");
 
-        // 2. ELECT, UPLOP3, reg-reg-reg ULOP3 trailing UPd, and VOTEU source P / dest UP.
+        // 2. ELECT, UPLOP3, canonical BUG-045 ULOP3 (slot-0 UPd vs trailing UPin), and VOTEU.
         let (d, _) = certified_xfer(&first("    ELECT P0, URZ, PT ;\n")).unwrap();
         assert_eq!(d, vec![(false, P)], "ELECT must define P0");
         let (d, u) = certified_xfer(&first("    UPLOP3.LUT UP5, UPT, UPT, UPT, UP2, 0x80, 0x8 ;\n")).unwrap();
         assert_eq!((d, u), (vec![(true, UP + 5)], vec![(true, UP + 2)]));
-        let (d, u) = certified_xfer(&first("    ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4 ;\n")).unwrap();
-        assert!(d.contains(&(true, UP + 4)), "reg-reg-reg ULOP3 trailing !UP4 must be UPd: {d:?}");
+        let (d, u) = certified_xfer(&first("    ULOP3.LUT UP4, URZ, UR9, UR66, URZ, 0xc0, !UPT ;\n")).unwrap();
+        assert!(d.contains(&(true, UP + 4)), "canonical ULOP3 slot-0 UP4 must be UPd: {d:?}");
         assert!(u.contains(&(true, 9)) && u.contains(&(true, 66)) && !u.contains(&(true, UP + 4)), "{u:?}");
+        let (d, u) = certified_xfer(&first("    ULOP3.LUT UR6, UR10, UR6, UR7, 0xb8, UP4 ;\n")).unwrap();
+        assert!(d.contains(&(true, 6)) && !d.contains(&(true, UP + 4)), "trailing UP4 is UPin, not UPd: {d:?}");
+        assert!(u.contains(&(true, UP + 4)) && u.contains(&(true, 10)) && u.contains(&(true, 7)), "{u:?}");
         let (d, u) = certified_xfer(&first("    VOTEU.ALL UP0, P2 ;\n")).unwrap();
         assert_eq!(d, vec![(true, UP)], "VOTEU must define UP0");
         assert_eq!(u, vec![(false, P + 2)], "VOTEU must read P2, not define it");

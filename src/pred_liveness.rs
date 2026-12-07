@@ -386,15 +386,11 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
                             x.uuses.insert(n);
                         }
                     }
-                } else if let Some(&last) = has_up.last() {
-                    if let Some(n) = pred_num_at(insn, last, true) {
-                        // In ULOP3_UR_UR_UR_UR_II_UP (0x292, reg-reg-reg form, e.g.
-                        // `ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4`), bits[81..84]
-                        // at the trailing UP operand are the destination UPd, NOT an input!
-                        let is_reg3_upd = matches!(insn.operands.get(2), Some(Operand::UReg { .. }));
-                        if is_reg3_upd {
-                            x.udefs.insert(n);
-                        } else {
+                } else {
+                    // Canonical BUG-045 layout across all four Blackwell targets: without a
+                    // leading UPd at operand 0, trailing UP at [90:87] is always source UPin.
+                    for &idx in &has_up {
+                        if let Some(n) = pred_num_at(insn, idx, true) {
                             x.uuses.insert(n);
                         }
                     }

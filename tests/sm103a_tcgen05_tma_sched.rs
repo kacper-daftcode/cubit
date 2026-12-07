@@ -127,15 +127,18 @@ fn sm103a_high_ur_and_upred_key_256_never_collide_including_ufsetp_and_voteu() {
     assert!(d.contains(&(true, 64)) && d.contains(&(true, UP + 3)), "VOTEU 3-op must def UR64 and UP3: {d:?}");
     assert!(u.contains(&(false, P + 5)) && !u.contains(&(true, UP + 3)), "VOTEU 3-op must use P5, not UP3: {u:?}");
 
-    // 4. ELECT, UPLOP3, and reg-reg-reg ULOP3 trailing !UPd.
+    // 4. ELECT, UPLOP3, and canonical BUG-045 ULOP3 (slot-0 UPd vs trailing UPin).
     let (d, _) = scheduler_xfer(&parse_one("ELECT P0, UR10, PT"));
     assert!(d.contains(&(false, P)) && d.contains(&(true, 10)), "ELECT must def P0 and UR10: {d:?}");
     let (d, u) = scheduler_xfer(&parse_one("UPLOP3.LUT UP5, UPT, UPT, UPT, UP2, 0x80, 0x8"));
     assert_eq!(d, vec![(true, UP + 5)]);
     assert_eq!(u, vec![(true, UP + 2)]);
-    let (d, u) = scheduler_xfer(&parse_one("ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4"));
-    assert!(d.contains(&(true, UP + 4)), "reg3 ULOP3 trailing !UP4 must be UPd: {d:?}");
+    let (d, u) = scheduler_xfer(&parse_one("ULOP3.LUT UP4, URZ, UR9, UR66, URZ, 0xc0, !UPT"));
+    assert!(d.contains(&(true, UP + 4)), "canonical ULOP3 slot-0 UP4 must be UPd: {d:?}");
     assert!(u.contains(&(true, 9)) && u.contains(&(true, 66)) && !u.contains(&(true, UP + 4)), "{u:?}");
+    let (d, u) = scheduler_xfer(&parse_one("ULOP3.LUT UR6, UR10, UR6, UR7, 0xb8, UP4"));
+    assert!(d.contains(&(true, 6)) && !d.contains(&(true, UP + 4)), "trailing UP4 must be UPin, not UPd: {d:?}");
+    assert!(u.contains(&(true, UP + 4)) && u.contains(&(true, 10)) && u.contains(&(true, 7)), "{u:?}");
 }
 
 #[test]
@@ -392,18 +395,20 @@ fn sm103a_ublkcp_all_directions_ur_pairs_and_gs_barriers() {
 fn sm103a_ulop3_trailing_upred_default_path_symmetry() {
     let _guard = SYNC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var_os("CUBIT_SYNC_CLASSES");
-    let insn = parse_one("ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4");
+    let upin_insn = parse_one("ULOP3.LUT UR6, UR10, UR6, UR7, 0xb8, UP4");
+    let upd_insn = parse_one("ULOP3.LUT UP4, URZ, UR9, UR66, URZ, 0xc0, !UPT");
 
-    // With CUBIT_SYNC_CLASSES disabled (default path), trailing non-UPT UP4 must NOT be promoted
-    // to dest and MUST stay in src_regs_plain (symmetric with dest_regs_plain).
+    // Under canonical BUG-045 ULOP3 encoding across all four Blackwell targets, trailing UP4
+    // on ULOP3_UR_UR_UR_UR_II_UP is ALWAYS a true input (UPin at [90:87]), NEVER a destination,
+    // on both the default path and CUBIT_SYNC_CLASSES=1; slot-0 UP4 is UPd under CUBIT_SYNC_CLASSES=1.
     std::env::remove_var("CUBIT_SYNC_CLASSES");
     assert!(!cubit::sync_class::enabled());
-    let (d_off, u_off) = scheduler_xfer(&insn);
+    let (d_off, u_off) = scheduler_xfer(&upin_insn);
 
-    // With CUBIT_SYNC_CLASSES=1, trailing !UP4 is promoted to dest and excluded from uses.
     std::env::set_var("CUBIT_SYNC_CLASSES", "1");
     assert!(cubit::sync_class::enabled());
-    let (d_on, u_on) = scheduler_xfer(&insn);
+    let (d_on, u_on) = scheduler_xfer(&upin_insn);
+    let (d_upd, u_upd) = scheduler_xfer(&upd_insn);
 
     match prev {
         Some(v) => std::env::set_var("CUBIT_SYNC_CLASSES", v),
@@ -411,16 +416,16 @@ fn sm103a_ulop3_trailing_upred_default_path_symmetry() {
     }
 
     assert!(
-        !d_off.contains(&(true, UP + 4)),
-        "default path must not promote trailing UP4 to dest: {d_off:?}"
+        !d_off.contains(&(true, UP + 4)) && u_off.contains(&(true, UP + 4)),
+        "default path must treat trailing UP4 as source (UPin): d={d_off:?} u={u_off:?}"
     );
     assert!(
-        u_off.contains(&(true, UP + 4)),
-        "default path must keep trailing UP4 in uses (symmetric with dest_regs_plain): {u_off:?}"
+        !d_on.contains(&(true, UP + 4)) && u_on.contains(&(true, UP + 4)),
+        "CUBIT_SYNC_CLASSES=1 must treat trailing UP4 as source (UPin), not dest: d={d_on:?} u={u_on:?}"
     );
     assert!(
-        d_on.contains(&(true, UP + 4)) && !u_on.contains(&(true, UP + 4)),
-        "CUBIT_SYNC_CLASSES=1 must treat trailing UP4 as dest and exclude it from uses: d={d_on:?} u={u_on:?}"
+        d_upd.contains(&(true, UP + 4)) && !u_upd.contains(&(true, UP + 4)),
+        "CUBIT_SYNC_CLASSES=1 must treat slot-0 UP4 as dest (UPd): d={d_upd:?} u={u_upd:?}"
     );
 }
 
