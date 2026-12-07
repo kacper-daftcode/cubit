@@ -355,7 +355,7 @@ fn hold_spans(lw: &mut Lowering, lowest: &[u8], frozen: &mut [bool], seen: &mut 
         } else if store {
             crate::sync_class::store_uniform_operands(&lw.insns[m])
         } else {
-            sp::src_regs(&lw.insns[m]).into_iter().filter(|(u, k)| *u && *k < 64).collect()
+            sp::src_regs(&lw.insns[m]).into_iter().filter(|(u, k)| *u && *k < sp::UPRED_KEY).collect()
         };
         // (`hold_need`: besides a tensor instruction and a store only a word of the uniform
         // datapath or an `ISETP` holds an operand)

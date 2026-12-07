@@ -192,7 +192,7 @@ pub fn form(ins: &Instruction) -> String {
                 Operand::Reg { num, .. } => dests.contains(&(false, *num as u16)),
                 Operand::UReg { num, .. } => dests.contains(&(true, *num as u16)),
                 Operand::Pred { num, .. } => dests.contains(&(false, ds::KEY_PRED + *num as u16)),
-                Operand::UPred { num, .. } => dests.contains(&(true, 64 + *num as u16)),
+                Operand::UPred { num, .. } => dests.contains(&(true, crate::scheduling_pass::UPRED_KEY + *num as u16)),
                 _ => false,
             };
             if written {

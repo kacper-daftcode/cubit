@@ -94,10 +94,14 @@ pub fn enabled() -> bool {
 }
 
 /// Ordering tokens: pseudo-registers of the barrier allocator (never a real register key —
-/// GPRs are 0..=255, predicates 256.., uniform keys carry bit 9).
+/// GPRs are 0..=254, predicates 256.., uniform keys carry bit 9).
 pub const TOKEN_FENCE: u16 = 0x4000;
 /// The mbarrier state behind `SYNCS.EXCH.64` (init) / `SYNCS.CCTL.IVALL`.
 pub const TOKEN_MBAR: u16 = 0x4001;
+/// The constant-cache deep invalidate behind `CCTL.E.C.LDCU.IV.DEEP [URn]` before `UTMACCTL.IV`.
+pub const TOKEN_CCTL: u16 = 0x4002;
+/// The TMEM readout behind `LDTM.xN` before `SYNCS.ARRIVE` releases TMEM back to the MMA warp.
+pub const TOKEN_TMEM: u16 = 0x4004;
 
 /// What a write barrier of a synchronisation word stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,7 +175,7 @@ pub fn classify(insn: &Instruction) -> Option<SyncClass> {
             } else if has(insn, "EXCH") {
                 SyncClass::new("mbarrier init", 2, true).wb(WriteBar::Token(TOKEN_MBAR)).late().waits(&[TOKEN_FENCE])
             } else if has(insn, "ARRIVE") {
-                SyncClass::new("mbarrier arrive", 1, true).late().waits(&[TOKEN_FENCE, TOKEN_MBAR])
+                SyncClass::new("mbarrier arrive", 1, true).late().waits(&[TOKEN_FENCE, TOKEN_MBAR, TOKEN_TMEM])
             } else if has(insn, "CCTL") {
                 SyncClass::new("mbarrier cache control", 2, true).wb(WriteBar::Token(TOKEN_MBAR)).waits(&[TOKEN_FENCE])
             } else {
@@ -187,6 +191,14 @@ pub fn classify(insn: &Instruction) -> Option<SyncClass> {
         }
         "UTMALDG" => SyncClass::new("tensor-map load", 12, false).late().waits(&[TOKEN_FENCE]),
         "UTMASTG" => SyncClass::new("tensor-map store", 1, true).late().waits(&[TOKEN_FENCE]),
+        "UTMACCTL" => SyncClass::new("tma cache control", 1, true).late().waits(&[TOKEN_CCTL]),
+        "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA" => SyncClass::new("tcgen05 mma", 1, true).late(),
+        "UTCCP" => SyncClass::new("tcgen05 smem->tmem copy", 1, true).late(),
+        "UTCBAR" => SyncClass::new("tcgen05 mbarrier arrive", 1, true).late(),
+        "UTCATOMSWS" if matches!(insn.operands.first(), Some(Operand::UReg { is_zero: true, .. })) => {
+            // `UTCATOMSWS.AND URZ, URn`: deallocates TMEM without returning a result; reads URn late.
+            SyncClass::new("tcgen05 tmem dealloc", 1, true).late()
+        }
         "UTMACMDFLUSH" => {
             let mut c = SyncClass::new("bulk commit", 1, true);
             c.group_read_bar = true;
@@ -198,13 +210,21 @@ pub fn classify(insn: &Instruction) -> Option<SyncClass> {
         "ERRBAR" => SyncClass::new("error barrier", 0, false),
         "CGAERRBAR" => SyncClass::new("cga error barrier", 6, true),
         "CCTL" if has(insn, "IVALL") => SyncClass::new("L1 invalidate", 1, true),
+        // `CCTL.E.C.LDCU.IV.DEEP [URn]` (sm_103a tensor-map constant-cache deep invalidate):
+        // sets a write barrier that the immediately following `UTMACCTL.IV [URn]` waits on,
+        // and reads the 64-bit uniform address pair `URn:UR(n+1)` late.
+        "CCTL" if has(insn, "LDCU") && line_address_ur(insn).is_some() => {
+            SyncClass::new("const-cache invalidate", 2, true).wb(WriteBar::Token(TOKEN_CCTL)).late()
+        }
         // cache control on ONE line (`CCTL.E.RML2 [R48]` behind a `.STRONG` load, `CCTL.E.PF2
         // [R4+0x80]`): the address is read late, like a store's -- ptxas puts a read barrier on
         // every one of them (52 of 52 in the two censuses) and the next writer of the address
         // waits it. Without the class the word had no late operand: the next work item's
         // `IMAD.WIDE R48, ...` overwrote the address of a line control still in flight (served
         // fc2: wrong bits with cubit's barriers under the vendor's own stalls).
-        "CCTL" if line_address(insn).is_some() => SyncClass::new("cache-line control", 1, true).late(),
+        "CCTL" if line_address(insn).is_some() || line_address_ur(insn).is_some() => {
+            SyncClass::new("cache-line control", 1, true).late()
+        }
         "BAR" if has(insn, "ARV") => SyncClass::new("named-barrier arrive", 8, true),
         "USETMAXREG" => {
             if has(insn, "TRY_ALLOC") {
@@ -247,6 +267,51 @@ fn line_address(insn: &Instruction) -> Option<u8> {
     })
 }
 
+/// The uniform base register of the line a `CCTL.E.* [URn]` word names.
+fn line_address_ur(insn: &Instruction) -> Option<u8> {
+    insn.operands.iter().find_map(|o| match o {
+        Operand::Addr { base_reg: None, ur_reg: Some(u), .. } if *u < 255 => Some(*u),
+        _ => None,
+    })
+}
+
+/// Extract uniform register(s) referenced inside tcgen05/TMA label operands:
+/// `gdesc[URn]` (64-bit pair `URn:URn+1`), `desc[URn]` (64-bit pair `URn:URn+1`),
+/// `tmem[URn(+off)]` (32-bit `URn`), `idesc[URn]` (32-bit `URn`).
+/// Returns `(base_ur, is_64bit_pair)`; ignores `URZ` and absolute `tmem[0x...]`.
+pub fn desc_label_ur(s: &str) -> Option<(u8, bool)> {
+    let (prefix, is_pair) = if s.starts_with("gdesc[UR") {
+        ("gdesc[UR", true)
+    } else if s.starts_with("desc[UR") {
+        ("desc[UR", true)
+    } else if s.starts_with("tmem[UR") {
+        ("tmem[UR", false)
+    } else if s.starts_with("idesc[UR") {
+        ("idesc[UR", false)
+    } else {
+        return None;
+    };
+    let rest = s.strip_prefix(prefix)?;
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let n: u8 = rest[..end].parse().ok()?;
+    if n >= 255 {
+        return None;
+    }
+    Some((n, is_pair))
+}
+
+fn tma_rank(insn: &Instruction) -> u16 {
+    for (m, r) in [(".5D", 5), (".4D", 4), (".3D", 3), (".2D", 2), (".1D", 1)] {
+        if insn.opcode_full.contains(m) {
+            return r;
+        }
+    }
+    0
+}
+
 fn is_memory_op(op: &str) -> bool {
     matches!(op, "LDG" | "LD" | "LDS" | "LDL" | "LDSM" | "STG" | "ST" | "STS" | "STL" | "STSM" | "LDGSTS" | "ATOM" | "ATOMG" | "ATOMS" | "RED" | "REDG")
 }
@@ -265,39 +330,108 @@ pub fn result_pred(insn: &Instruction) -> Option<(bool, u8)> {
 
 /// Every register a synchronisation word reads: `(uniform, number)`; RZ / URZ never count.
 /// The words name their operands in forms the generic source scan does not see (an address
-/// that is a uniform register alone, a first operand that is a source).
+/// that is a uniform register alone, a first operand that is a source, tcgen05/TMA
+/// `gdesc[UR]`/`tmem[UR]`/`idesc[UR]`/`desc[UR]` labels, and implicit TMA/bulk-copy UR tuples).
 pub fn source_regs(insn: &Instruction) -> Vec<(bool, u16)> {
     let mut out: Vec<(bool, u16)> = Vec::new();
     if never_executes(insn) {
         return out;
     }
     let mut push = |u: bool, r: u16| {
-        // RZ is 255, URZ is 63 (and 255 where an address names it: `[R26+URZ]`)
-        let zero = if u { r >= 63 } else { r == 255 };
+        // RZ is 255; on sm_103a UR63..UR254 are real registers and URZ is 255 (or is_zero).
+        // Predicate keys sit at PRED_KEY.. / UPRED_KEY.. (>= 256) and are never zero-filtered.
+        let zero = r == 255;
         if !zero && !out.contains(&(u, r)) {
             out.push((u, r));
         }
     };
-    for o in insn.operands.iter() {
+    let op = insn.opcode.as_str();
+    let is_utc_mma = matches!(op, "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA");
+    let mut addr_ord = 0usize;
+    for (op_idx, o) in insn.operands.iter().enumerate() {
         match o {
             Operand::Reg { num, .. } => push(false, *num as u16),
             Operand::UReg { num, is_zero, .. } if !*is_zero => push(true, *num as u16),
+            Operand::Pred { num, .. } if *num < 7 => {
+                // On SYNCS.PHASECHK, operand 0 is the predicate result (not a source).
+                if !(op == "SYNCS" && op_idx == 0 && has(insn, "PHASECHK")) {
+                    push(false, crate::scheduling_pass::PRED_KEY + *num as u16);
+                }
+            }
+            Operand::UPred { num, .. } if *num < 7 => {
+                // On USETMAXREG.TRY_ALLOC, operand 0 is the uniform predicate result.
+                if !(op == "USETMAXREG" && op_idx == 0 && has(insn, "TRY_ALLOC")) {
+                    push(true, crate::scheduling_pass::UPRED_KEY + *num as u16);
+                }
+            }
             Operand::Addr { base_reg, ur_reg, .. } => {
                 if let Some(b) = base_reg {
                     push(false, *b as u16);
                     // the line of a cache control is a 64-bit address without the suffix
-                    if insn.opcode == "CCTL" && *b < 254 {
+                    if op == "CCTL" && *b < 254 {
                         push(false, *b as u16 + 1);
                     }
                 }
                 if let Some(u) = ur_reg {
-                    push(true, *u as u16);
+                    if *u < 255 {
+                        push(true, *u as u16);
+                        match op {
+                            "UTMALDG" | "UTMASTG" => {
+                                if addr_ord == 0 {
+                                    // [UR_smem]: UR_smem = smem addr; for UTMALDG, UR_smem+1 =
+                                    // mbarrier addr, followed by `rank` coordinate URs.
+                                    let extra = (if op == "UTMALDG" { 1 } else { 0 }) + tma_rank(insn);
+                                    for k in 1..=extra {
+                                        if (*u as u16) + k < 255 {
+                                            push(true, *u as u16 + k);
+                                        }
+                                    }
+                                } else if addr_ord == 1 && *u < 254 {
+                                    // [UR_tmap]: 64-bit tensor map address pair UR_tmap:UR_tmap+1.
+                                    push(true, *u as u16 + 1);
+                                }
+                            }
+                            "UBLKCP" => {
+                                // Operand 0 ([UR_dst]): for .S.G / .S.S, pair (smem_dst, mbarrier).
+                                // Operand 1 ([UR_src]): 64-bit global address pair (for .S.G) or
+                                // 64-bit destination global address (for .G.S).
+                                let is_load = insn.opcode_full.contains(".S.G") || insn.opcode_full.contains(".S.S");
+                                if ((addr_ord == 0 && is_load) || addr_ord == 1) && *u < 254 {
+                                    push(true, *u as u16 + 1);
+                                }
+                            }
+                            "CCTL" | "UTMACCTL" => {
+                                // 64-bit uniform address / tensor-map descriptor pointer.
+                                if *u < 254 {
+                                    push(true, *u as u16 + 1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
+                addr_ord += 1;
             }
             Operand::Desc { ur_idx, base_reg, .. } => {
-                push(true, *ur_idx as u16);
+                if *ur_idx < 255 {
+                    push(true, *ur_idx as u16);
+                    if *ur_idx < 254 {
+                        push(true, *ur_idx as u16 + 1);
+                    }
+                }
                 if let Some(b) = base_reg {
                     push(false, *b as u16);
+                }
+            }
+            Operand::Label(s) => {
+                if let Some((u, is_pair)) = desc_label_ur(s) {
+                    push(true, u as u16);
+                    // Block-scaled 7-operand UTCQMMA carries scale-factor TMEM pair (SFA, SFB)
+                    // in operand 5 (`tmem[URn]` -> URn:URn+1).
+                    let sf_tmem_pair = is_utc_mma && op_idx == 5 && insn.operands.len() >= 7 && s.starts_with("tmem[UR");
+                    if (is_pair || sf_tmem_pair) && u < 254 {
+                        push(true, u as u16 + 1);
+                    }
                 }
             }
             _ => {}
@@ -310,7 +444,29 @@ pub fn source_regs(insn: &Instruction) -> Vec<(bool, u16)> {
 /// `scheduling_pass::src_regs` treats operand 0 as a destination.
 pub fn owns_operands(insn: &Instruction) -> bool {
     never_executes(insn)
-        || matches!(insn.opcode.as_str(), "SYNCS" | "ARRIVES" | "UBLKCP" | "UTMALDG" | "UTMASTG" | "UTMACMDFLUSH" | "LDGDEPBAR" | "DEPBAR" | "FENCE" | "USETMAXREG" | "WARPSYNC")
+        || matches!(
+            insn.opcode.as_str(),
+            "SYNCS"
+                | "ARRIVES"
+                | "UBLKCP"
+                | "UTMALDG"
+                | "UTMASTG"
+                | "UTMACMDFLUSH"
+                | "UTMACCTL"
+                | "UTCQMMA"
+                | "UTCHMMA"
+                | "UTCIMMA"
+                | "UTCMMA"
+                | "UTCCP"
+                | "UTCBAR"
+                | "LDGDEPBAR"
+                | "DEPBAR"
+                | "FENCE"
+                | "USETMAXREG"
+                | "WARPSYNC"
+        )
+        || (insn.opcode == "CCTL" && (line_address(insn).is_some() || line_address_ur(insn).is_some()))
+        || (insn.opcode == "UTCATOMSWS" && matches!(insn.operands.first(), Some(Operand::UReg { is_zero: true, .. })))
 }
 
 /// The collective region instruction `i` stands in: `(WARPSYNC.COLLECTIVE, ENDCOLLECTIVE)`.
@@ -494,7 +650,7 @@ pub fn hold_need(reader: &Instruction, writer: &Instruction, key: RegKey) -> Opt
     // store where nothing waits the barrier (the flow view over the ptxas census: 656 such
     // rewrites at 7 or more, 82 at exactly 7; 14 closer, one `ULOP3` at 3 in 14 builds). The rule
     // is the safe side of that practice: 7 for every fixed-latency writer (KNOWN_ISSUES A45).
-    if uniform && k < 63 && crate::scheduling_pass::is_store(reader.opcode.as_str()) {
+    if uniform && k < 255 && crate::scheduling_pass::is_store(reader.opcode.as_str()) {
         let slow = crate::scheduling_pass::is_long_latency(w) || writer.ctrl.write_bar != 7 || classify(writer).is_some();
         return if slow { None } else { Some(STORE_UNIFORM_OPERAND_HOLD) };
     }
@@ -522,7 +678,7 @@ pub fn hold_need(reader: &Instruction, writer: &Instruction, key: RegKey) -> Opt
     {
         return Some(SHARED_LOAD_BASE_HOLD);
     }
-    if uniform && k < 64 && w == "UMOV" {
+    if uniform && k < 255 && w == "UMOV" {
         let r = reader.opcode.as_str();
         // (`ISETP` on a uniform operand keeps 3 as well: 44 + 6 sites, none below; `IADD3`,
         // `IMAD`, `LEA`, `MOV`, a load, an MMA are followed at 1)
@@ -547,7 +703,7 @@ pub fn store_uniform_operands(insn: &Instruction) -> Vec<RegKey> {
             _ => None,
         };
         if let Some(u) = u {
-            if u < 63 && !out.contains(&(true, u as u16)) {
+            if u < 255 && !out.contains(&(true, u as u16)) {
                 out.push((true, u as u16));
             }
         }
@@ -647,17 +803,18 @@ pub fn certified_xfer(insn: &Instruction) -> Option<Xfer> {
     if !rx.known || !px.known {
         return None;
     }
-    const PRED_KEY: u16 = 256;
+    const PRED_KEY: u16 = crate::scheduling_pass::PRED_KEY;
+    const UPRED_KEY: u16 = crate::scheduling_pass::UPRED_KEY;
     let mut defs: Vec<(bool, u16)> = Vec::new();
     let mut uses: Vec<(bool, u16)> = Vec::new();
     defs.extend(rx.rdefs.iter().filter(|r| **r != 255).map(|r| (false, *r as u16)));
-    defs.extend(rx.udefs.iter().filter(|r| **r != 63).map(|r| (true, *r as u16)));
+    defs.extend(rx.udefs.iter().filter(|r| **r != 255).map(|r| (true, *r as u16)));
     defs.extend(px.defs.iter().map(|p| (false, PRED_KEY + *p as u16)));
-    defs.extend(px.udefs.iter().map(|p| (true, 64 + *p as u16)));
+    defs.extend(px.udefs.iter().map(|p| (true, UPRED_KEY + *p as u16)));
     uses.extend(rx.ruses.iter().filter(|r| **r != 255).map(|r| (false, *r as u16)));
-    uses.extend(rx.uuses.iter().filter(|r| **r != 63).map(|r| (true, *r as u16)));
+    uses.extend(rx.uuses.iter().filter(|r| **r != 255).map(|r| (true, *r as u16)));
     uses.extend(px.uses.iter().map(|p| (false, PRED_KEY + *p as u16)));
-    uses.extend(px.uuses.iter().map(|p| (true, 64 + *p as u16)));
+    uses.extend(px.uuses.iter().map(|p| (true, UPRED_KEY + *p as u16)));
     // `LOP3.LUT Pd, Rd, Ra, Rb, Rc, lut, Pin` / `ULOP3.LUT UPd, URd, ...`: the register behind the
     // predicate destination is the result register (RZ when only the predicate is wanted), not a
     // source -- `reg_xfer` lists it as a use. ptxas: `[S04] LOP3.LUT P5, R4, R31, 0xff, RZ, 0xc0, !PT`
@@ -802,7 +959,7 @@ pub fn wide_address_uses(insn: &Instruction) -> Vec<(bool, u16)> {
                         out.push((false, *b as u16 + 1));
                     }
                 }
-                if *ur_idx < 62 {
+                if *ur_idx < 254 {
                     out.push((true, *ur_idx as u16 + 1));
                 }
             }
@@ -851,7 +1008,7 @@ pub fn wide_operand_uses(insn: &Instruction) -> Vec<(bool, u16)> {
                 if std::mem::take(&mut first_reg) {
                     continue;
                 }
-                if !*is_zero && *num < 62 && !out.contains(&(true, *num as u16 + 1)) {
+                if !*is_zero && *num < 254 && !out.contains(&(true, *num as u16 + 1)) {
                     out.push((true, *num as u16 + 1));
                 }
             }
@@ -919,7 +1076,7 @@ pub fn token_reads(insn: &Instruction) -> Vec<u16> {
         return c.waits.to_vec();
     }
     if insn.opcode == "BAR" {
-        return vec![TOKEN_MBAR];
+        return vec![TOKEN_MBAR, TOKEN_FENCE];
     }
     Vec::new()
 }
@@ -1015,7 +1172,8 @@ mod tests {
         let l = first("    UBLKCP.S.G [UR42], [UR4], UR6 ;\n");
         let c = classify(&l).unwrap();
         assert_eq!((c.stall, c.yield_flag, c.late_operands), (12, false, true));
-        assert_eq!(source_regs(&l).len(), 3);
+        // [UR42] = (UR42 smem, UR43 mbarrier), [UR4] = (UR4:UR5 64-bit GMEM ptr), UR6 = size
+        assert_eq!(source_regs(&l).len(), 5);
         let s = first("    UBLKCP.G.S [UR38], [UR42], UR4 ;\n");
         assert_eq!(classify(&s).unwrap().stall, 1);
         let f = first("    UTMACMDFLUSH ;\n");
@@ -1051,7 +1209,7 @@ mod tests {
         assert_eq!(classify(&a).unwrap().stall, 8);
         let s = first("    BAR.SYNC.DEFER_BLOCKING 0x1, 0x400 ;\n");
         assert!(classify(&s).is_none(), "BAR.SYNC keeps the scheduler's existing floor");
-        assert_eq!(token_reads(&s), vec![TOKEN_MBAR]);
+        assert_eq!(token_reads(&s), vec![TOKEN_MBAR, TOKEN_FENCE]);
     }
 
     #[test]
@@ -1119,7 +1277,7 @@ mod tests {
         let (d, _) = certified_xfer(&first("    LDCU.64 UR16, c[0x0][0x358] ;\n")).unwrap();
         assert_eq!(d, vec![(true, 16), (true, 17)]);
         let (d, u) = certified_xfer(&first("    UISETP.NE.AND UP0, UPT, UR8, 0x3, UPT ;\n")).unwrap();
-        assert_eq!((d, u), (vec![(true, 64)], vec![(true, 8)]));
+        assert_eq!((d, u), (vec![(true, crate::scheduling_pass::UPRED_KEY)], vec![(true, 8)]));
         // what has to land before a reconvergence point / a dispatch
         use Landing::{Mma, Predicate, Register};
         let bsync = first("    BSYNC.RECONVERGENT B2 ;\n");
@@ -1171,5 +1329,77 @@ mod tests {
         assert_eq!((c.name, c.late_operands, c.write_bar), ("cache-line control", true, WriteBar::None));
         assert_eq!(source_regs(&first("    @P1 CCTL.E.RML2 [R48] ;\n")), vec![(false, 48), (false, 49)]);
         assert_eq!(classify(&first("    CCTL.IVALL ;\n")).unwrap().name, "L1 invalidate");
+    }
+
+    #[test]
+    fn sm103a_tcgen05_tma_pred_and_high_ur_coverage() {
+        const P: u16 = crate::scheduling_pass::PRED_KEY;
+        const UP: u16 = crate::scheduling_pass::UPRED_KEY;
+
+        // 1. Real UR63..UR77 are tracked without colliding with UP0..UP6 (UPRED_KEY=256).
+        let (d, u) = certified_xfer(&first("    ULOP3.LUT UR63, UR14, 0x10000, URZ, 0xfc, !UPT ;\n")).unwrap();
+        assert!(d.contains(&(true, 63)), "real UR63 must be tracked as def: {d:?}");
+        assert!(u.contains(&(true, 14)) && !u.contains(&(true, 63)), "{u:?}");
+        let ulea = first("    ULEA UR22, UP1, UR18, UR67, 0x6 ;\n");
+        let (d, u) = scheduler_xfer(&ulea);
+        assert!(d.contains(&(true, 22)) && u.contains(&(true, 67)), "UR67 must not drop or collide: d={d:?} u={u:?}");
+        let px = crate::pred_liveness::pred_xfer(&ulea, crate::pred_liveness::XferMode::Strict);
+        assert!(px.known && px.udefs.contains(&1), "ULEA UP1 carry def must be tracked: {px:?}");
+
+        // 2. ELECT, UPLOP3, reg-reg-reg ULOP3 trailing UPd, and VOTEU source P / dest UP.
+        let (d, _) = certified_xfer(&first("    ELECT P0, URZ, PT ;\n")).unwrap();
+        assert_eq!(d, vec![(false, P)], "ELECT must define P0");
+        let (d, u) = certified_xfer(&first("    UPLOP3.LUT UP5, UPT, UPT, UPT, UP2, 0x80, 0x8 ;\n")).unwrap();
+        assert_eq!((d, u), (vec![(true, UP + 5)], vec![(true, UP + 2)]));
+        let (d, u) = certified_xfer(&first("    ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4 ;\n")).unwrap();
+        assert!(d.contains(&(true, UP + 4)), "reg-reg-reg ULOP3 trailing !UP4 must be UPd: {d:?}");
+        assert!(u.contains(&(true, 9)) && u.contains(&(true, 66)) && !u.contains(&(true, UP + 4)), "{u:?}");
+        let (d, u) = certified_xfer(&first("    VOTEU.ALL UP0, P2 ;\n")).unwrap();
+        assert_eq!(d, vec![(true, UP)], "VOTEU must define UP0");
+        assert_eq!(u, vec![(false, P + 2)], "VOTEU must read P2, not define it");
+
+        // 3. tcgen05 UTCQMMA / UTCCP / UTCBAR / CCTL.LDCU / UTMACCTL / UTCATOMSWS.AND classify as late + extract all URs.
+        let qmma = first("    UTCQMMA gdesc[UR12], gdesc[UR8], tmem[UR11], tmem[UR76], idesc[UR77], tmem[UR16], UP6 ;\n");
+        assert!(classify(&qmma).unwrap().late_operands);
+        let qs = source_regs(&qmma);
+        for req in [(true, 12), (true, 13), (true, 8), (true, 9), (true, 11), (true, 76), (true, 77), (true, 16), (true, 17), (true, UP + 6)] {
+            assert!(qs.contains(&req), "UTCQMMA missing source {req:?} in {qs:?}");
+        }
+        let cp = first("    UTCCP.T.S.4x32dp128bit tmem[UR16+0x4], gdesc[UR24] ;\n");
+        assert!(classify(&cp).unwrap().late_operands);
+        let cps = source_regs(&cp);
+        assert!(cps.contains(&(true, 16)) && cps.contains(&(true, 24)) && cps.contains(&(true, 25)), "{cps:?}");
+        let bar = first("    UTCBAR [UR8], URZ ;\n");
+        assert!(classify(&bar).unwrap().late_operands);
+        assert_eq!(source_regs(&bar), vec![(true, 8)]);
+
+        // 4. UTMALDG.3D implicit tuple (smem, mbar, 3D coords, 64-bit tmap, 64-bit desc) & UBLKCP.S.G pairs.
+        let tma = first("    UTMALDG.3D [UR8], [UR66], desc[UR14] ;\n");
+        let ts = source_regs(&tma);
+        for req in [(true, 8), (true, 9), (true, 10), (true, 11), (true, 12), (true, 66), (true, 67), (true, 14), (true, 15)] {
+            assert!(ts.contains(&req), "UTMALDG.3D missing source {req:?} in {ts:?}");
+        }
+        let blk = first("    UBLKCP.S.G [UR6], [UR10], UR5, desc[UR14] ;\n");
+        let bs = source_regs(&blk);
+        for req in [(true, 6), (true, 7), (true, 10), (true, 11), (true, 5), (true, 14), (true, 15)] {
+            assert!(bs.contains(&req), "UBLKCP.S.G missing source {req:?} in {bs:?}");
+        }
+
+        // 5. LDTM.x8 writes all 8 registers R4..R11 and reads tmem[UR5].
+        let ldtm = first("    LDTM.x8 R4, tmem[UR5] ;\n");
+        let ld = crate::scheduling_pass::dest_regs_plain(&ldtm);
+        let lu = crate::scheduling_pass::src_regs_plain(&ldtm);
+        for r in 4..12u16 {
+            assert!(ld.contains(&(false, r)), "LDTM.x8 missing def R{r}: {ld:?}");
+        }
+        assert!(lu.contains(&(true, 5)), "LDTM.x8 missing tmem[UR5] use: {lu:?}");
+
+        // 6. CCTL.E.C.LDCU.IV.DEEP [UR14] -> TOKEN_CCTL -> UTMACCTL.IV [UR14].
+        let cctl = first("    CCTL.E.C.LDCU.IV.DEEP [UR14] ;\n");
+        assert_eq!(classify(&cctl).unwrap().write_bar, WriteBar::Token(TOKEN_CCTL));
+        assert!(source_regs(&cctl).contains(&(true, 14)) && source_regs(&cctl).contains(&(true, 15)));
+        let utma_iv = first("    UTMACCTL.IV [UR14] ;\n");
+        assert!(classify(&utma_iv).unwrap().late_operands);
+        assert!(classify(&utma_iv).unwrap().waits.contains(&TOKEN_CCTL));
     }
 }

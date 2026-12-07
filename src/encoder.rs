@@ -1836,6 +1836,11 @@ fn check_guarded_atomic_sm103(insn: &Instruction, table: &IsaTable) -> Result<()
     if table.target_sm() != 103 {
         return Ok(());
     }
+    // Opt-in escape hatch strictly for re-scheduling verified ptxas template cubins
+    // (where non-CC bit invariance against the original cubin is verified externally).
+    if std::env::var("CUBIT_ALLOW_TEMPLATE_GUARDED_ATOMIC").ok().as_deref() == Some("1") {
+        return Ok(());
+    }
     let mods = crate::table::extract_mod_group(&insn.raw_text);
     if mods.split(',').any(|m| m == "EL") {
         return Ok(());

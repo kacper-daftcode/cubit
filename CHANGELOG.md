@@ -4,6 +4,17 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-06 (B300 `sm_103a`: `tcgen05`/TMA operand & barrier tracking, `UR64..UR254` / `UPRED_KEY=256`, predicate coverage, `LDTM` / `TOKEN_TMEM`, opt-in template guarded atomic)
+
+- **Fix six Blackwell `sm_103a` scheduler blind spots for `tcgen05` / TMA kernels under `CUBIT_SYNC_CLASSES=1` (`CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=sm103a`)** (`src/sync_class.rs`, `src/scheduling_pass.rs`, `src/dep_stall.rs`, `src/pred_liveness.rs`, `src/reg_liveness.rs`, `src/cell_rows.rs`, `src/flag_rule.rs`, `src/guard_cells.rs`, `src/sb_flow.rs`, `src/stall_lower.rs`, `src/store_paths.rs`, `src/encoder.rs`, `tables/dep_latency_sm103a.json`, `tests/scheduler_view_of_unlisted_words.rs`):
+  1. **`tcgen05` / TMA label descriptors & sync classes:** extract `UR` (and pair) operands from `gdesc[URn]`, `tmem[URn]`, `idesc[URn]`, and `desc[URn]` labels, classify `UTCQMMA` / `UTCCP` / `UTCBAR` / `UTMACCTL` / `CCTL.E.C.LDCU` / `UTCATOMSWS.AND` (no-dest dealloc form) as late-operand sync ops, and add `TOKEN_CCTL` ordering for `CCTL.E.C.LDCU -> UTMACCTL`.
+  2. **Implicit multi-`UR` tuples on TMA & bulk copies:** track `UTMALDG.3D` / `UTMASTG` multi-`UR` address/coord/tmap/desc spans and `UBLKCP.S.G` / `UBLKCP.G.S` 64-bit base pairs.
+  3. **`UR64..UR254` key-space expansion (`UPRED_KEY = 256`):** widen uniform register tracking from `0..63` to `UR0..UR254` (`URZ` checked via `is_zero`, never stripping real `UR63`) and move uniform predicates `UP0..UP6` from `64+p` (which collided with `UR64..UR70`) to `UPRED_KEY = 256` (`KEY_UPRED = KEY_UNI + 256` in `dep_stall`).
+  4. **Predicate tracking & `VOTE`/`VOTEU` latency:** track `ELECT`, `UPLOP3`, reg-reg-reg `ULOP3 !UPd`, `ULEA` carry `UPd`, and `VOTE`/`VOTEU` (`XferMode::Strict` uses `P` source while preserving `XferMode::Compat` parity with `predcheck.py`), remove fixed-latency `VOTE`/`VOTEU`/`CS2R`/`UFLO`/`FRND`/`I2FP` from `variable_latency` in `tables/dep_latency_sm103a.json`, and enforce the guard-latency floor on `VOTE`/`VOTEU` predicate inputs under `CUBIT_SYNC_CLASSES=1`.
+  5. **`LDTM.xN` span & async token ordering:** track full `Rd..Rd+N` register defs on `LDTM.xN`, tag `LDTM` write barriers with `TOKEN_TMEM` waited by `SYNCS.ARRIVE`, honour direct waits on `SYNCS` when no intervening slot exists, order `UTMACMDFLUSH -> UTMACCTL.PF`, and order `FENCE <-> BAR`.
+  6. **Opt-in `CUBIT_ALLOW_TEMPLATE_GUARDED_ATOMIC=1`:** keeps `BUG-080` fail-closed by default while allowing verified `ptxas` templates with guarded `ATOMS`/`ATOMG` to assemble without `__raw__` fallback.
+  Default path without `CUBIT_SYNC_CLASSES=1` remains byte-for-byte identical (`sync_classes::the_default_path_is_byte_for_byte`: 34/34 SHA-256 cubin matches). Verified bit-exact (`max_diff = 0.0`) on B300 `sm_103a` `PersistentExperts` kernels.
+
 ## Unreleased — 2026-12-04 (B300 `sm_103a`: exclude async `tcgen05` `UTCQMMA` from sync `mma` resource `spacing: 16`)
 
 - **Fix `tables/dep_latency_sm103a.json` `resources[mma]` so async `tcgen05` `UTCQMMA` is not forced to warp-synchronous `spacing: 16`** (`tables/dep_latency_sm103a.json`, `tests/dep_latency_sm103a.rs`):

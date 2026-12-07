@@ -221,8 +221,8 @@ pub(crate) fn pred_dests(ins: &Instruction) -> u16 {
     for (u, r) in sp::dest_regs(ins) {
         if !u && (sp::PRED_KEY..sp::PRED_KEY + NPRED as u16).contains(&r) {
             m |= 1u16 << (r - sp::PRED_KEY);
-        } else if u && (64..64 + NPRED as u16).contains(&r) {
-            m |= 1u16 << (NPRED as u16 + (r - 64));
+        } else if u && (sp::UPRED_KEY..sp::UPRED_KEY + NPRED as u16).contains(&r) {
+            m |= 1u16 << (NPRED as u16 + (r - sp::UPRED_KEY));
         }
     }
     let px = crate::pred_liveness::pred_xfer(ins, crate::pred_liveness::XferMode::Strict);

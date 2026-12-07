@@ -15,7 +15,7 @@ use cubit::sync_class::scheduler_xfer;
 
 type Key = (bool, u16);
 const P: u16 = 256; // predicate keys
-const UP: u16 = 64; // uniform predicate keys
+const UP: u16 = 256; // uniform predicate keys (above UR0..UR254 so UP0..UP6 never collide with UR64..UR70)
 
 fn view(line: &str) -> (Vec<Key>, Vec<Key>) {
     // every test of this file wants the switch; a test binary is its own process
@@ -91,7 +91,15 @@ fn what_the_view_does_not_list() {
     // a 4-bit tensor instruction: one destination register, single-register sources (the 8-bit one above: fragments)
     let (d, u) = view("OMMA.SF.16864.F32.E2M1.E2M1.E8 R20, R40, R118, R44, R97, R116, URZ");
     assert_eq!((d, u), (r(&[20]), r(&[40, 44, 97, 116, 118])));
-    // a uniform predicate written from true inputs, an address in a uniform register: nothing at all
-    assert_eq!(view("UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x80, 0x8"), (vec![], vec![]));
-    assert_eq!(view("UTMACCTL.PF [UR12]"), (vec![], vec![]));
+    // Repaired: UPLOP3 writes its UP destination, ULEA writes its carry UP alongside high URs,
+    // and UTMACCTL.PF reads its uniform address register.
+    assert_eq!(
+        view("UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x80, 0x8"),
+        (ur(&[UP]), vec![])
+    );
+    assert_eq!(
+        view("ULEA UR22, UP1, UR18, UR67, 0x6"),
+        (ur(&[22, UP + 1]), ur(&[18, 67]))
+    );
+    assert_eq!(view("UTMACCTL.PF [UR12]"), (vec![], ur(&[12, 13])));
 }

@@ -137,7 +137,7 @@ pub fn reg_name(reg: (bool, u16)) -> String {
     match reg {
         (false, k) if k >= sp::PRED_KEY => format!("P{}", k - sp::PRED_KEY),
         (false, k) => format!("R{k}"),
-        (true, k) if k >= 64 => format!("UP{}", k - 64),
+        (true, k) if k >= sp::UPRED_KEY => format!("UP{}", k - sp::UPRED_KEY),
         (true, k) => format!("UR{k}"),
     }
 }
@@ -204,7 +204,7 @@ impl Walker<'_> {
             }
             let runs = executes(ins, f) && !crate::sync_class::never_executes(ins);
             // a word reads its guard whether or not the guard holds
-            let reads_guard = ins.guard.as_ref().is_some_and(|g| g.pred < 7 && reg == (g.uniform, if g.uniform { 64 + g.pred as u16 } else { sp::PRED_KEY + g.pred as u16 }));
+            let reads_guard = ins.guard.as_ref().is_some_and(|g| g.pred < 7 && reg == (g.uniform, if g.uniform { sp::UPRED_KEY + g.pred as u16 } else { sp::PRED_KEY + g.pred as u16 }));
             if (runs || reads_guard) && sp::src_regs(ins).contains(&reg) {
                 let e = hits.found.entry((i, if lost { 2 } else { 0 })).or_insert(d);
                 *e = (*e).min(d);
@@ -391,7 +391,7 @@ fn uniform_address_operands(ins: &Instruction) -> Vec<(bool, u16)> {
             _ => None,
         };
         if let Some(u) = u {
-            if u < 63 && !out.contains(&(true, u as u16)) {
+            if u < 255 && !out.contains(&(true, u as u16)) {
                 out.push((true, u as u16));
             }
         }
@@ -441,7 +441,7 @@ pub fn walk(insns: &[Instruction], table: Option<&IsaTable>, rb_probe: bool) -> 
         _ => "recycle-stale",
     };
     // RZ and URZ are no registers: nothing is pending in them and nothing reads them late
-    let zero = |r: &(bool, u16)| *r == (false, 255) || *r == (true, 63);
+    let zero = |r: &(bool, u16)| *r == (false, 255) || *r == (true, 255);
     for (i, ins) in insns.iter().enumerate() {
         // a word under `@!PT` never executes (the vendor's pads): it puts nothing in flight
         if crate::sync_class::never_executes(ins) {
