@@ -1,13 +1,13 @@
 {
   "schema": 2,
   "repository": "https://github.com/kacper-daftcode/blackwell-isa",
-  "base_revision": "6e99a79aa2ddf7e03474ba7ca5e05372aba9d1b4",
+  "base_revision": "d4af2eabca1ea79b784718e4126786eb89b64323",
   "tables": {
     "sm120.json": {
       "arch": "SM120",
-      "base_sha256": "e232e81b20069162c67b82bf9e33f8e8a53b1c3c5861332afb31c58a2684c13f",
-      "instruction_forms": 988,
-      "encoding_variants": 38901,
+      "base_sha256": "75b5d782557d4a4836d64002f0a187f77ce315586f637fb9fb3beed376477f06",
+      "instruction_forms": 1012,
+      "encoding_variants": 38937,
       "sched_only_entries": 597,
       "sections": [
         "operand_roles",
@@ -16,9 +16,9 @@
     },
     "sm103a.json": {
       "arch": "SM103a",
-      "base_sha256": "5d756861f3674f1fd23b8a67713b19756cfbcf94f89f6f94d51b81e25f29ab1b",
+      "base_sha256": "a5f9827e48ea2d3ae35be05cdead93f45e261055b8759906573e00f57b7a6bb4",
       "instruction_forms": 562,
-      "encoding_variants": 38002,
+      "encoding_variants": 38022,
       "sched_only_entries": 0,
       "sections": [
         "cost_model",

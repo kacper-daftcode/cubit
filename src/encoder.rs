@@ -5339,7 +5339,7 @@ fn extract_value(insn: &Instruction, field: &Field) -> Result<u64> {
         }
         Extraction::F2fpRaByteSel => {
             let value = op_f2fp_ra_sel(insn, field.token_idx, field.shift).ok_or_else(|| {
-                anyhow::anyhow!("invalid E2M1 source byte selector on operand {}", field.token_idx)
+                anyhow::anyhow!("invalid E2M1/E0M3 source byte selector on operand {}", field.token_idx)
             })?;
             fit(insn, field, value)
         }

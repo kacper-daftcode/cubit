@@ -96,7 +96,10 @@ fn production_and_byte_selector_matrix_roundtrips() {
         .unwrap();
         assert_eq!(raw["_meta"]["provenance"]["sources"][SOURCE]["rows"], 1);
         let entry = &raw["instructions"]["F2FP_R_R"];
-        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 8);
+        assert_eq!(
+            entry["mod_groups"].as_object().unwrap().len(),
+            if *arch == "sm103a" { 10 } else { 8 }
+        );
         let group = &entry["mod_groups"][GROUP];
         assert_eq!(group["_src"], SOURCE);
         assert_eq!(group["and_base"], "0x00000000020402ff00000000ff00023e");

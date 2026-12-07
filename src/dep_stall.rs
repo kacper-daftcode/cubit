@@ -1771,6 +1771,8 @@ mod tests {
         let unp = ins("F2FP.BF16.E4M3.UNPACK_B R6, R4.H1, R17.B0");
         assert_eq!(dep_class(&unp), "F2FP.UNPACK");
         assert_eq!(dep_class(&ins("F2FP.BF16.E2M1.UNPACK_B R6, R4.B3, R18.B0")), "F2FP.UNPACK");
+        assert_eq!(dep_class(&ins("F2FP.BF16.E0M3.UNPACK_B R6, R4.B3, R18.B0")), "F2FP.UNPACK");
+        assert_eq!(dep_class(&ins("F2FP.SATFINITE.E0M3.F32.PACK_AB_MERGE_C R6, R2, R4, R5")), "F2FP.PACK");
         // (latency, priced with a default). Into its source (r1): SHF has a cell (floor 4), SEL the default (floor 5)
         assert_eq!(t.latency(&ins("SHF.R.U32.HI R4, RZ, 0x8, R5"), &unp, 4), (4, false));
         assert_eq!(t.latency(&ins("SEL R4, R5, R7, P2"), &unp, 4), (6, true));

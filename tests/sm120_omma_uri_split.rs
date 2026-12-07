@@ -64,7 +64,7 @@ fn every_omma_key_round_trips_the_whole_uri_range() {
     let raw: serde_json::Value =
         serde_json::from_slice(&cubit::table::read_table_bytes(std::path::Path::new("tables/sm120.json")).unwrap()).unwrap();
     let keys: Vec<&String> = raw["instructions"].as_object().unwrap().keys().filter(|k| k.starts_with("OMMA")).collect();
-    assert_eq!(keys.len(), 16, "the OMMA keys of sm120.json");
+    assert_eq!(keys.len(), 40, "the OMMA keys of sm120.json (16 E2M1 + 24 E0M3 4X)");
     let _ = table;
     let mut n = 0;
     for key in keys {
@@ -84,7 +84,7 @@ fn every_omma_key_round_trips_the_whole_uri_range() {
             n += 1;
         }
     }
-    assert_eq!(n, 16 * 65);
+    assert_eq!(n, 40 * 65);
 }
 
 #[test]

@@ -126,6 +126,27 @@ pub struct CostModel {
     /// the `dep_class_defaulted` tripwire like `credits_default`).
     #[serde(default)]
     pub dep_latency_default_cy: Option<ValueCy>,
+    /// Adjacent-issue (d=1) anti-pairing rules (e.g. B300 sm_103a 0% overlap
+    /// between FFMA2/FMUL2/FADD2 and IMAD/HFMA2/HADD2/HMUL2). Empty by default
+    /// for v1/legacy cost models (zero behaviour change).
+    #[serde(default)]
+    pub anti_pairing: Vec<AntiPairRule>,
+}
+
+/// One adjacent-issue (d=1) anti-pairing penalty rule in a cost model.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct AntiPairRule {
+    /// First instruction opcode class (base opcodes, e.g. `["FFMA2", "FMUL2", "FADD2"]`).
+    pub a: Vec<String>,
+    /// Second instruction opcode class (base opcodes, e.g. `["IMAD", "HFMA2", "HADD2", "HMUL2"]`).
+    pub b: Vec<String>,
+    /// Measured dual-issue overlap fraction (`0.0` = full serialization).
+    #[serde(default)]
+    pub overlap: f64,
+    /// Penalty in cycles applied when an `a` instruction and a `b` instruction
+    /// are issued directly adjacent (`d=1`) in either order.
+    #[serde(default)]
+    pub penalty_cy: f64,
 }
 
 /// One row of the v2 per-class dependency-latency table.
@@ -326,6 +347,28 @@ impl CostModel {
         }
         *defaulted += 1;
         self.credits_default
+    }
+
+    /// Adjacent-issue (`d=1`) serialization penalty in cycles between `prev`
+    /// and `next` from the cost model's `anti_pairing` rules (symmetric in
+    /// `(prev, next)`; `0.0` when no rule matches or `anti_pairing` is empty).
+    pub fn adjacent_penalty_cy(&self, prev: &Instruction, next: &Instruction) -> f64 {
+        let mut max_pen = 0.0f64;
+        for rule in &self.anti_pairing {
+            let p_in_a = rule.a.iter().any(|op| op == &prev.opcode);
+            let p_in_b = rule.b.iter().any(|op| op == &prev.opcode);
+            let n_in_a = rule.a.iter().any(|op| op == &next.opcode);
+            let n_in_b = rule.b.iter().any(|op| op == &next.opcode);
+            if (p_in_a && n_in_b) || (p_in_b && n_in_a) {
+                max_pen = max_pen.max(rule.penalty_cy.max(0.0));
+            }
+        }
+        max_pen
+    }
+
+    /// True if `a` and `b` match an `anti_pairing` rule with positive penalty.
+    pub fn is_anti_paired(&self, a: &Instruction, b: &Instruction) -> bool {
+        self.adjacent_penalty_cy(a, b) > 0.0
     }
 }
 
@@ -656,13 +699,82 @@ pub fn build_graph(insns: &[Instruction], table: &IsaTable) -> Result<DepGraph> 
 /// their hand_sched freeze (a declared scheduling window un-pins owner
 /// control words ONLY there). Anchor-CLASS membership is untouched -- the
 /// pass never unfreezes control flow / barriers / NOP / LDCU semantics.
+/// Pair-aware register transfer for Blackwell packed FP32x2 ALU (`FFMA2`, `FMUL2`, `FADD2`),
+/// scoped to `sched` so `reg_liveness::reg_xfer` and `stallfix` stay unchanged.
+/// Destination `Rd` is always a 64-bit pair `(Rd, Rd+1)` (unless `RZ`); each source operand
+/// is a 64-bit pair unless its surface token carries scalar `.F32` (without `.F32x2`).
+fn fp32x2_sched_reg_xfer(ins: &Instruction) -> Option<reg_liveness::RegXfer> {
+    if !matches!(ins.opcode.as_str(), "FFMA2" | "FMUL2" | "FADD2") {
+        return None;
+    }
+    let mut x = reg_liveness::RegXfer {
+        known: true,
+        ..Default::default()
+    };
+    if let Some(crate::ir::Operand::Reg { num, .. }) = ins.operands.first() {
+        if *num != 255 {
+            x.rdefs.insert(*num);
+            if let Some(hi) = num.checked_add(1).filter(|&r| r < 255) {
+                x.rdefs.insert(hi);
+            }
+        }
+    }
+    // Parse raw operand tokens (comma-separated after opcode) to detect scalar `.F32` sources;
+    // any unrecognized or `.F32x2` source conservatively reads the 2-register pair `(n, n+1)`.
+    let raw_ops: Vec<&str> = ins
+        .raw_text
+        .trim_end_matches(|c: char| c == ';' || c.is_whitespace())
+        .split_once(&ins.opcode_full)
+        .map(|(_, rest)| rest.split(',').map(str::trim).collect())
+        .unwrap_or_default();
+    let is_scalar_tok = |idx: usize| -> bool {
+        raw_ops.get(idx).is_some_and(|tok| {
+            let parts: Vec<&str> = tok.split('.').collect();
+            parts.iter().any(|&p| p == "F32") && !parts.iter().any(|&p| p == "F32x2")
+        })
+    };
+    for (idx, op) in ins.operands.iter().enumerate().skip(1) {
+        let scalar = is_scalar_tok(idx);
+        match op {
+            crate::ir::Operand::Reg { num, .. } if *num != 255 => {
+                x.ruses.insert(*num);
+                if !scalar {
+                    if let Some(hi) = num.checked_add(1).filter(|&r| r < 255) {
+                        x.ruses.insert(hi);
+                    }
+                }
+            }
+            crate::ir::Operand::UReg { num, is_zero, .. } if !*is_zero && *num < 255 => {
+                x.uuses.insert(*num);
+                if !scalar {
+                    if let Some(hi) = num.checked_add(1).filter(|&r| r < 255) {
+                        x.uuses.insert(hi);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(x)
+}
+
 pub fn build_graph_ex(
     insns: &[Instruction],
     table: &IsaTable,
     movable: &BTreeSet<u32>,
 ) -> Result<DepGraph> {
     let n = insns.len();
-    let rx: Vec<reg_liveness::RegXfer> = insns.iter().map(reg_liveness::reg_xfer).collect();
+    let rx: Vec<reg_liveness::RegXfer> = insns
+        .iter()
+        .map(|i| {
+            let r = reg_liveness::reg_xfer(i);
+            if r.known {
+                r
+            } else {
+                fp32x2_sched_reg_xfer(i).unwrap_or(r)
+            }
+        })
+        .collect();
     let px: Vec<pred_liveness::PredXfer> =
         insns.iter().map(|i| pred_liveness::pred_xfer(i, XferMode::Strict)).collect();
 
@@ -1231,11 +1343,13 @@ fn simulate_order_span(
     credits: &HashMap<u32, f64>,
     lat: &EdgeLat,
     pred: &HashMap<u32, Vec<u32>>,
+    cost: &CostModel,
 ) -> f64 {
     let mut start: HashMap<u32, f64> = HashMap::new();
     let mut end: HashMap<u32, f64> = HashMap::new();
     let mut cursor = 0.0f64;
     let mut span = 0.0f64;
+    let mut prev: Option<u32> = None;
     for &i in order {
         let mut avail = 0.0f64;
         if let Some(ps) = pred.get(&i) {
@@ -1250,16 +1364,21 @@ fn simulate_order_span(
                 }
             }
         }
-        let t = cursor.max(avail);
+        let pen = prev.map_or(0.0, |p| {
+            cost.adjacent_penalty_cy(&insns[p as usize], &insns[i as usize])
+        });
+        let t = (cursor + pen).max(avail);
         let e = t + credits[&i] + insns[i as usize].ctrl.stall as f64;
         start.insert(i, t);
         end.insert(i, e);
         cursor = e;
         span = span.max(e);
+        prev = Some(i);
     }
     span
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schedule_segment(
     movers: &[u32],
     insns: &[Instruction],
@@ -1268,6 +1387,7 @@ fn schedule_segment(
     succ: &HashMap<u32, Vec<u32>>,
     pred: &HashMap<u32, Vec<u32>>,
     height: &HashMap<u32, f64>,
+    cost: &CostModel,
 ) -> (Vec<u32>, f64) {
     let mut indeg: HashMap<u32, usize> = movers.iter().map(|&m| (m, 0)).collect();
     for (&s, ps) in pred {
@@ -1283,44 +1403,48 @@ fn schedule_segment(
     let mut order = Vec::with_capacity(movers.len());
     let mut cursor = 0.0f64;
     let mut span = 0.0f64;
+    let mut prev: Option<u32> = None;
     while !ready.is_empty() {
         // No voluntary bubble while useful work exists: prefer the most
-        // critical node that can issue AT the cursor (avail <= cursor);
-        // only when nothing is issuable does the cursor jump to the
-        // earliest availability (a forced bubble), taking the most
-        // critical node there. Ties: min availability, then min index
-        // (deterministic).
+        // critical node that can issue AT the cursor without an adjacent
+        // anti-pairing penalty (eff_avail <= cursor); only when nothing is
+        // cleanly issuable does the cursor jump to the earliest effective
+        // availability, taking the most critical node there. Ties: min
+        // effective availability, then min index (deterministic).
         const EPS: f64 = 1e-9;
+        let eff_avail = |v: u32| -> f64 {
+            let pen = prev.map_or(0.0, |p| {
+                cost.adjacent_penalty_cy(&insns[p as usize], &insns[v as usize])
+            });
+            avail[&v].max(cursor + pen)
+        };
         let issuable: Vec<u32> = ready
             .iter()
             .copied()
-            .filter(|v| avail[v] <= cursor + EPS)
+            .filter(|&v| eff_avail(v) <= cursor + EPS)
             .collect();
-        let (pool, jump): (Vec<u32>, Option<f64>) = if issuable.is_empty() {
-            let nxt = ready.iter().map(|v| avail[v]).fold(f64::INFINITY, f64::min);
-            (ready.iter().copied().filter(|v| avail[v] <= nxt + EPS).collect(), Some(nxt))
+        let mut pool: Vec<u32> = if issuable.is_empty() {
+            let nxt = ready.iter().map(|&v| eff_avail(v)).fold(f64::INFINITY, f64::min);
+            ready.iter().copied().filter(|&v| eff_avail(v) <= nxt + EPS).collect()
         } else {
-            (issuable, None)
+            issuable
         };
-        let mut pool = pool;
-        pool.sort_by(|a, b| {
-            height[b]
-                .partial_cmp(&height[a])
+        pool.sort_by(|&a, &b| {
+            height[&b]
+                .partial_cmp(&height[&a])
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| avail[a].partial_cmp(&avail[b]).unwrap_or(std::cmp::Ordering::Equal))
-                .then_with(|| a.cmp(b))
+                .then_with(|| eff_avail(a).partial_cmp(&eff_avail(b)).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.cmp(&b))
         });
         let v = pool[0];
-        if let Some(j) = jump {
-            cursor = cursor.max(j);
-        }
+        let t = eff_avail(v);
         ready.retain(|x| *x != v);
-        let t = cursor.max(avail[&v]);
         let e = t + credits[&v] + insns[v as usize].ctrl.stall as f64;
         end.insert(v, e);
         cursor = e;
         span = span.max(e);
         order.push(v);
+        prev = Some(v);
         if let Some(ss) = succ.get(&v) {
             for &s in ss {
                 let a = avail.entry(s).or_insert(0.0);
@@ -1820,6 +1944,7 @@ fn run_file_list(
                     &credits,
                     &edge_lat,
                     &s_pred,
+                    cost,
                 );
                 let (order, after) = match &replay_order {
                     Some(wo) => {
@@ -1835,6 +1960,7 @@ fn run_file_list(
                             &credits,
                             &edge_lat,
                             &s_pred,
+                            cost,
                         );
                         (forced, a)
                     }
@@ -1847,6 +1973,7 @@ fn run_file_list(
                             &s_succ,
                             &s_pred,
                             &height,
+                            cost,
                         );
                         // Parity keeps the seed: on a cost-neutral segment the
                         // owner's order IS the optimum the model can see (mulmod

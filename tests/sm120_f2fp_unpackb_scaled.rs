@@ -78,7 +78,22 @@ fn every_lattice_word_decodes_as_nvdisasm_names_it_or_fails_closed() {
                 );
             } else {
                 closed += 1;
-                assert!(index.decode(word, 0, &table).is_err(), "{arch}: a word outside the rows decodes: {word:032x}: {vendor:?}");
+                // 2026-12-07: sm120 now carries the 4 silicon-verified E0M3 0x63e rows
+                // (`e0m3-silicon-sm120-2026-12-07`), so the two canonical E0M3 words in this
+                // fixture decode to nvdisasm's exact text on sm120 while all other 2,160 words
+                // (and all 2,162 on sm121a) still fail closed.
+                if arch == "sm120"
+                    && matches!(
+                        word,
+                        0x03ffca000204100500000002020b763eu128 | 0x03ffca000304100500000002020b763eu128
+                    )
+                {
+                    let d = index.decode(word, 0, &table).unwrap();
+                    assert_eq!(d.mod_group, "BF16,E0M3,UNPACK_B");
+                    assert_eq!(cubit::printer::to_sass_lossless(&d), vendor.unwrap());
+                } else {
+                    assert!(index.decode(word, 0, &table).is_err(), "{arch}: a word outside the rows decodes: {word:032x}: {vendor:?}");
+                }
             }
         }
         assert_eq!((adopt, closed, auxiliary), (212, 2162, 32), "{arch}");
@@ -152,10 +167,11 @@ fn twenty_rows_per_table_under_their_own_tag_equal_to_the_sm103a_rows() {
             let base = u128::from_str_radix(row["and_base"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
             if base & 0xfff == 0x63e {
                 at_63e += 1;
-                assert!(groups().contains(name), "{arch}: an unexpected group at 0x63e: {name}");
+                let is_sm120_e0m3 = arch == "sm120" && name.contains("E0M3");
+                assert!(groups().contains(name) || is_sm120_e0m3, "{arch}: an unexpected group at 0x63e: {name}");
             }
         }
-        assert_eq!(at_63e, 20, "{arch}");
+        assert_eq!(at_63e, if arch == "sm120" { 24 } else { 20 }, "{arch}");
         for name in groups() {
             let row = &mg[&name];
             assert_eq!(row["_src"], tag, "{arch}: {name}");

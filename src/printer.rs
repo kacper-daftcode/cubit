@@ -1140,7 +1140,7 @@ fn format_opcode(base: &str, mod_group: &str, key: &str) -> String {
     // BF16 before E4M3 (the F16 twins happened to sort right).
     let unpack_merge = base == "F2FP" && mods.contains(&"UNPACK_B_MERGE_C");
     mods.sort_by_key(|m| {
-        if unpack_merge && matches!(*m, "E4M3" | "E5M2") {
+        if unpack_merge && matches!(*m, "E4M3" | "E5M2" | "E2M1" | "E0M3") {
             return 4;
         }
         mod_priority_for_key(base, key, m)
@@ -1155,7 +1155,7 @@ fn format_opcode(base: &str, mod_group: &str, key: &str) -> String {
 /// the legacy register-form F2I_R_R rows keep their alphabetical/priority
 /// prints (gold-locked pre-125 renders — do NOT unify silently).
 fn mod_priority_for_key(base: &str, key: &str, m: &str) -> u8 {
-    // F2FP.F16.E2M1.UNPACK_B prints destination type before source type.
+    // F2FP.F16.{E2M1,E0M3}.UNPACK_B prints destination type before source type.
     if base == "F2FP" && key == "F2FP_R_R" && m == "F16" {
         return 4;
     }
@@ -2671,6 +2671,8 @@ fn format_reg(
                 | "E3M2"
                 | "E2M3"
                 | "E2M1"
+                | "E0M3"
+                | "E3M4"
                 | "S32"
                 | "U32"
                 | "S64"

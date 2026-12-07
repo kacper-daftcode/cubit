@@ -38,8 +38,27 @@ fn scaled_unpack_b_fixture_decode_render_encode_and_neighbors() {
                     .unwrap_or_else(|e| panic!("{arch}: encode {source}: {e}")), word, "{source}");
             } else {
                 unclaimed += 1;
-                assert!(index.decode(word, 0, &table).is_err(),
-                    "{arch}: unclaimed {word:032x}: {vendor:?}");
+                // 2026-12-07: sm103a now carries the 4 silicon-verified E0M3 0x63e rows
+                // (`e0m3-silicon-sm103a-2026-12-07`), so bit=73 cleared on E2M1 decodes cleanly
+                // as `F2FP.BF16.E0M3.UNPACK_B` on sm103a while sm100a and all other words stay closed.
+                if arch == "sm103a"
+                    && matches!(
+                        word,
+                        0x03ffca000204100500000002020b763eu128 | 0x03ffca000304100500000002020b763eu128
+                    )
+                {
+                    let d = index.decode(word, 0, &table).unwrap();
+                    assert_eq!(d.mod_group, "BF16,E0M3,UNPACK_B");
+                    let want = if word == 0x03ffca000204100500000002020b763eu128 {
+                        "F2FP.BF16.E0M3.UNPACK_B R11, R2, R5.B0"
+                    } else {
+                        "F2FP.BF16.E0M3.UNPACK_B R11, R2.B2, R5.B0"
+                    };
+                    assert_eq!(cubit::printer::to_sass_lossless(&d), want);
+                } else {
+                    assert!(index.decode(word, 0, &table).is_err(),
+                        "{arch}: unclaimed {word:032x}: {vendor:?}");
+                }
             }
         }
         for invalid in [
@@ -64,9 +83,11 @@ fn scaled_unpack_b_twenty_measured_groups_and_provenance() {
             std::path::Path::new(&format!("tables/{arch}.json"))).unwrap()).unwrap();
         let instructions = raw["instructions"].as_object().unwrap();
         let ins = &instructions["F2FP_R_R_R"];
-        // 24 since batch 7 of the lane's candidates: + `E4M3,F16,SATFINITE,UNPACK_B_MERGE_C`
-        // (hidden-b300/f2fp-e4m3-f16-unpack-merge-c, tests/hidden_b300_f2fp_e4m3_f16_unpack_merge_c.rs)
-        assert_eq!(ins["mod_groups"].as_object().unwrap().len(), 27);
+        // 27 on sm100a; 35 on sm103a since 2026-12-07 (+4 scaled 0x63e E0M3 + 4 pack 0x23e E0M3)
+        assert_eq!(
+            ins["mod_groups"].as_object().unwrap().len(),
+            if arch == "sm103a" { 35 } else { 27 }
+        );
         assert_eq!(raw["_meta"]["provenance"]["sources"][SRC]["rows"], 20);
         for typ in TYPES {
             for prefix in ["", "RELU,", "SATFINITE,", "RELU,SATFINITE,"] {
