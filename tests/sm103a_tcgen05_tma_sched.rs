@@ -1,9 +1,10 @@
 //! End-to-end regression tests for Blackwell `sm_103a` `tcgen05` / TMA operand, `UR64..UR254` /
 //! `UPRED_KEY=256`, predicate (`ELECT`/`UPLOP3`/`ULOP3`/`ULEA`/`VOTE`/`VOTEU`/`UFSETP`),
 //! `LDTM.xN` / `TOKEN_TMEM` / `TOKEN_CCTL` / `UTMACMDFLUSH` / `FENCE<->BAR` scheduling (A92),
-//! `R2UR` / uniform-ALU -> `tcgen05` & TMA/bulk-copy silicon latency floors (A93), and
+//! `R2UR` / uniform-ALU -> `tcgen05` & TMA/bulk-copy silicon latency floors (A93),
 //! `TOKEN_FENCE` waits on `tcgen05` async-proxy ops (`UTCQMMA`/`UTCHMMA`/`UTCIMMA`/`UTCMMA`/
-//! `UTCCP`/`UTCBAR`) under `CUBIT_WAIT_POLICY=1` (A94).
+//! `UTCCP`/`UTCBAR`) under `CUBIT_WAIT_POLICY=1` (A94), and two-destination
+//! `LDTM.F32.MAX.STAT.xN` `tmem[UR]` role `LDTM:u2` conservative floors (A96).
 
 use cubit::pred_liveness::{pred_xfer, XferMode};
 use cubit::sync_class::{classify, scheduler_xfer, source_regs, token_reads, WriteBar};
@@ -647,5 +648,95 @@ fn sm103a_utc_ops_wait_token_fence_under_wait_policy_1() {
         "TOKEN_FENCE wait assertions failed ({}):\n{}",
         failures.len(),
         failures.join("\n---\n")
+    );
+}
+
+#[test]
+fn sm103a_ldtm_max_stat_u2_r2ur_and_uiadd3_floors_and_no_yield() {
+    let _guard = SYNC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let kernel = "\
+.entry sm103a_ldtm_u2_floors
+    .reg R0-R39
+    .param ptr out
+    MOV R2, 0x0 ;
+    UMOV UR4, 0x0 ;
+    UMOV UR6, 0x0 ;
+    R2UR.BROADCAST UR4, R2 ;
+    LDTM.F32.MAX.STAT.x32 RZ, R4, tmem[UR4] ;
+    UIADD3 UR6, UPT, UPT, UR4, 0x10, URZ ;
+    LDTM.F32.MAX.STAT.x32 RZ, R4, tmem[UR6] ;
+    EXIT ;
+.endentry
+";
+    let (ok, fz, log) = run_asm_sm103a(
+        kernel,
+        &[
+            ("CUBIT_SYNC_CLASSES", "1"),
+            ("CUBIT_SCHED2", "1"),
+            ("CUBIT_SCHED2_LAT", "sm103a"),
+            ("CUBIT_DEP_VERIFY", "1"),
+        ],
+    );
+    assert!(ok, "sm_103a LDTM.F32.MAX.STAT.x32 assembly failed:\n{log}");
+    assert!(
+        log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "expected clean DEP_VERIFY on LDTM:u2 kernel:\n{log}"
+    );
+    assert!(
+        !log.contains("R2UR -> LDTM") && !log.contains("UIADD3 -> LDTM"),
+        "R2UR -> LDTM:u2 and UIADD3 -> LDTM:u2 must be priced by table cells, not defaults:\n{log}"
+    );
+    let insns: Vec<&str> = fz.lines().map(str::trim).filter(|l| l.starts_with('[')).collect();
+    let r2ur = insns
+        .iter()
+        .copied()
+        .find(|l| l.contains("R2UR.BROADCAST UR4, R2"))
+        .expect("R2UR.BROADCAST UR4 line");
+    assert!(
+        r2ur.contains(":-:S13]"),
+        "R2UR.BROADCAST -> LDTM.F32.MAX.STAT.x32 (role u2) must carry S13 no-Y:\n{r2ur}\n{fz}"
+    );
+    let uiadd = insns
+        .iter()
+        .copied()
+        .find(|l| l.contains("UIADD3 UR6,"))
+        .expect("UIADD3 UR6 line");
+    assert!(
+        uiadd.contains(":S09]") || uiadd.contains(":S10]"),
+        "UIADD3 -> LDTM.F32.MAX.STAT.x32 (role u2) must carry >= S09:\n{uiadd}\n{fz}"
+    );
+
+    // Lowering R2UR -> LDTM:u2 from S13 to S11 and UIADD3 -> LDTM:u2 from S09 to S07 must both
+    // be caught by CUBIT_DEP_VERIFY=1 as `1 below a table cell` (not `below a default`).
+    let broken_r2ur = fz.replacen(":-:S13] R2UR.BROADCAST UR4, R2", ":-:S11] R2UR.BROADCAST UR4, R2", 1);
+    assert_ne!(broken_r2ur, fz, "expected S13 on R2UR.BROADCAST UR4 in:\n{fz}");
+    let (ok_b1, _, log_b1) = run_asm_sm103a(
+        &broken_r2ur,
+        &[
+            ("CUBIT_SYNC_CLASSES", "1"),
+            ("CUBIT_DEP_TABLE", "sm103a"),
+            ("CUBIT_DEP_VERIFY", "1"),
+        ],
+    );
+    assert!(ok_b1, "broken R2UR->LDTM:u2 DEP_VERIFY failed:\n{log_b1}");
+    assert!(
+        log_b1.contains("DEP_VERIFY 1 below a table cell"),
+        "DEP_VERIFY must catch R2UR -> LDTM:u2 lowered to S11 as below a table cell:\n{log_b1}"
+    );
+
+    let broken_uiadd = fz.replacen("S09] UIADD3 UR6,", "S07] UIADD3 UR6,", 1);
+    assert_ne!(broken_uiadd, fz, "expected S09 on UIADD3 UR6 in:\n{fz}");
+    let (ok_b2, _, log_b2) = run_asm_sm103a(
+        &broken_uiadd,
+        &[
+            ("CUBIT_SYNC_CLASSES", "1"),
+            ("CUBIT_DEP_TABLE", "sm103a"),
+            ("CUBIT_DEP_VERIFY", "1"),
+        ],
+    );
+    assert!(ok_b2, "broken UIADD3->LDTM:u2 DEP_VERIFY failed:\n{log_b2}");
+    assert!(
+        log_b2.contains("DEP_VERIFY 1 below a table cell"),
+        "DEP_VERIFY must catch UIADD3 -> LDTM:u2 lowered to S07 as below a table cell:\n{log_b2}"
     );
 }

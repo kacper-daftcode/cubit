@@ -1561,8 +1561,8 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    // 675 prior cells + 49 new (25 silicon-measured + 24 conservative sibling) = 724 unique sorted cells.
-    assert_eq!(cells.len(), 724, "expected 724 cells in {TABLE_PATH}, got {}", cells.len());
+    // 675 prior cells + 49 A93 cells + 2 A96 LDTM:u2 conservative cells = 726 unique sorted cells.
+    assert_eq!(cells.len(), 726, "expected 726 cells in {TABLE_PATH}, got {}", cells.len());
     let keys: Vec<(&str, &str, &str)> = cells
         .iter()
         .map(|c| {
@@ -1577,7 +1577,7 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     sorted_keys.sort();
     assert_eq!(keys, sorted_keys, "{TABLE_PATH} cells must stay strictly sorted by (producer, consumer, role)");
     sorted_keys.dedup();
-    assert_eq!(sorted_keys.len(), 724, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
+    assert_eq!(sorted_keys.len(), 726, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
 
     // K4-L..K4-L4 source-cell provenance stays honestly unchanged at 75 source cells / 252 rows.
     let exp = &doc["provenance"]["k4l4_export"];
@@ -1710,4 +1710,37 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sm103a_table_carries_conservative_ldtm_u2_cells() {
+    let text = std::fs::read_to_string(TABLE_PATH)
+        .unwrap_or_else(|e| panic!("missing {TABLE_PATH}: {e}"));
+    let doc: Value = serde_json::from_str(&text).expect("valid JSON");
+    let cells = doc["cells"].as_array().expect("cells array");
+
+    assert_eq!(cells.len(), 726, "expected 726 cells in {TABLE_PATH}, got {}", cells.len());
+    let exp = &doc["provenance"]["k4l4_export"];
+    assert_eq!(exp["total_source_cells"].as_u64(), Some(75));
+    assert_eq!(exp["total_exported_rows"].as_u64(), Some(252));
+
+    for (prod, want_l, floor_note) in [
+        ("R2UR", 13u64, "sibling LDTM:u1 silicon floor=12"),
+        ("UIADD3", 9u64, "sibling LDTM:u1 silicon floor=8"),
+    ] {
+        let cell = cells
+            .iter()
+            .find(|x| x["producer"] == prod && x["consumer"] == "LDTM" && x["role"] == "u2")
+            .unwrap_or_else(|| panic!("missing conservative {prod} -> LDTM u2 cell in {TABLE_PATH}"));
+        assert_eq!(cell["L"].as_u64(), Some(want_l), "{prod} -> LDTM u2 must be L={want_l}");
+        assert!(
+            cell.get("silicon").is_none(),
+            "conservative sibling {prod} -> LDTM u2 must omit silicon field: {cell}"
+        );
+        let basis = cell["basis"].as_str().unwrap_or("");
+        assert!(
+            basis.contains("conservative") && basis.contains(floor_note),
+            "{prod} -> LDTM u2 basis must state conservative sibling basis ({floor_note}): {basis:?}"
+        );
+    }
 }

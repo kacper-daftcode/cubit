@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-07 (B300 `sm_103a`: close `LDTM:u2` two-destination `LDTM.F32.MAX.STAT.xN` role gap `724 -> 726`, A96)
+
+- **Add two conservative `LDTM:u2` latency cells (`R2UR -> LDTM u2 L = 13` and `UIADD3 -> LDTM u2 L = 9`; `724 -> 726` cells) to `tables/dep_latency_sm103a.json`** (`tables/dep_latency_sm103a.json`, `tests/sm103a_tcgen05_tma_sched.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A96):
+  two-destination `LDTM.F32.MAX.STAT.xN RZ, Rd, tmem[UR]` instructions carry two GPR destination operands before `tmem[UR]`, so `dep_stall::roles_of()` classifies `tmem[UR]` as role `LDTM:u2` rather than `LDTM:u1`, previously missing A93's `R2UR -> LDTM:u1` (`L = 13`) cell and falling back to `defaults.uniform = 10` (below the `LDTM:u1` silicon floor `12` vs `ptxas = 13`). Adds conservative sibling cells `R2UR -> LDTM u2 L = 13` (automatic `no-Y` on `S12..S15`) and `UIADD3 -> LDTM u2 L = 9` (omitting `"silicon"` and stating conservative sibling basis of `LDTM:u1` silicon floors `12` / `8`), keeping `k4l4_export` provenance (`75` source cells / `252` rows), `tables/dep_latency_sm120.json`, SM120 / SM121a / SM100a, and the default path 100 % byte-for-byte untouched.
+
 ## Unreleased — 2026-12-07 (ISA sync `d4af2eabca1e`: `E0M3` full suite, `QMMA.SF` `E3M4` double errata fix, `desc[UR]` L2 policy doc, B300 `cost_sm103a.json` microarchitecture laws, A95)
 
 - **Sync `sm120.json.gz` (`988 -> 1 012` forms, `38 901 -> 38 937` variants, `0` without `_src`) and `sm103a.json.gz` (`562` forms, `38 002 -> 38 022` variants, `321` without `_src`) from `blackwell-isa` `d4af2eabca1e`** (`tables/sm120.json.gz`, `tables/sm103a.json.gz`, `tables/SOURCE.json`, `tables/cost_sm103a.json`, `src/printer.rs`, `src/encoder.rs`, `src/dep_stall.rs`, `src/sched.rs`, `tests/e0m3_e3m4_b300_laws.rs`, `docs/SM120_ASYNC_IDIOMS.md`, `docs/KNOWN_ISSUES.md` A95):
