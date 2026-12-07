@@ -1,6 +1,7 @@
 //! End-to-end regression tests for Blackwell `sm_103a` `tcgen05` / TMA operand, `UR64..UR254` /
-//! `UPRED_KEY=256`, predicate (`ELECT`/`UPLOP3`/`ULOP3`/`ULEA`/`VOTE`/`VOTEU`/`UFSETP`), and
-//! `LDTM.xN` / `TOKEN_TMEM` / `TOKEN_CCTL` / `UTMACMDFLUSH` / `FENCE<->BAR` scheduling (A92).
+//! `UPRED_KEY=256`, predicate (`ELECT`/`UPLOP3`/`ULOP3`/`ULEA`/`VOTE`/`VOTEU`/`UFSETP`),
+//! `LDTM.xN` / `TOKEN_TMEM` / `TOKEN_CCTL` / `UTMACMDFLUSH` / `FENCE<->BAR` scheduling (A92), and
+//! `R2UR` / uniform-ALU -> `tcgen05` & TMA/bulk-copy silicon latency floors (A93).
 
 use cubit::pred_liveness::{pred_xfer, XferMode};
 use cubit::sync_class::{classify, scheduler_xfer, source_regs, token_reads, WriteBar};
@@ -417,5 +418,125 @@ fn sm103a_ulop3_trailing_upred_default_path_symmetry() {
     assert!(
         d_on.contains(&(true, UP + 4)) && !u_on.contains(&(true, UP + 4)),
         "CUBIT_SYNC_CLASSES=1 must treat trailing UP4 as dest and exclude it from uses: d={d_on:?} u={u_on:?}"
+    );
+}
+
+#[test]
+fn sm103a_r2ur_and_uiadd3_to_tcgen05_and_tma_floors_and_no_yield() {
+    let _guard = SYNC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let kernel = "\
+.entry sm103a_r2ur_utc_floors
+    .reg R0-R39
+    .param ptr out
+    MOV R2, 0x0 ;
+    UMOV UR4, 0x0 ;
+    UMOV UR5, 0x0 ;
+    UMOV UR6, 0x0 ;
+    UMOV UR7, 0x0 ;
+    UMOV UR8, 0x0 ;
+    UMOV UR9, 0x0 ;
+    UMOV UR10, 0x0 ;
+    UMOV UR11, 0x0 ;
+    UMOV UR12, 0x0 ;
+    UMOV UR13, 0x0 ;
+    UMOV UR14, 0x0 ;
+    UMOV UR15, 0x0 ;
+    UMOV UR16, 0x0 ;
+    UMOV UR17, 0x0 ;
+    R2UR.BROADCAST UR12, R2 ;
+    UTCHMMA gdesc[UR12], gdesc[UR14], tmem[UR6], tmem[UR16], idesc[UR17], !UPT ;
+    R2UR.BROADCAST UR14, R2 ;
+    UTCQMMA gdesc[UR14], gdesc[UR12], tmem[UR6], tmem[UR16], idesc[UR17], !UPT ;
+    UIADD3 UR14, UPT, UPT, UR14, 0x10, URZ ;
+    UTCQMMA gdesc[UR14], gdesc[UR12], tmem[UR6], tmem[UR16], idesc[UR17], !UPT ;
+    ULEA UR14, UR14, URZ, 0x1 ;
+    UTCQMMA gdesc[UR14], gdesc[UR12], tmem[UR6], tmem[UR16], idesc[UR17], !UPT ;
+    R2UR.BROADCAST UR8, R2 ;
+    UTCBAR [UR8], URZ ;
+    R2UR.BROADCAST UR6, R2 ;
+    UTCCP.T.S tmem[UR6], gdesc[UR10] ;
+    R2UR.BROADCAST UR8, R2 ;
+    UTCATOMSWS.FIND_AND_SET.ALIGN UP0, UR4, UR8 ;
+    R2UR.BROADCAST UR4, R2 ;
+    LDTM.x32 R4, tmem[UR4] ;
+    R2UR.BROADCAST UR6, R2 ;
+    UBLKCP.S.G [UR4], [UR6], UR10 ;
+    R2UR.BROADCAST UR7, R2 ;
+    UBLKCP.G.S [UR4], [UR7], UR10 ;
+    R2UR.BROADCAST UR10, R2 ;
+    UTMALDG.1D [UR4], [UR10] ;
+    R2UR.BROADCAST UR10, R2 ;
+    UTMASTG.2D [UR4], [UR10] ;
+    EXIT ;
+.endentry
+";
+    let (ok, fz, log) = run_asm_sm103a(
+        kernel,
+        &[
+            ("CUBIT_SYNC_CLASSES", "1"),
+            ("CUBIT_SCHED2", "1"),
+            ("CUBIT_SCHED2_LAT", "sm103a"),
+            ("CUBIT_DEP_VERIFY", "1"),
+        ],
+    );
+    assert!(ok, "sm_103a R2UR->tcgen05/TMA assembly failed:\n{log}");
+    assert!(
+        log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "expected clean DEP_VERIFY on scheduled R2UR->tcgen05/TMA kernel:\n{log}"
+    );
+    let insns: Vec<&str> = fz.lines().map(str::trim).filter(|l| l.starts_with('[')).collect();
+    // Every R2UR.BROADCAST feeding a Stage-0 consumer must carry S13 and NO yield flag (-).
+    let r2ur_lines: Vec<&str> = insns.iter().copied().filter(|l| l.contains("R2UR.BROADCAST")).collect();
+    assert_eq!(r2ur_lines.len(), 10, "expected 10 R2UR.BROADCAST probes:\n{fz}");
+    for line in &r2ur_lines {
+        assert!(
+            line.contains(":-:S13]"),
+            "R2UR.BROADCAST into Stage-0 tcgen05/LDTM/UBLKCP/UTMA* must carry S13 no-Y (sm_103a silicon floor=12, S12..S15+Y collapses to 0/592):\n{line}\n{fz}"
+        );
+    }
+    // UIADD3 and uniform-ALU sibling ULEA -> UTCQMMA u0 must carry S09 (closing defaults.mma_input=7 < silicon floor 8).
+    let uiadd = insns.iter().copied().find(|l| l.contains("UIADD3 UR14")).expect("UIADD3 UR14 line");
+    assert!(
+        uiadd.contains(":S09]") || uiadd.contains(":S10]"),
+        "UIADD3 -> UTCQMMA u0 must carry >= S09 (sm_103a silicon floor=8, ptxas=9):\n{uiadd}\n{fz}"
+    );
+    let ulea = insns.iter().copied().find(|l| l.contains("ULEA UR14")).expect("ULEA UR14 line");
+    assert!(
+        ulea.contains(":S09]") || ulea.contains(":S10]"),
+        "ULEA -> UTCQMMA u0 conservative sibling must carry >= S09 (closing defaults.mma_input=7):\n{ulea}\n{fz}"
+    );
+
+    // Lowering R2UR->UTCHMMA u0 from S13 to S11 and UIADD3->UTCQMMA u0 from S09 to S07 must be
+    // caught by CUBIT_DEP_VERIFY=1 as below a table cell.
+    let broken_r2ur = fz.replacen(":-:S13] R2UR.BROADCAST UR12, R2", ":-:S11] R2UR.BROADCAST UR12, R2", 1);
+    assert_ne!(broken_r2ur, fz, "expected S13 on R2UR.BROADCAST UR12 in:\n{fz}");
+    let (ok_b1, _, log_b1) = run_asm_sm103a(
+        &broken_r2ur,
+        &[
+            ("CUBIT_SYNC_CLASSES", "1"),
+            ("CUBIT_DEP_TABLE", "sm103a"),
+            ("CUBIT_DEP_VERIFY", "1"),
+        ],
+    );
+    assert!(ok_b1, "broken R2UR DEP_VERIFY assembly failed:\n{log_b1}");
+    assert!(
+        log_b1.contains("DEP_VERIFY 1 below a table cell"),
+        "DEP_VERIFY must catch R2UR->UTCHMMA u0 lowered to S11 as below a table cell:\n{log_b1}"
+    );
+
+    let broken_uiadd = fz.replacen("S09] UIADD3 UR14,", "S07] UIADD3 UR14,", 1);
+    assert_ne!(broken_uiadd, fz, "expected S09 on UIADD3 UR14 in:\n{fz}");
+    let (ok_b2, _, log_b2) = run_asm_sm103a(
+        &broken_uiadd,
+        &[
+            ("CUBIT_SYNC_CLASSES", "1"),
+            ("CUBIT_DEP_TABLE", "sm103a"),
+            ("CUBIT_DEP_VERIFY", "1"),
+        ],
+    );
+    assert!(ok_b2, "broken UIADD3 DEP_VERIFY assembly failed:\n{log_b2}");
+    assert!(
+        log_b2.contains("DEP_VERIFY 1 below a table cell"),
+        "DEP_VERIFY must catch UIADD3->UTCQMMA u0 lowered to S07 as below a table cell:\n{log_b2}"
     );
 }

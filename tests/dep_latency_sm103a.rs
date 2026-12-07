@@ -1553,3 +1553,161 @@ fn sm103a_async_tcgen05_utcqmma_not_capped_by_sync_mma_spacing_16() {
         "sync HMMA->HMMA at S04 must still trigger mma spacing 16:\n{hlog}"
     );
 }
+
+#[test]
+fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
+    let text = std::fs::read_to_string(TABLE_PATH)
+        .unwrap_or_else(|e| panic!("missing {TABLE_PATH}: {e}"));
+    let doc: Value = serde_json::from_str(&text).expect("valid JSON");
+    let cells = doc["cells"].as_array().expect("cells array");
+
+    // 675 prior cells + 49 new (25 silicon-measured + 24 conservative sibling) = 724 unique sorted cells.
+    assert_eq!(cells.len(), 724, "expected 724 cells in {TABLE_PATH}, got {}", cells.len());
+    let keys: Vec<(&str, &str, &str)> = cells
+        .iter()
+        .map(|c| {
+            (
+                c["producer"].as_str().expect("producer"),
+                c["consumer"].as_str().expect("consumer"),
+                c["role"].as_str().expect("role"),
+            )
+        })
+        .collect();
+    let mut sorted_keys = keys.clone();
+    sorted_keys.sort();
+    assert_eq!(keys, sorted_keys, "{TABLE_PATH} cells must stay strictly sorted by (producer, consumer, role)");
+    sorted_keys.dedup();
+    assert_eq!(sorted_keys.len(), 724, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
+
+    // K4-L..K4-L4 source-cell provenance stays honestly unchanged at 75 source cells / 252 rows.
+    let exp = &doc["provenance"]["k4l4_export"];
+    assert_eq!(exp["source_cells"].as_u64(), Some(30));
+    assert_eq!(exp["total_source_cells"].as_u64(), Some(75));
+    assert_eq!(exp["exported_rows"].as_u64(), Some(90));
+    assert_eq!(exp["total_exported_rows"].as_u64(), Some(252));
+
+    let find = |p: &str, c: &str, r: &str| {
+        cells
+            .iter()
+            .find(|x| x["producer"] == p && x["consumer"] == c && x["role"] == r)
+    };
+
+    // Exact 25 silicon-measured cells carrying explicit "silicon" provenance.
+    const MEASURED_25: [(&str, &str, &str, u64); 25] = [
+        ("R2UR", "LDTM", "u1", 13),
+        ("R2UR", "UBLKCP", "u0", 7),
+        ("R2UR", "UBLKCP", "u1", 13),
+        ("R2UR", "UTCATOMSWS", "u1", 13),
+        ("R2UR", "UTCBAR", "u0", 13),
+        ("R2UR", "UTCCP", "u0", 13),
+        ("R2UR", "UTCCP", "u1", 8),
+        ("R2UR", "UTCHMMA", "u0", 13),
+        ("R2UR", "UTCHMMA", "u1", 8),
+        ("R2UR", "UTCHMMA", "u2", 7),
+        ("R2UR", "UTCHMMA", "u4", 6),
+        ("R2UR", "UTCQMMA", "u0", 13),
+        ("R2UR", "UTCQMMA", "u2", 7),
+        ("R2UR", "UTCQMMA", "u4", 6),
+        ("R2UR", "UTMALDG", "u0", 8),
+        ("R2UR", "UTMALDG", "u1", 13),
+        ("R2UR", "UTMASTG", "u0", 8),
+        ("R2UR", "UTMASTG", "u1", 13),
+        ("UIADD3", "LDTM", "u1", 9),
+        ("UIADD3", "UBLKCP", "u1", 9),
+        ("UIADD3", "UTCBAR", "u0", 9),
+        ("UIADD3", "UTCCP", "u0", 9),
+        ("UIADD3", "UTCHMMA", "u0", 9),
+        ("UIADD3", "UTCQMMA", "u0", 9),
+        ("UIADD3", "UTMALDG", "u1", 9),
+    ];
+    for (p, c, r, want) in MEASURED_25 {
+        let cell = find(p, c, r).unwrap_or_else(|| panic!("missing measured cell {p} -> {c} {r}"));
+        assert_eq!(cell["L"].as_u64(), Some(want), "{p} -> {c} {r} must be L={want}");
+        assert!(
+            cell["silicon"].as_str().is_some_and(|s| !s.is_empty()),
+            "measured cell {p} -> {c} {r} must carry non-empty silicon provenance: {cell}"
+        );
+    }
+
+    // Exact 24 conservative sibling cells omitting "silicon" and stating conservative soundness floor.
+    const CONSERVATIVE_24: [(&str, &str, &str, u64); 24] = [
+        ("R2UR", "UBLKCP", "u2", 13),
+        ("R2UR", "UTCBAR", "u1", 13),
+        ("R2UR", "UTCHMMA", "u3", 13),
+        ("R2UR", "UTCIMMA", "u0", 13),
+        ("R2UR", "UTCIMMA", "u1", 13),
+        ("R2UR", "UTCIMMA", "u2", 13),
+        ("R2UR", "UTCIMMA", "u3", 13),
+        ("R2UR", "UTCIMMA", "u4", 13),
+        ("R2UR", "UTCMMA", "u0", 13),
+        ("R2UR", "UTCMMA", "u1", 13),
+        ("R2UR", "UTCMMA", "u2", 13),
+        ("R2UR", "UTCMMA", "u3", 13),
+        ("R2UR", "UTCMMA", "u4", 13),
+        ("R2UR", "UTCQMMA", "u1", 13),
+        ("R2UR", "UTCQMMA", "u3", 13),
+        ("R2UR", "UTCQMMA", "u5", 13),
+        ("R2UR", "UTMALDG", "u2", 13),
+        ("R2UR", "UTMASTG", "u2", 13),
+        ("UIADD3.X", "UTCQMMA", "u0", 9),
+        ("UIMAD", "UTCQMMA", "u0", 9),
+        ("ULEA", "UTCQMMA", "u0", 9),
+        ("ULOP3", "UTCQMMA", "u0", 9),
+        ("USEL", "UTCQMMA", "u0", 9),
+        ("USHF", "UTCQMMA", "u0", 9),
+    ];
+    for (p, c, r, want) in CONSERVATIVE_24 {
+        let cell = find(p, c, r).unwrap_or_else(|| panic!("missing conservative cell {p} -> {c} {r}"));
+        assert_eq!(cell["L"].as_u64(), Some(want), "{p} -> {c} {r} must be L={want}");
+        assert!(
+            cell.get("silicon").is_none(),
+            "conservative sibling {p} -> {c} {r} must omit silicon field: {cell}"
+        );
+        let basis = cell["basis"].as_str().unwrap_or("");
+        assert!(
+            basis.contains("conservative soundness floor"),
+            "conservative sibling {p} -> {c} {r} must state conservative soundness floor: {basis:?}"
+        );
+    }
+
+    // CUBIT_CELL_ROWS must refuse undercutting newly silicon-locked tcgen05/TMA cells.
+    let dir = std::env::temp_dir().join(format!(
+        "sm103a_r2ur_utc_cr_{}_{}",
+        std::process::id(),
+        SCRATCH.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("k.sass");
+    let out = dir.join("k.cubin");
+    std::fs::write(&src, SYNTHETIC_SM103A_KERNEL).unwrap();
+    let base_env = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm103a"),
+    ];
+    for (p, c, role, l) in [
+        ("R2UR", "UTCHMMA", "u0", 11u8),
+        ("R2UR", "UTCBAR", "u0", 11),
+        ("UIADD3", "UTCQMMA", "u0", 7),
+    ] {
+        let rf = dir.join(format!("refuse_{p}_{c}_{role}_{l}.json"));
+        std::fs::write(
+            &rf,
+            format!(
+                r#"{{"schema":"cubit-cell-rows-1","arch":"sm_103a","name":"bad","rows":[{{"kind":"trial","producer":"{p}","consumer":"{c}","role":"{role}","L":{l}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let mut cenv = base_env.to_vec();
+        cenv.push(("CUBIT_CELL_ROWS", rf.to_str().unwrap()));
+        let (rok, rlog) = cubit(
+            &["asm", "-t", ISA_SM103A, src.to_str().unwrap(), "-o", out.to_str().unwrap()],
+            &cenv,
+        );
+        assert!(
+            !rok && rlog.contains("silicon note"),
+            "{p} -> {c} {role} at {l} must be refused by silicon lock:\n{rlog}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
