@@ -1435,3 +1435,121 @@ fn sm103a_isetp_to_voteu_enforces_13_cycles_and_no_y_in_scheduler() {
         }
     }
 }
+
+#[test]
+fn sm103a_async_tcgen05_utcqmma_not_capped_by_sync_mma_spacing_16() {
+    let text = std::fs::read_to_string(TABLE_PATH).expect("read dep_latency_sm103a.json");
+    let doc: Value = serde_json::from_str(&text).expect("valid JSON");
+    let mma_res = doc["resources"]
+        .as_array()
+        .expect("resources array")
+        .iter()
+        .find(|r| r["name"] == "mma")
+        .expect("mma resource");
+    let members: Vec<&str> = mma_res["members"]
+        .as_array()
+        .expect("mma members")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    // Warp-synchronous HMMA/QMMA/IMMA/DMMA keep spacing 16, whereas Blackwell tcgen05
+    // asynchronous UTCQMMA/UTCHMMA are single-thread descriptor-issued back-to-back at S01/S02
+    // (putting UTCQMMA in spacing=16 makes adjacent UTCQMMA unschedulable since max stall is S15).
+    assert_eq!(mma_res["spacing"], 16);
+    assert!(members.contains(&"HMMA") && members.contains(&"QMMA"));
+    assert!(
+        !members.contains(&"UTCQMMA") && !members.contains(&"UTCHMMA"),
+        "async tcgen05 UTCQMMA/UTCHMMA must not be placed in sync mma spacing=16 resource: {members:?}"
+    );
+    // Keep UTCQMMA in mma.classes so defaults.mma_input = 7 still applies to its inputs.
+    let mma_classes: Vec<&str> = doc["mma"]["classes"]
+        .as_array()
+        .expect("mma.classes")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        mma_classes.contains(&"UTCQMMA"),
+        "UTCQMMA must stay in mma.classes (defaults.mma_input = 7): {mma_classes:?}"
+    );
+
+    // Adjacent UTCQMMA instructions (as emitted by ptxas at S01 in tcgen05 kernels) must
+    // assemble cleanly under CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=sm103a with 0 resource violations.
+    let tcgen05_kernel = "\
+.entry sm103a_utcqmma_back_to_back
+    .reg R0-R15
+    .param ptr out
+    UMOV UR8, 0x0 ;
+    UMOV UR10, 0x0 ;
+    UMOV UR14, 0x0 ;
+    UMOV UR24, 0x0 ;
+    UMOV UR32, 0x0 ;
+    UMOV UR34, 0x0 ;
+    UMOV UR36, 0x0 ;
+    UMOV UR38, 0x0 ;
+    UMOV UR72, 0x0 ;
+    UMOV UR73, 0x0 ;
+    UMOV UR74, 0x0 ;
+    UMOV UR75, 0x0 ;
+    UTCQMMA gdesc[UR38], gdesc[UR36], tmem[UR24], tmem[UR74], idesc[UR75], tmem[UR14], UPT ;
+    UTCQMMA gdesc[UR34], gdesc[UR32], tmem[UR24], tmem[UR72], idesc[UR73], tmem[UR14], UPT ;
+    EXIT ;
+.endentry
+";
+    let env = [
+        ("CUBIT_SYNC_CLASSES", "1"),
+        ("CUBIT_SCHED2", "1"),
+        ("CUBIT_SCHED2_LAT", "sm103a"),
+        ("CUBIT_DEP_VERIFY", "1"),
+    ];
+    let (ok, _fz, w, _, log) = build_sm103a(tcgen05_kernel, ISA_SM103A, &env);
+    assert!(ok, "adjacent UTCQMMA must assemble under CUBIT_SCHED2_LAT=sm103a:\n{log}");
+    assert!(
+        log.contains("0 below a resource spacing"),
+        "adjacent UTCQMMA must have 0 resource-spacing findings:\n{log}"
+    );
+    let u0 = w.iter().position(|x| x.3.starts_with("UTCQMMA gdesc[UR38]")).unwrap();
+    assert!(w[u0].2 <= 2, "adjacent UTCQMMA should not be inflated to S15: {:?}", w[u0]);
+
+    // Frozen ptxas-style S01 back-to-back UTCQMMA must pass DEP_VERIFY with 0 resource findings.
+    let frozen_s01 = "\
+.entry sm103a_utcqmma_frozen_s01
+    .reg R0-R15
+    .param ptr out
+    [B------:R-:W-:-:S01] UTCQMMA gdesc[UR38], gdesc[UR36], tmem[UR24], tmem[UR74], idesc[UR75], tmem[UR14], UPT ;
+    [B------:R-:W-:-:S01] UTCQMMA gdesc[UR34], gdesc[UR32], tmem[UR24], tmem[UR72], idesc[UR73], tmem[UR14], UPT ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let (fok, _, _, _, flog) = build_sm103a(
+        frozen_s01,
+        ISA_SM103A,
+        &[("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+    );
+    assert!(fok, "{flog}");
+    assert!(
+        flog.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+        "frozen S01 UTCQMMA->UTCQMMA must clear DEP_VERIFY cleanly:\n{flog}"
+    );
+
+    // Warp-synchronous HMMA -> HMMA must still be caught at distance < 16.
+    let sync_hmma_bad = "\
+.entry sm103a_hmma_spacing_still_16
+    .reg R0-R15
+    .param ptr out
+    [B------:R-:W-:-:S04] HMMA.16816.F32 R4, R8, R12, R4 ;
+    [B------:R-:W-:-:S05] HMMA.16816.F32 R0, R8, R12, R0 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let (hok, _, _, _, hlog) = build_sm103a(
+        sync_hmma_bad,
+        ISA_SM103A,
+        &[("CUBIT_DEP_TABLE", "sm103a"), ("CUBIT_DEP_VERIFY", "1")],
+    );
+    assert!(hok, "{hlog}");
+    assert!(
+        hlog.contains("1 below a resource spacing"),
+        "sync HMMA->HMMA at S04 must still trigger mma spacing 16:\n{hlog}"
+    );
+}

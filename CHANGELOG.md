@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-07 (B300 `sm_103a`: exclude async `tcgen05` `UTCQMMA` from sync `mma` resource `spacing: 16`, A91)
+
+- **Remove async `tcgen05` `UTCQMMA` from warp-synchronous `resources[mma]` (`spacing: 16`) in `tables/dep_latency_sm103a.json`** (`tables/dep_latency_sm103a.json`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A91):
+  Blackwell `tcgen05` `UTCQMMA` instructions are issued asynchronously by a single elected thread back-to-back at `S01`/`S02` (`39/39` pairs in Kimi K3.1 `experts_b4`, `10` adjacent at `S01`), so listing `UTCQMMA` inside warp-synchronous `resources[mma]` (`spacing: 16`, exceeding max stall `S15`) made adjacent `UTCQMMA` pairs unschedulable under `CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=sm103a` (`unresolved distance 15 < 16`) and raised `31` false `DEP res` findings under `CUBIT_DEP_VERIFY=1`. Keeps warp-synchronous `["HMMA", "QMMA", "IMMA", "DMMA"]` at `spacing: 16`, retains `UTCQMMA` in `mma.classes` (`defaults.mma_input = 7`), and preserves all `675` `sm_103a` pair cells (`K4-L..K4-L4` + `A89` `VOTEU L=13`). Zero changes to `tables/dep_latency_sm120.json` or the default assembly path.
+
 ## Unreleased — 2026-12-07 (ISA sync: remove bogus `2aE` reuse fields `shift: 109`/`121` from `PRMT_R_R_R_R` on `sm103a`/`sm100a`, A90)
 
 - **Remove bogus era-`2aE` `reuse` fields (`shift: 109` = `Y`, `shift: 121` = `B5`) from `PRMT_R_R_R_R` (`mod_groups[""]`) in `sm103a.json` and `sm100a.json`** (`tables/sm103a.json.gz`, `tables/sm100a.json.gz`, `tables/SOURCE.json`, `tests/sm103a_prmt_reuse_bits.rs`, `docs/KNOWN_ISSUES.md` A90; vendored from `blackwell-isa` `6e99a79aa2dd`):
