@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-07 (ISA sync: remove bogus `2aE` reuse fields `shift: 109`/`121` from `PRMT_R_R_R_R` on `sm103a`/`sm100a`, A90)
+
+- **Remove bogus era-`2aE` `reuse` fields (`shift: 109` = `Y`, `shift: 121` = `B5`) from `PRMT_R_R_R_R` (`mod_groups[""]`) in `sm103a.json` and `sm100a.json`** (`tables/sm103a.json.gz`, `tables/sm100a.json.gz`, `tables/SOURCE.json`, `tests/sm103a_prmt_reuse_bits.rs`, `docs/KNOWN_ISSUES.md` A90; vendored from `blackwell-isa` `6e99a79aa2dd`):
+  eliminates false `.reuse` decoding on operand 3 whenever `Y=1` (`bit 109`) or operand 2 whenever `B5` (`bit 121`) is set, which previously flipped `bit 123` / `bit 122` on re-encode (`15` strict 128-bit round-trip mismatches in `sm_103a` `tcgen05` `q11` kernels -> **`28 016 / 28 016 = 100.0 %` strict-exact**). Audited all four tables (`sm100a`, `sm103a`, `sm120`, `sm121a`): `sm120.json` and `sm121a.json` are untouched (`0` scheduling-bit reuse overlaps; byte-for-byte identical), genuine reuse bits `122`/`123` on `PRMT_R_R_R_R` stay intact, and `instruction_forms`/`encoding_variants`/`0` baked control bits stay unchanged.
+
 ## Unreleased — 2026-12-06 (B300 `sm_103a` conservative `ISETP -> VOTEU` soundness floor `L = 13`, A89)
 
 - **Add conservative `ISETP`/`FSETP`/`DSETP`/`HSETP2`/`PLOP3`/`ELECT`/`LOP3` -> `VOTEU` (`role = "p"`, `L = 13`) soundness cells to `tables/dep_latency_sm103a.json` (`668 -> 675` pair cells) and guard `VOTEU` vector-predicate holds in `flag_rule::guard_sm103a_carry_yield`** (`tables/dep_latency_sm103a.json`, `src/flag_rule.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A89):
