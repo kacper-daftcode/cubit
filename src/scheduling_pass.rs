@@ -2367,10 +2367,12 @@ pub(crate) fn load_addr_gprs(insn: &Instruction) -> Vec<u8> {
     // use a single 32-bit address register.
     let wide = matches!(op,
         "LDG" | "LDGX" | "LDGSTS" | "LD" | "ATOM" | "ATOMG" | "RED" | "REDG" | "LDGDEPBAR");
+    let skip_rz = crate::sync_class::enabled();
     let mut out = Vec::new();
     let mut push = |r: u8| {
+        if skip_rz && r == 255 { return; }
         out.push(r);
-        if wide && r < 255 { out.push(r + 1); }
+        if wide && r < if skip_rz { 254 } else { 255 } { out.push(r + 1); }
     };
     for operand in &insn.operands {
         match operand {
@@ -5907,7 +5909,11 @@ fn reallocate_barriers_in(
         } else { Vec::new() }
     };
     for idx in 0..n {
-        if insns[idx].hand_sched { continue; }
+        if insns[idx].hand_sched
+            || (sync_on && crate::sync_class::never_executes(&insns[idx]))
+        {
+            continue;
+        }
         let late: Vec<u8> = late_operands(idx);
         if late.is_empty() { continue; }
         if !insn_can_set_write_bar(&insns[idx], table) { continue; } // rb shares the same field encoding
