@@ -102,6 +102,10 @@ pub const TOKEN_MBAR: u16 = 0x4001;
 pub const TOKEN_CCTL: u16 = 0x4002;
 /// The TMEM readout behind `LDTM.xN` before `SYNCS.ARRIVE` releases TMEM back to the MMA warp.
 pub const TOKEN_TMEM: u16 = 0x4004;
+/// CTA register-pool release behind `USETMAXREG.DEALLOC.CTAPOOL` before subsequent use.
+pub const TOKEN_REGPOOL: u16 = 0x4005;
+/// CTA memory-barrier completion (`MEMBAR.ALL.CTA` `:R<bar>`) waited by `FENCE.VIEW.ASYNC`.
+pub const TOKEN_MEMBAR: u16 = 0x4006;
 
 /// What a write barrier of a synchronisation word stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +187,9 @@ pub fn classify(insn: &Instruction) -> Option<SyncClass> {
             }
         }
         "ARRIVES" => SyncClass::new("copy arrive", 1, true).waits(&[TOKEN_MBAR]),
-        "FENCE" => SyncClass::new("async-proxy fence", 2, true).wb(WriteBar::Token(TOKEN_FENCE)),
+        "FENCE" => SyncClass::new("async-proxy fence", 2, true)
+            .wb(WriteBar::Token(TOKEN_FENCE))
+            .waits(&[TOKEN_MEMBAR, TOKEN_TMEM]),
         "UBLKCP" => {
             // `.S.G` = global -> shared (the load: ptxas issues it at S12), `.G.S` the store
             let load = insn.opcode_full.contains(".S.G") || insn.opcode_full.contains(".S.S");
@@ -191,10 +197,15 @@ pub fn classify(insn: &Instruction) -> Option<SyncClass> {
         }
         "UTMALDG" => SyncClass::new("tensor-map load", 12, false).late().waits(&[TOKEN_FENCE]),
         "UTMASTG" => SyncClass::new("tensor-map store", 1, true).late().waits(&[TOKEN_FENCE]),
+        "UTMAPF" => SyncClass::new("tensor-map prefetch", 1, true).late().waits(&[TOKEN_CCTL]),
         "UTMACCTL" => SyncClass::new("tma cache control", 1, true).late().waits(&[TOKEN_CCTL]),
-        "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA" => SyncClass::new("tcgen05 mma", 1, true).late().waits(&[TOKEN_FENCE]),
+        "UGETNEXTWORKID" => SyncClass::new("clc work request", 6, true).late().waits(&[TOKEN_FENCE, TOKEN_MBAR]),
+        "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA" | "UTCOMMA" => {
+            SyncClass::new("tcgen05 mma", 1, true).late().waits(&[TOKEN_FENCE])
+        }
         "UTCCP" => SyncClass::new("tcgen05 smem->tmem copy", 1, true).late().waits(&[TOKEN_FENCE]),
         "UTCBAR" => SyncClass::new("tcgen05 mbarrier arrive", 1, true).late().waits(&[TOKEN_FENCE]),
+        "STTM" => SyncClass::new("tcgen05 tmem store", 1, true).late().waits(&[TOKEN_FENCE]),
         "UTCATOMSWS" if matches!(insn.operands.first(), Some(Operand::UReg { is_zero: true, .. })) => {
             // `UTCATOMSWS.AND URZ, URn`: deallocates TMEM without returning a result; reads URn late.
             SyncClass::new("tcgen05 tmem dealloc", 1, true).late()
@@ -230,8 +241,8 @@ pub fn classify(insn: &Instruction) -> Option<SyncClass> {
             if has(insn, "TRY_ALLOC") {
                 SyncClass::new("register-pool allocation", 2, true).wb(WriteBar::Result)
             } else {
-                // DEALLOC: a hardware interlock (ptxas: S00)
-                SyncClass::new("register-pool release", 0, false)
+                // DEALLOC: async CTA reg-pool release (ptxas: S00 no-Y; W<bar> waited on sm_10x)
+                SyncClass::new("register-pool release", 0, false).wb(WriteBar::Token(TOKEN_REGPOOL))
             }
         }
         "NANOSLEEP" => SyncClass::new("sleep", 5, true),
@@ -304,6 +315,10 @@ pub fn desc_label_ur(s: &str) -> Option<(u8, bool)> {
 }
 
 fn tma_rank(insn: &Instruction) -> u16 {
+    if insn.opcode_full.contains(".GATHER4") {
+        // 1 col + 4 row indices => extra = 1 + 5 = 6 => tracks UR+0..UR+6 (7 URs).
+        return 5;
+    }
     for (m, r) in [(".5D", 5), (".4D", 4), (".3D", 3), (".2D", 2), (".1D", 1)] {
         if insn.opcode_full.contains(m) {
             return r;
@@ -346,11 +361,26 @@ pub fn source_regs(insn: &Instruction) -> Vec<(bool, u16)> {
         }
     };
     let op = insn.opcode.as_str();
-    let is_utc_mma = matches!(op, "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA");
+    let is_utc_mma = matches!(op, "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA" | "UTCOMMA");
     let mut addr_ord = 0usize;
     for (op_idx, o) in insn.operands.iter().enumerate() {
         match o {
-            Operand::Reg { num, .. } => push(false, *num as u16),
+            Operand::Reg { num, .. } => {
+                push(false, *num as u16);
+                // `STTM.xN tmem[URn], Rm`: reads N consecutive GPRs Rm..Rm+N-1 (e.g. .x2/.x16/.x32).
+                if op == "STTM" && *num < 255 {
+                    let w: u16 = insn
+                        .opcode_full
+                        .split('.')
+                        .find_map(|seg| seg.strip_prefix('x').and_then(|d| d.parse::<u16>().ok()))
+                        .unwrap_or(1);
+                    for r in 1..w {
+                        if (*num as u16) + r < 255 {
+                            push(false, *num as u16 + r);
+                        }
+                    }
+                }
+            }
             Operand::UReg { num, is_zero, .. } if !*is_zero => push(true, *num as u16),
             Operand::Pred { num, .. } if *num < 7 => {
                 // On SYNCS.PHASECHK, operand 0 is the predicate result (not a source).
@@ -390,6 +420,23 @@ pub fn source_regs(insn: &Instruction) -> Vec<(bool, u16)> {
                                     // [UR_tmap]: 64-bit tensor map address pair UR_tmap:UR_tmap+1.
                                     push(true, *u as u16 + 1);
                                 }
+                            }
+                            "UTMAPF" => {
+                                if addr_ord == 0 {
+                                    // [UR_coords]: `rank` consecutive coordinate URs (no smem/mbar!).
+                                    let extra = tma_rank(insn).saturating_sub(1);
+                                    for k in 1..=extra {
+                                        if (*u as u16) + k < 255 {
+                                            push(true, *u as u16 + k);
+                                        }
+                                    }
+                                } else if addr_ord == 1 && *u < 254 {
+                                    // [UR_tmap]: 64-bit tensor map address pair UR_tmap:UR_tmap+1.
+                                    push(true, *u as u16 + 1);
+                                }
+                            }
+                            "UGETNEXTWORKID" => {
+                                // Both [URn] (addr_ord 0) and [URn+1] (addr_ord 1) are single 32-bit SMEM addrs.
                             }
                             "UBLKCP" => {
                                 // Operand 0 ([UR_dst]): always a 2-UR pair — (smem_dst, mbarrier) for .S.G/.S.S,
@@ -441,6 +488,24 @@ pub fn source_regs(insn: &Instruction) -> Vec<(bool, u16)> {
     out
 }
 
+/// Registers guarded by a synchronisation word's `:R` read barrier.
+///
+/// On `sm_100a`/`sm_103a`, `SYNCS.PHASECHK.*` reads `[URn]` in Stage-0 (already guarded by
+/// `uALU -> SYNCS = 9` / `R2UR -> SYNCS = 13`), so its `:R` read barrier guards GPR operands only
+/// (phase register `Rm` and any GPR address base `[Ra+URn]`). Likewise `STTM.xN tmem[URn], Rm`
+/// latches `tmem[URn]` at Stage-0 (`R2UR -> STTM = 13`, `UIADD3 -> STTM = 9`), so its `:R` guards
+/// only data GPRs `Rm..Rm+N-1`.
+pub fn late_read_regs(insn: &Instruction, is_sm10x: bool) -> Vec<(bool, u16)> {
+    let regs = source_regs(insn);
+    if is_sm10x
+        && ((insn.opcode == "SYNCS" && has(insn, "PHASECHK")) || insn.opcode == "STTM")
+    {
+        regs.into_iter().filter(|(u, _)| !*u).collect()
+    } else {
+        regs
+    }
+}
+
 /// True when the word names its operands itself (see `source_regs`): the generic scan of
 /// `scheduling_pass::src_regs` treats operand 0 as a destination.
 pub fn owns_operands(insn: &Instruction) -> bool {
@@ -452,14 +517,18 @@ pub fn owns_operands(insn: &Instruction) -> bool {
                 | "UBLKCP"
                 | "UTMALDG"
                 | "UTMASTG"
+                | "UTMAPF"
                 | "UTMACMDFLUSH"
                 | "UTMACCTL"
+                | "UGETNEXTWORKID"
                 | "UTCQMMA"
                 | "UTCHMMA"
                 | "UTCIMMA"
                 | "UTCMMA"
+                | "UTCOMMA"
                 | "UTCCP"
                 | "UTCBAR"
+                | "STTM"
                 | "LDGDEPBAR"
                 | "DEPBAR"
                 | "FENCE"

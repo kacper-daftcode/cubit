@@ -758,15 +758,15 @@ fn sm103a_uniform_only_ldl_stl_address_operands_are_priced_and_waited() {
     let (ok, fz, w, _, log) = build_sm103a(kernel, ISA_SM103A, &env);
     assert!(ok, "asm sm103a LDL/STL [UR] probe failed:\n{log}");
 
-    // ULEA UR6 -> @!P2 LDL [UR6] and ULEA UR10 -> STL.128 [UR10] MUST be priced at >= 10
-    // (defaults.uniform = 10 on sm_103a; previously dropped to S01 with DEP_VERIFY [0,0,0,0]).
+    // ULEA UR6 -> @!P2 LDL [UR6] and ULEA UR10 -> STL.128 [UR10] MUST be priced at >= 9
+    // (uniform_alu_to_stage0 = 9 on sm_103a; silicon floor 8 + 1 margin).
     assert!(
-        dist(&w, "ULEA UR6", "@!P2 LDL R20, [UR6]") >= 10,
-        "ULEA UR6 -> LDL [UR6] must be priced (>= 10):\n{w:?}"
+        dist(&w, "ULEA UR6", "@!P2 LDL R20, [UR6]") >= 9,
+        "ULEA UR6 -> LDL [UR6] must be priced (>= 9):\n{w:?}"
     );
     assert!(
-        dist(&w, "ULEA UR10", "STL.128 [UR10]") >= 10,
-        "ULEA UR10 -> STL.128 [UR10] must be priced (>= 10):\n{w:?}"
+        dist(&w, "ULEA UR10", "STL.128 [UR10]") >= 9,
+        "ULEA UR10 -> STL.128 [UR10] must be priced (>= 9):\n{w:?}"
     );
     // S2UR UR7 -> @!P2 LDL [UR7+0x8] must carry a write barrier on S2UR, waited before/on LDL.
     let s2ur_w = w.iter().find(|x| x.3.starts_with("S2UR UR7")).unwrap();
@@ -787,8 +787,8 @@ fn sm103a_uniform_only_ldl_stl_address_operands_are_priced_and_waited() {
     );
 
     // Lowering ULEA UR6 -> LDL [UR6] or ULEA UR10 -> STL.128 [UR10] to S01 MUST be caught by DEP_VERIFY.
-    let bad_ldl = fz.replacen("S10] ULEA UR6,", "S01] ULEA UR6,", 1);
-    assert_ne!(bad_ldl, fz, "expected S10 on ULEA UR6 in:\n{fz}");
+    let bad_ldl = fz.replacen("S09] ULEA UR6,", "S01] ULEA UR6,", 1);
+    assert_ne!(bad_ldl, fz, "expected S09 on ULEA UR6 in:\n{fz}");
     let (vok1, _, _, _, vlog1) = build_sm103a(
         &bad_ldl,
         ISA_SM103A,
@@ -800,8 +800,8 @@ fn sm103a_uniform_only_ldl_stl_address_operands_are_priced_and_waited() {
         "DEP_VERIFY must catch lowered ULEA UR6 -> LDL [UR6]:\n{vlog1}"
     );
 
-    let bad_stl = fz.replacen("S10] ULEA UR10,", "S01] ULEA UR10,", 1);
-    assert_ne!(bad_stl, fz, "expected S10 on ULEA UR10 in:\n{fz}");
+    let bad_stl = fz.replacen("S09] ULEA UR10,", "S01] ULEA UR10,", 1);
+    assert_ne!(bad_stl, fz, "expected S09 on ULEA UR10 in:\n{fz}");
     let (vok2, _, _, _, vlog2) = build_sm103a(
         &bad_stl,
         ISA_SM103A,
@@ -1461,7 +1461,8 @@ fn sm103a_async_tcgen05_utcqmma_not_capped_by_sync_mma_spacing_16() {
         !members.contains(&"UTCQMMA") && !members.contains(&"UTCHMMA"),
         "async tcgen05 UTCQMMA/UTCHMMA must not be placed in sync mma spacing=16 resource: {members:?}"
     );
-    // Keep UTCQMMA in mma.classes so defaults.mma_input = 7 still applies to its inputs.
+    // Async tcgen05 UTCQMMA is excluded from warp-synchronous mma.classes (priced via explicit
+    // cells and domain-typed uniform defaults instead of defaults.mma_input = 7).
     let mma_classes: Vec<&str> = doc["mma"]["classes"]
         .as_array()
         .expect("mma.classes")
@@ -1469,8 +1470,8 @@ fn sm103a_async_tcgen05_utcqmma_not_capped_by_sync_mma_spacing_16() {
         .filter_map(|v| v.as_str())
         .collect();
     assert!(
-        mma_classes.contains(&"UTCQMMA"),
-        "UTCQMMA must stay in mma.classes (defaults.mma_input = 7): {mma_classes:?}"
+        !mma_classes.contains(&"UTCQMMA"),
+        "async tcgen05 UTCQMMA must not be in warp-sync mma.classes: {mma_classes:?}"
     );
 
     // Adjacent UTCQMMA instructions (as emitted by ptxas at S01 in tcgen05 kernels) must
@@ -1561,8 +1562,8 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    // 675 prior cells + 49 A93 cells + 2 A96 LDTM:u2 conservative cells = 726 unique sorted cells.
-    assert_eq!(cells.len(), 726, "expected 726 cells in {TABLE_PATH}, got {}", cells.len());
+    // 726 prior cells + A102 CUTLASS Mode A (+26), 47-pair UMOV/uALU/R2UR, and UTCOMMA.4X cells = 870.
+    assert_eq!(cells.len(), 870, "expected 870 cells in {TABLE_PATH}, got {}", cells.len());
     let keys: Vec<(&str, &str, &str)> = cells
         .iter()
         .map(|c| {
@@ -1577,7 +1578,7 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     sorted_keys.sort();
     assert_eq!(keys, sorted_keys, "{TABLE_PATH} cells must stay strictly sorted by (producer, consumer, role)");
     sorted_keys.dedup();
-    assert_eq!(sorted_keys.len(), 726, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
+    assert_eq!(sorted_keys.len(), 870, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
 
     // K4-L..K4-L4 source-cell provenance stays honestly unchanged at 75 source cells / 252 rows.
     let exp = &doc["provenance"]["k4l4_export"];
@@ -1719,7 +1720,7 @@ fn sm103a_table_carries_conservative_ldtm_u2_cells() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    assert_eq!(cells.len(), 726, "expected 726 cells in {TABLE_PATH}, got {}", cells.len());
+    assert_eq!(cells.len(), 870, "expected 870 cells in {TABLE_PATH}, got {}", cells.len());
     let exp = &doc["provenance"]["k4l4_export"];
     assert_eq!(exp["total_source_cells"].as_u64(), Some(75));
     assert_eq!(exp["total_exported_rows"].as_u64(), Some(252));

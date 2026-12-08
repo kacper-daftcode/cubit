@@ -321,8 +321,8 @@ fn sm103a_ublkcp_all_directions_ur_pairs_and_gs_barriers() {
     let blk_line = fz.lines().find(|l| l.contains("UBLKCP.G.S")).expect("UBLKCP.G.S line");
     let umov_line = fz.lines().find(|l| l.contains("UMOV UR39, 0xdead")).expect("UMOV UR39 line");
     assert!(
-        uiadd_line.contains(":S10]"),
-        "UIADD3 UR39 must carry full 10-cy RAW stall before UBLKCP.G.S:\n{fz}"
+        uiadd_line.contains(":S09]"),
+        "UIADD3 UR39 must carry Stage-0 9-cy RAW stall before UBLKCP.G.S:\n{fz}"
     );
     assert!(
         blk_line.contains(":R0:"),

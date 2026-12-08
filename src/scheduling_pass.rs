@@ -2014,13 +2014,24 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                         if *num <= 255 - r { out.push((false, *num as u16 + r as u16)); }
                     }
                 }
-                // tcgen05 LDTM.xN (e.g. `LDTM.x8 R4, tmem[UR5]`): writes N consecutive GPRs Rd..Rd+N.
+                // tcgen05 LDTM.xN:
+                // - 1-dest `LDTM.xN Rd, tmem[UR]`: writes N consecutive GPRs Rd..Rd+N-1.
+                // - 2-dest `LDTM.F32.*.STAT.xN Rd_stat, Rd_vec, tmem[UR]`: operand 0 is the scalar
+                //   stat dest (`Rd_stat` or `RZ`), operand 1 is the N-reg vector dest `Rd_vec..+N`.
                 if op == "LDTM" {
                     let w: u16 = insn.opcode_full.split('.').find_map(|seg| {
                         seg.strip_prefix('x').and_then(|d| d.parse::<u16>().ok())
                     }).unwrap_or(1);
-                    for r in 1..w {
-                        if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
+                    if let Some(Operand::Reg { num: vnum, .. }) = insn.operands.get(1) {
+                        if *vnum < 255 {
+                            for r in 0..w {
+                                if (*vnum as u16) + r < 255 { out.push((false, *vnum as u16 + r)); }
+                            }
+                        }
+                    } else if *num < 255 {
+                        for r in 1..w {
+                            if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
+                        }
                     }
                 }
                 // LDSM writes `ldsm_stsm_width(insn)` consecutive GPRs (e.g. `LDSM.8.MT1616.2 R64`
@@ -2245,9 +2256,12 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     let ufsetp_2up = op == "UFSETP"
         && matches!(insn.operands.first(), Some(Operand::UPred { .. }))
         && matches!(insn.operands.get(1), Some(Operand::UPred { .. }));
+    let ldtm_2dest = op == "LDTM"
+        && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
+        && matches!(insn.operands.get(1), Some(Operand::Reg { .. }));
     let start = if is_store(op) || is_reduction(op) { 0 }
         else if let Some(rd) = atom_rd_index(insn) { rd + 1 }
-        else if shfl_pd_rd || r2ur_pd_urd || ufsetp_2up
+        else if shfl_pd_rd || r2ur_pd_urd || ufsetp_2up || ldtm_2dest
             || (insn.opcode_full.contains(".256")
                 && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
                 && matches!(insn.operands.get(1), Some(Operand::Reg { .. }))) { 2 }
@@ -3263,8 +3277,15 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
         // sources charged to it (the look-ahead deficit); in the default model what its own
         // sources asked for.
         if crate::sync_class::enabled() {
+            let is_sm10x = table.is_some_and(|t| matches!(t.target_sm(), 100 | 103));
             if let Some(c) = crate::sync_class::classify(&insns[i]) {
-                let floor = crate::sync_class::stall_of(insns, i, &c);
+                let utmaldg_10x = is_sm10x && insns[i].opcode == "UTMALDG";
+                let floor = if utmaldg_10x {
+                    // sm_103a/sm_100a: UTMALDG issues at S02:Y (ptxas 13.3); SM120 stays S12:-.
+                    2
+                } else {
+                    crate::sync_class::stall_of(insns, i, &c)
+                };
                 let carried = if st.stage3 { insns[i].ctrl.stall } else { phase1_stall };
                 // (a never-executed pad carries nothing of its opcode's class: the legaliser
                 // adds what the instruction behind it needs)
@@ -3276,7 +3297,8 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
                     carried.max(floor)
                 };
                 insns[i].ctrl.stall = s;
-                insns[i].ctrl.yield_flag = c.yield_flag && s != 0 && s < 12;
+                let y_allowed = c.yield_flag || utmaldg_10x;
+                insns[i].ctrl.yield_flag = y_allowed && s != 0 && s < 12;
             } else if crate::sync_class::is_unlisted_transfer(&insns[i]) {
                 // a register-indirect branch is a branch: S05 with yield (ptxas: 58 of 58 `BRX`)
                 insns[i].ctrl.stall = insns[i].ctrl.stall.max(crate::sync_class::TRANSFER_STALL);
@@ -3304,6 +3326,10 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             } else if crate::sync_class::enters_collective(insns, i) {
                 // nothing is in flight when the warp's mask changes (ptxas: S07, no yield)
                 insns[i].ctrl.stall = insns[i].ctrl.stall.max(crate::sync_class::COLLECTIVE_ENTRY_STALL);
+                insns[i].ctrl.yield_flag = false;
+            } else if is_sm10x && insns.get(i + 1).is_some_and(|w| w.opcode == "USETMAXREG") {
+                // sm_10x ptxas places S08 no-Y immediately before USETMAXREG.{DEALLOC,TRY_ALLOC}.
+                insns[i].ctrl.stall = insns[i].ctrl.stall.max(8);
                 insns[i].ctrl.yield_flag = false;
             } else if crate::sync_class::collective_region(insns, i).is_some() && insn_needs_write_bar(&insns[i], table, true) {
                 // the region's shuffle: both barriers, waited by ENDCOLLECTIVE right behind it
@@ -3918,7 +3944,9 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
             continue;
         }
         out.read_barriers += 1;
-        late_uniform[i] = crate::sync_class::classify(x).is_some_and(|c| c.late_operands);
+        // STTM (sm_10x) latches tmem[URn] in Stage-0; only its GPR data operands are read late.
+        late_uniform[i] = x.opcode != "STTM"
+            && crate::sync_class::classify(x).is_some_and(|c| c.late_operands);
         let mut srcs = src_regs(x);
         if late_uniform[i] {
             for r in crate::sync_class::source_regs(x) {
@@ -5492,10 +5520,23 @@ fn reallocate_barriers_in(
     // barrier, the next word of the family waits it; and the acquire's `CCTL.IVALL` reads what
     // the `.STRONG` load in front of it writes (the invalidate waits the load's barrier).
     let sync_on = crate::sync_class::enabled();
+    let is_sm10x_table = table.is_some_and(|t| matches!(t.target_sm(), 100 | 103));
     if sync_on {
         for i in 0..n {
             if let Some(crate::sync_class::WriteBar::Token(t)) = crate::sync_class::classify(&insns[i]).map(|c| c.write_bar) {
                 writes[i].push(t);
+                // sm_10x USETMAXREG.DEALLOC.CTAPOOL: wait TOKEN_REGPOOL at the first non-NOP/non-EXIT
+                // instruction on the fall-through path (leaves DEALLOC immediately before EXIT bare).
+                if is_sm10x_table && t == crate::sync_class::TOKEN_REGPOOL {
+                    if let Some(w) = ((i + 1)..n).find(|&k| {
+                        let kop = insns[k].opcode.as_str();
+                        kop != "NOP" && kop != "ELECT" && !crate::sync_class::never_executes(&insns[k])
+                    }) {
+                        if insns[w].opcode != "EXIT" && !reads[w].contains(&t) {
+                            reads[w].push(t);
+                        }
+                    }
+                }
             }
             // tcgen05 LDTM reads TMEM asynchronously: tag its write barrier with TOKEN_TMEM so a
             // following SYNCS.ARRIVE does not release TMEM back to the MMA warp while LDTM is live.
@@ -5933,12 +5974,16 @@ fn reallocate_barriers_in(
                 }
             }
             v
-        } else if sync_on && insn_needs_write_bar(&insns[idx], table, true) && crate::sync_class::classify(&insns[idx]).is_none() {
+        } else if sync_on
+            && op != "LDTM"
+            && insn_needs_write_bar(&insns[idx], table, true)
+            && crate::sync_class::classify(&insns[idx]).is_none()
+        {
             // CUBIT_SYNC_CLASSES: every scoreboarded producer reads its register operands in its
             // own pipe, after issue -- `SHFL` (62 of the 64 in fc1 carry a read barrier under
             // ptxas: `[R2:W3] SHFL.IDX PT, R8, R4, RZ, 0x1f` ... `[B--2---] MOV R4, R9`), `MUFU`,
-            // `F2I` / `I2F`, `POPC` / `FLO`. The barrier is set only where an overwriter stands
-            // in front of the result's first waiter.
+            // `F2I` / `I2F`, `POPC` / `FLO`. Note: `LDTM` (incl. `LDTM.F32.MAX.STAT.xN`) reads
+            // `tmem[URn]` in Stage-0 and MUST NEVER emit a `:R` read barrier on sm_10x.
             let dests = dest_gprs(&insns[idx]);
             let mut v: Vec<u8> = Vec::new();
             for (u, r) in src_regs(&insns[idx]) {
@@ -6015,18 +6060,46 @@ fn reallocate_barriers_in(
     if sync_on {
         for idx in 0..n {
             if insns[idx].hand_sched { continue; }
-            let Some(c) = crate::sync_class::classify(&insns[idx]) else { continue };
-            if !c.late_operands { continue; }
-            let opk: Vec<u16> = crate::sync_class::source_regs(&insns[idx]).into_iter().map(|(u, r)| rk(u, r)).collect();
+            let Some(sc) = crate::sync_class::classify(&insns[idx]) else { continue };
+            if !sc.late_operands { continue; }
+            let opk: Vec<u16> = crate::sync_class::late_read_regs(&insns[idx], is_sm10x_table)
+                .into_iter()
+                .map(|(u, r)| rk(u, r))
+                .collect();
             if opk.is_empty() { continue; }
             let c = cfg.as_ref().expect("the control-flow graph exists under the switch");
-            let (waiters, on) = c.first_overwriters(&writes, idx, &opk, &raw_stop[idx], rb_early);
+            // WriteBar::Token producers (e.g. consecutive SYNCS.EXCH.64 init runs) must NOT
+            // truncate WAR scanning at raw_stop[idx] (the next SYNCS.EXCH.64 overwriting
+            // TOKEN_MBAR), which dropped :R across init runs.
+            let stop_slice: &[usize] = match sc.write_bar {
+                crate::sync_class::WriteBar::Token(_) => &[],
+                _ => &raw_stop[idx],
+            };
+            let (mut waiters, mut on) = c.first_overwriters(&writes, idx, &opk, stop_slice, rb_early);
+            // UTCATOMSWS.AND URZ, URn (tcgen05.dealloc): even if URn is never overwritten before
+            // EXIT, arm :R and wait on the immediately following waitable op.
+            if waiters.is_empty() && insns[idx].opcode == "UTCATOMSWS" {
+                if let Some(w) = ((idx + 1)..n.min(idx + 4)).find(|&k| can_wait[k] && !insns[k].hand_sched) {
+                    waiters = vec![w];
+                    on = (idx..=w).collect();
+                }
+            }
             if waiters.is_empty() { continue; }
             if policy && insns[idx].opcode_full.starts_with("SYNCS.ARRIVE") {
                 arrive_uses.push((uses.len(), idx));
             }
             uses.push(BarUse { setters: vec![idx], waiters, is_rb: true, segs: crate::cfg_flow::runs(&on) });
             pin_of.push(None);
+        }
+        // MEMBAR.ALL.CTA -> FENCE.VIEW.ASYNC on sm_10x: MEMBAR arms a read barrier (:R<bar>)
+        // waited directly by the immediately following FENCE.VIEW.ASYNC.
+        if is_sm10x_table {
+            for idx in 0..n.saturating_sub(1) {
+                if !insns[idx].hand_sched && insns[idx].opcode == "MEMBAR" && insns[idx + 1].opcode == "FENCE" {
+                    uses.push(BarUse { setters: vec![idx], waiters: vec![idx + 1], is_rb: true, segs: vec![(idx, idx + 1)] });
+                    pin_of.push(None);
+                }
+            }
         }
     }
 
@@ -7007,7 +7080,7 @@ fn reallocate_barriers_in(
                     // never_waits() practice unchanged.
                     if sync_on
                         && table.is_some_and(|t| matches!(t.target_sm(), 100 | 103))
-                        && insns[w].opcode == "SYNCS"
+                        && matches!(insns[w].opcode.as_str(), "SYNCS" | "FENCE")
                         && !insns[w].hand_sched
                     {
                         inject_wait[w] |= 1 << b;
@@ -7077,7 +7150,10 @@ fn reallocate_barriers_in(
     }
     let is_sm10x = table.is_some_and(|t| matches!(t.target_sm(), 100 | 103));
     for j in 0..n {
-        if inject_wait[j] != 0 && !insns[j].hand_sched && (can_wait[j] || (sync_on && is_sm10x && insns[j].opcode == "SYNCS")) {
+        if inject_wait[j] != 0
+            && !insns[j].hand_sched
+            && (can_wait[j] || (sync_on && is_sm10x && matches!(insns[j].opcode.as_str(), "SYNCS" | "FENCE")))
+        {
             insns[j].ctrl.wait_mask |= inject_wait[j];
         }
     }

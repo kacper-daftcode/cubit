@@ -113,6 +113,87 @@ struct DefaultsJson {
     uguard: Option<u8>,
     pred_operand: u8,
     uniform: u8,
+    /// Optional domain-typed uniform defaults (sm_103a silicon-certified; `None` on sm_120).
+    #[serde(default)]
+    uniform_from_umov: Option<u8>,
+    #[serde(default)]
+    uniform_alu_to_uniform: Option<u8>,
+    #[serde(default)]
+    uniform_alu_to_vector: Option<u8>,
+    #[serde(default)]
+    uniform_alu_to_stage0: Option<u8>,
+    #[serde(default)]
+    r2ur_to_uniform: Option<u8>,
+    #[serde(default)]
+    r2ur_to_vector: Option<u8>,
+    #[serde(default)]
+    r2ur_to_stage0: Option<u8>,
+}
+
+fn is_uniform_alu_class(c: &str) -> bool {
+    matches!(
+        c,
+        "UIADD3"
+            | "UIADD3.X"
+            | "ULEA"
+            | "ULOP3"
+            | "UPRMT"
+            | "UIMAD"
+            | "USEL"
+            | "UISETP"
+            | "USHF"
+            | "UFLO"
+            | "UPOPC"
+            | "UBREV"
+            | "UIMNMX"
+            | "UVIMNMX"
+            | "UFADD"
+            | "UFMUL"
+            | "UFFMA"
+            | "UFSEL"
+            | "UF2FP"
+            | "UFSETP"
+            | "UP2UR"
+    )
+}
+
+fn is_uniform_consumer(cc: &str) -> bool {
+    is_uniform_alu_class(cc) || matches!(cc, "UMOV" | "UPLOP3")
+}
+
+fn is_stage0_uniform_consumer(cc: &str, role: &str) -> bool {
+    matches!(
+        cc,
+        "LDCU"
+            | "STTM"
+            | "LDTM"
+            | "SYNCS"
+            | "UGETNEXTWORKID"
+            | "UTCBAR"
+            | "UTCCP"
+            | "UTCATOMSWS"
+            | "UTCSHIFT"
+            | "UBLKCP"
+            | "UBLKPF"
+            | "UBLKRED"
+            | "CCTL"
+            | "UTMACCTL"
+            | "UTMAREDG"
+            | "LDS"
+            | "STS"
+            | "LDL"
+            | "STL"
+            | "LDG"
+            | "STG"
+            | "ATOMS"
+            | "ATOMG"
+            | "ATOM"
+            | "RED"
+            | "REDG"
+            | "ARRIVES"
+    ) || (matches!(cc, "UTMALDG" | "UTMASTG" | "UTMAPF") && role != "u0")
+        || (matches!(cc, "UTCHMMA" | "UTCQMMA" | "UTCIMMA" | "UTCMMA" | "UTCOMMA")
+            && matches!(role, "u0" | "u1" | "u3" | "u5"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -289,7 +370,21 @@ impl DepLatTable {
             cells_high: HashMap::new(),
             result_high: None,
             producer_forms: Vec::new(),
-            defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, uguard: None, pred_operand: 0, uniform: 0 },
+            defaults: DefaultsJson {
+                data: 0,
+                mma_input: 0,
+                guard: 0,
+                uguard: None,
+                pred_operand: 0,
+                uniform: 0,
+                uniform_from_umov: None,
+                uniform_alu_to_uniform: None,
+                uniform_alu_to_vector: None,
+                uniform_alu_to_stage0: None,
+                r2ur_to_uniform: None,
+                r2ur_to_vector: None,
+                r2ur_to_stage0: None,
+            },
             mma: MmaJson { classes: Vec::new(), to_mma_accumulate: 0, to_data: 0, to_waw: 0 },
             resources: Vec::new(),
             variable: HashSet::new(),
@@ -321,7 +416,21 @@ impl DepLatTable {
             cells_high: HashMap::new(),
             result_high: None,
             producer_forms: Vec::new(),
-            defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, uguard: None, pred_operand: 0, uniform: 0 },
+            defaults: DefaultsJson {
+                data: 0,
+                mma_input: 0,
+                guard: 0,
+                uguard: None,
+                pred_operand: 0,
+                uniform: 0,
+                uniform_from_umov: None,
+                uniform_alu_to_uniform: None,
+                uniform_alu_to_vector: None,
+                uniform_alu_to_stage0: None,
+                r2ur_to_uniform: None,
+                r2ur_to_vector: None,
+                r2ur_to_stage0: None,
+            },
             mma: MmaJson {
                 classes: mma_classes.clone(),
                 to_mma_accumulate: 29,
@@ -685,7 +794,29 @@ impl DepLatTable {
                 } else if role == "p" {
                     self.defaults.pred_operand
                 } else if key >= KEY_UNI {
-                    self.defaults.uniform
+                    if cons.opcode_full.starts_with("BRA.DIV") {
+                        self.defaults.uniform
+                    } else if pc == "UMOV" {
+                        self.defaults.uniform_from_umov.unwrap_or(self.defaults.uniform)
+                    } else if pc == "R2UR" {
+                        if is_stage0_uniform_consumer(&cc, role) {
+                            self.defaults.r2ur_to_stage0.unwrap_or(self.defaults.uniform)
+                        } else if is_uniform_consumer(&cc) {
+                            self.defaults.r2ur_to_uniform.unwrap_or(self.defaults.uniform)
+                        } else {
+                            self.defaults.r2ur_to_vector.unwrap_or(self.defaults.uniform)
+                        }
+                    } else if is_uniform_alu_class(&pc) {
+                        if is_stage0_uniform_consumer(&cc, role) {
+                            self.defaults.uniform_alu_to_stage0.unwrap_or(self.defaults.uniform)
+                        } else if is_uniform_consumer(&cc) {
+                            self.defaults.uniform_alu_to_uniform.unwrap_or(self.defaults.uniform)
+                        } else {
+                            self.defaults.uniform_alu_to_vector.unwrap_or(self.defaults.uniform)
+                        }
+                    } else {
+                        self.defaults.uniform
+                    }
                 } else {
                     self.defaults.data
                 }
@@ -1039,7 +1170,14 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
                 if *u < 255 && (KEY_UNI..KEY_UPRED).contains(&key) =>
             {
                 let rel = (key - KEY_UNI) as i32 - (*u as i32);
-                if rel == 0 || (rel > 0 && rel <= 6 && matches!(cons.opcode.as_str(), "UTMALDG" | "UTMASTG" | "UBLKCP" | "CCTL" | "UTMACCTL")) {
+                if rel == 0
+                    || (rel > 0
+                        && rel <= 6
+                        && matches!(
+                            cons.opcode.as_str(),
+                            "UTMALDG" | "UTMASTG" | "UTMAPF" | "UBLKCP" | "CCTL" | "UTMACCTL"
+                        ))
+                {
                     out.push(format!("u{pos}"));
                 }
             }
@@ -1356,7 +1494,11 @@ pub(crate) fn needs_of(
         let prod = &insns[d];
         if key >= KEY_BAR {
             if sem[c].bar_uses.contains(&((key - KEY_BAR) as u8)) && d != c {
-                out.push(Need { key, def: d, need: t.barrier_arm, kind: "barrier-arm", res: None, defaulted: false });
+                // USETMAXREG.DEALLOC.CTAPOOL is a hardware-interlock S00 barrier setter;
+                // ptxas waits its W<bar> immediately on the next instruction (0 cy).
+                if !(prod.opcode == "USETMAXREG" && prod.opcode_full.contains("DEALLOC")) {
+                    out.push(Need { key, def: d, need: t.barrier_arm, kind: "barrier-arm", res: None, defaulted: false });
+                }
             }
             continue;
         }

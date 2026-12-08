@@ -266,7 +266,7 @@ pub fn kind(insn: &Instruction) -> Kind {
     match insn.opcode.as_str() {
         "NOP" => Kind::Nop,
         "QMMA" | "HMMA" | "IMMA" | "DMMA" | "BMMA" | "OMMA" | "QGMMA" | "HGMMA" | "IGMMA" | "BGMMA"
-        | "UTCMMA" | "UTCQMMA" | "UTCHMMA" | "UTCIMMA" => Kind::Mma,
+        | "UTCMMA" | "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCOMMA" => Kind::Mma,
         "LDS" | "LDG" | "LDC" | "LDCU" | "LDL" | "LDGSTS" | "LD" | "LDGX" | "LDSM" | "LDTM" | "ATOM"
         | "ATOMG" | "ATOMS" | "RED" | "REDG" | "REDS" | "REDUX" | "S2R" | "S2UR" | "TEX" | "TLD" | "TXQ"
         | "UTMALDG" | "UTMAPF" | "UTCATOMSWS" | "UTCCP" | "UBLKCP" => Kind::Load,
