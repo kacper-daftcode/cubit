@@ -242,10 +242,6 @@ WRITTEN_CELLS = [
      "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
                 "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 90.17% not-good, >=4 100.00% good, stale "
                 "control 100.00% stale)"},
-    {"producer": "MOV", "consumer": "IADD", "role": "r1", "L": 5,
-     "basis": "silicon law (b115a/b115b bridge): MOV -> IADD.64 r1 three-column floor 5 | 5 | 5",
-     "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
-                "400-W limit: 5 | 5 | 5 across six occupancies, >=5 100.00% good, stale control 100.00% stale)"},
     {"producer": "MOV", "consumer": "IADD", "role": "r2", "L": 5,
      "basis": "silicon law (b115a): MOV -> IADD.64 r2 three-column floor 5 | 5 | 5",
      "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
@@ -1250,8 +1246,8 @@ def main():
     doc["provenance"]["silicon"].append(SINGLE_GPU_B114_PROVENANCE)
     doc["provenance"]["silicon"].append(
         "SM120 three-column silicon law (b115a + b115b, Server Edition | Workstation Edition alone | Workstation "
-        "Edition at 400-W limit, six occupancies, 100.00% stale controls, 0 errors): adds 25 new cells (bridge "
-        "MOV -> IADD r1 = 5, 14 b115a keys, 10 b115b keys), updates MOV -> MOV r1 (6 -> 5), promotes I2FP -> FMUL r1 "
+        "Edition at 400-W limit, six occupancies, 100.00% stale controls, 0 errors): adds 24 new cells "
+        "(14 b115a keys, 10 b115b keys), updates MOV -> MOV r1 (6 -> 5), promotes I2FP -> FMUL r1 "
         "(5) and USHF -> UIMAD u1 (4) from single-GPU b114 to three-column law, adds result_high IMAD.WIDE -> IMAD r2 = 4, "
         "exempts STG r1 in 64-bit CS2R producer_forms, and keeps F2FP.UNPACK -> STS r1h = 1 (1 | 1 | 1) behind "
         "CUBIT_CELL_ROWS to preserve pinned SM120 attention cubins and memstall byte-identity"

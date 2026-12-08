@@ -1562,8 +1562,8 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    // 726 prior cells + A102 CUTLASS Mode A (+26), 47-pair UMOV/uALU/R2UR, and UTCOMMA.4X cells = 870.
-    assert_eq!(cells.len(), 870, "expected 870 cells in {TABLE_PATH}, got {}", cells.len());
+    // 726 prior cells + A102 CUTLASS Mode A (+26), 47-pair UMOV/uALU/R2UR, UTCOMMA.4X, UIMAD->UMOV=7, and UMOV->BRA.DIV=3 = 872.
+    assert_eq!(cells.len(), 872, "expected 872 cells in {TABLE_PATH}, got {}", cells.len());
     let keys: Vec<(&str, &str, &str)> = cells
         .iter()
         .map(|c| {
@@ -1578,7 +1578,7 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     sorted_keys.sort();
     assert_eq!(keys, sorted_keys, "{TABLE_PATH} cells must stay strictly sorted by (producer, consumer, role)");
     sorted_keys.dedup();
-    assert_eq!(sorted_keys.len(), 870, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
+    assert_eq!(sorted_keys.len(), 872, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
 
     // K4-L..K4-L4 source-cell provenance stays honestly unchanged at 75 source cells / 252 rows.
     let exp = &doc["provenance"]["k4l4_export"];
@@ -1720,7 +1720,7 @@ fn sm103a_table_carries_conservative_ldtm_u2_cells() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    assert_eq!(cells.len(), 870, "expected 870 cells in {TABLE_PATH}, got {}", cells.len());
+    assert_eq!(cells.len(), 872, "expected 872 cells in {TABLE_PATH}, got {}", cells.len());
     let exp = &doc["provenance"]["k4l4_export"];
     assert_eq!(exp["total_source_cells"].as_u64(), Some(75));
     assert_eq!(exp["total_exported_rows"].as_u64(), Some(252));

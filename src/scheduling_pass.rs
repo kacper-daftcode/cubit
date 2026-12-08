@@ -69,11 +69,16 @@ pub static DEP_LEGALISER_FOLLOWS: std::sync::atomic::AtomicBool = std::sync::ato
 /// `CUBIT_SCHED2_LAT`): without it the margins are all that stands behind a memory word.
 /// `cubit asm` refuses the variable without the table, and any value but `table`
 /// ([`mem_stall_request`]). Unset: nothing changes.
-pub fn mem_stall_from_table() -> bool {
-    matches!(mem_stall_request(), Ok(true))
-        && std::env::var("CUBIT_SCHED2").is_ok()
+/// True when the `CUBIT_SCHED2` + `CUBIT_SCHED2_LAT` dependency-latency legaliser runs behind
+/// `schedule()` and `reallocate_barriers()` ([`DEP_LEGALISER_FOLLOWS`]).
+fn dep_lat_active() -> bool {
+    std::env::var("CUBIT_SCHED2").is_ok()
         && std::env::var("CUBIT_SCHED2_LAT").is_ok_and(|v| !v.is_empty() && v != "0")
         && DEP_LEGALISER_FOLLOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn mem_stall_from_table() -> bool {
+    matches!(mem_stall_request(), Ok(true)) && dep_lat_active()
 }
 
 // `CUBIT_SCHED2_MEMSTALL=table`: the words on which the first pass wrote the retirement stall of
@@ -775,6 +780,91 @@ pub fn sb_kind_request() -> Result<Option<SbKind>, String> {
     }
 }
 
+/// True when `sm_10x` Mode A (`CUBIT_SYNC_CLASSES=1` + `CUBIT_WAIT_POLICY=1` on `sm_100a`/`sm_103a`)
+/// defaults (`wide + drained=paths + apart + P0-4e`) apply. SM120 is always `false`.
+fn sm10x_mode_a_default(table: Option<&IsaTable>) -> bool {
+    table.is_some_and(|t| matches!(t.target_sm(), 100 | 103))
+        && crate::sync_class::enabled()
+        && wait_policy()
+        && !unswitched()
+}
+
+/// Effective `SbKind`: honours explicit `CUBIT_SB_KIND` (including `"0"` -> `None`); defaults to
+/// `SbKind::Wide` on `sm_10x` Mode A, `None` on SM120.
+fn effective_sb_kind(table: Option<&IsaTable>) -> Option<SbKind> {
+    if std::env::var("CUBIT_SB_KIND").is_ok() {
+        sb_kind_request().ok().flatten()
+    } else if sm10x_mode_a_default(table) {
+        Some(SbKind::Wide)
+    } else {
+        None
+    }
+}
+
+/// Effective `sb_apart`: honours explicit `CUBIT_SB_APART` (`"0"` disables); defaults ON on
+/// `sm_10x` Mode A, OFF on SM120.
+fn effective_sb_apart(table: Option<&IsaTable>) -> bool {
+    if std::env::var("CUBIT_SB_APART").is_ok() {
+        sb_apart()
+    } else {
+        sm10x_mode_a_default(table)
+    }
+}
+
+/// Effective `wait_drained` mode: honours explicit `CUBIT_WAIT_DRAINED` (`"0"` disables); defaults
+/// to `Drained::Paths` on `sm_10x` Mode A, `None` on SM120.
+fn effective_wait_drained(table: Option<&IsaTable>) -> Option<crate::wait_drained::Drained> {
+    if std::env::var("CUBIT_WAIT_DRAINED").is_ok() {
+        crate::wait_drained::request().ok().flatten()
+    } else if sm10x_mode_a_default(table) {
+        Some(crate::wait_drained::Drained::Paths)
+    } else {
+        None
+    }
+}
+
+/// `P0-4e` (`no_early_wait_alias`): default ON on `sm_10x` Mode A (disable with
+/// `CUBIT_SB_NO_EARLY_ALIAS=0`), strictly opt-in (`CUBIT_SB_NO_EARLY_ALIAS=1`) on SM120.
+fn sb_no_early_alias(table: Option<&IsaTable>) -> bool {
+    match std::env::var("CUBIT_SB_NO_EARLY_ALIAS").ok().as_deref() {
+        Some("1") => !unswitched(),
+        Some("0") => false,
+        _ => sm10x_mode_a_default(table),
+    }
+}
+
+/// Long-latency write-barrier producers eligible for `P0-4e` (`no_early_wait_alias`).
+/// Short read-barrier stores (`STS`/`STG`) are intentionally excluded so they never displace
+/// long-horizon loads.
+fn is_p04e_long_wb(insn: &Instruction) -> bool {
+    matches!(insn.opcode.as_str(), "LDTM" | "MUFU" | "LDL" | "LDG" | "FENCE")
+        || (insn.opcode == "SYNCS" && insn.opcode_full.contains("PHASECHK"))
+}
+
+/// Blackwell tcgen05 async read-barrier producers that share `SB0` under `wide`.
+fn is_tcgen05_async_rb(insn: &Instruction) -> bool {
+    matches!(
+        insn.opcode.as_str(),
+        "UTCCP" | "UTCBAR" | "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA" | "UTCOMMA"
+    )
+}
+
+/// True when `insn` is a `SYNCS.PHASECHK.*` mbarrier phase check.
+fn is_syncs_phasechk(insn: &Instruction) -> bool {
+    insn.opcode == "SYNCS" && insn.opcode_full.contains("PHASECHK")
+}
+
+/// True when `insns[idx]` is the `NANOSLEEP` inside a 4-instruction
+/// `SYNCS.PHASECHK.TRYWAIT ; @!Pp NANOSLEEP ; @!Pp SYNCS.PHASECHK ; @!Pp BRA` spin loop.
+fn is_syncs_spin_nanosleep(insns: &[Instruction], idx: usize) -> bool {
+    idx >= 1
+        && idx + 2 < insns.len()
+        && insns[idx].opcode == "NANOSLEEP"
+        && is_syncs_phasechk(&insns[idx - 1])
+        && is_syncs_phasechk(&insns[idx + 1])
+        && insns[idx + 2].opcode == "BRA"
+}
+
 /// A load from global memory with a result on a write barrier: `LDG` in every form, an atomic
 /// with a result -- the loads the clause (G) of [`SbKind`] speaks of.
 fn is_global_load(insn: &Instruction) -> bool {
@@ -1019,6 +1109,22 @@ pub(crate) fn insn_needs_write_bar(insn: &Instruction, table: Option<&IsaTable>,
     if op == "CS2R" {
         return false;
     }
+    // sm_10x P0-4b: LEPC is a fixed-latency PC read (ptxas schedules S07:- with 0 write barriers)
+    // when the sm_10x dependency-latency legaliser (`CUBIT_SCHED2=1` + `CUBIT_SCHED2_LAT`, where
+    // `producer_forms[LEPC] = 7` raises S07) is active. Without the dep-latency legaliser (default
+    // `cubit asm` or plain `CUBIT_SCHED2=1`), keep LEPC's scoreboard write barrier so Phase 1 never
+    // leaves `LEPC -> consumer` under-stalled at S04:Y with no `:W`.
+    if op == "LEPC"
+        && sched2
+        && table.is_some_and(|t| matches!(t.target_sm(), 100 | 103))
+        && dep_lat_active()
+    {
+        return false;
+    }
+    // sm_10x: FCHK writes its predicate result asynchronously via a scoreboard write barrier.
+    if op == "FCHK" && table.is_some_and(|t| matches!(t.target_sm(), 100 | 103)) {
+        return true;
+    }
     // BUG-108 (TS2-WIDEX i235): IMAD/UIMAD (all forms, INCLUDING the .WIDE
     // pair-writers) are fixed-latency ALU — hardware does NOT scoreboard
     // them, consumers are synchronised by the producer stall only
@@ -1172,7 +1278,7 @@ fn insn_can_set_write_bar(insn: &Instruction, table: Option<&IsaTable>) -> bool 
 
 fn is_pred_writer(op: &str) -> bool {
     matches!(op,
-        "ISETP" | "ISETP3" | "FSETP" | "DSETP" | "HSETP2" |
+        "ISETP" | "ISETP3" | "FSETP" | "DSETP" | "HSETP2" | "FCHK" |
         "PSETP" | "PLOP3" | "UPLOP3" | "UISETP" | "UFSETP" |
         "IMNMX" | "UIMNMX" | "VIMNMX" | "UVIMNMX"
     )
@@ -1773,9 +1879,7 @@ impl SchedulerState {
                 || std::env::var("CUBIT_SCHED2_YIELD").ok().as_deref() == Some("loads"),
             yield_loads: std::env::var("CUBIT_SCHED2").is_ok()
                 && std::env::var("CUBIT_SCHED2_YIELD").ok().as_deref() == Some("loads"),
-            dep_lat: std::env::var("CUBIT_SCHED2").is_ok()
-                && std::env::var("CUBIT_SCHED2_LAT").is_ok_and(|v| !v.is_empty() && v != "0")
-                && DEP_LEGALISER_FOLLOWS.load(std::sync::atomic::Ordering::Relaxed),
+            dep_lat: dep_lat_active(),
             mem_war_stall: std::env::var("CUBIT_SCHED2_NOMEMSTALL").is_err() && !mem_stall_from_table(),
             mem_table: mem_stall_from_table(),
             recycle_drain: std::env::var("CUBIT_RECYCLE_DRAIN").ok().and_then(|s| s.parse().ok()).unwrap_or(8),
@@ -3027,7 +3131,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
         // CUBIT_SCHED2: the learned non-load variable-latency producers (S2UR/B2R/MUFU/
         // F2I/I2F/FLO/POPC) likewise get their OWN barrier — they are not memory loads and
         // must not share a counting load batch (ptxas gives each its own scoreboard).
-        let no_batch = op == "REDUX" || op == "SHFL"
+        let no_batch = op == "REDUX" || op == "SHFL" || op == "FCHK"
             || (st.sched2 && is_variable_latency_sched2(op));
         if !is_load || no_batch { st.current_load_barrier = None; st.current_batch_count = 0; st.current_batch_kind = 0; }
         if is_load && st.sched2 && !no_batch {
@@ -3113,10 +3217,22 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             let needs_new = st.current_load_barrier.is_none() || st.current_batch_count >= max_batch;
             let b = if needs_new {
                 let b = st.alloc_barrier();
-                if st.pending_drain != 0 { insns[i].ctrl.wait_mask |= st.pending_drain; st.pending_drain = 0; insns[i].ctrl.stall = insns[i].ctrl.stall.max(recycle_drain); }
+                if st.pending_drain != 0 {
+                    insns[i].ctrl.wait_mask |= st.pending_drain;
+                    st.pending_drain = 0;
+                    if !sm10x_mode_a_default(table) {
+                        insns[i].ctrl.stall = insns[i].ctrl.stall.max(recycle_drain);
+                    }
+                }
                 st.current_load_barrier = Some(b); st.current_batch_count = 1; b
             } else {
-                if st.pending_drain != 0 { insns[i].ctrl.wait_mask |= st.pending_drain; st.pending_drain = 0; insns[i].ctrl.stall = insns[i].ctrl.stall.max(recycle_drain); }
+                if st.pending_drain != 0 {
+                    insns[i].ctrl.wait_mask |= st.pending_drain;
+                    st.pending_drain = 0;
+                    if !sm10x_mode_a_default(table) {
+                        insns[i].ctrl.stall = insns[i].ctrl.stall.max(recycle_drain);
+                    }
+                }
                 st.current_batch_count += 1; st.current_load_barrier.unwrap()
             };
             insns[i].ctrl.write_bar = b;
@@ -3944,8 +4060,11 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
             continue;
         }
         out.read_barriers += 1;
-        // STTM (sm_10x) latches tmem[URn] in Stage-0; only its GPR data operands are read late.
-        late_uniform[i] = x.opcode != "STTM"
+        // STTM and SYNCS.PHASECHK.* latch their uniform address `[URn]` in Stage-0;
+        // only their GPR operands (`Rm..Rm+N-1` / phase reg `Rm` / base `Ra`) are read late.
+        let stage0_uniform_addr = x.opcode == "STTM"
+            || (x.opcode == "SYNCS" && x.opcode_full.contains("PHASECHK"));
+        late_uniform[i] = !stage0_uniform_addr
             && crate::sync_class::classify(x).is_some_and(|c| c.late_operands);
         let mut srcs = src_regs(x);
         if late_uniform[i] {
@@ -5365,7 +5484,7 @@ pub fn reallocate_barriers(insns: &mut [Instruction], table: Option<&IsaTable>) 
         None
     };
     let before = before.as_deref();
-    let clause = sb_kind_request().ok().flatten();
+    let clause = effective_sb_kind(table);
     if !const_alone() {
         match clause {
             None => {
@@ -5595,6 +5714,15 @@ fn reallocate_barriers_in(
     let policy = wait_policy() && cfg.is_some();
     // CUBIT_LOAD_COVER: the uses a younger shared load stands for -- neither coloured nor written
     let cover = load_cover() && cfg.is_some();
+    let sm10x_mode_a = sm10x_mode_a_default(table);
+    let same_guard = |a: &Instruction, b: &Instruction| -> bool {
+        match (&a.guard, &b.guard) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.pred == y.pred && x.negated == y.negated && x.uniform == y.uniform,
+            _ => false,
+        }
+    };
+    let hand_sched_flags: Vec<bool> = insns.iter().map(|x| x.hand_sched).collect();
     let mut covered: Vec<usize> = Vec::new();
     let mut not_written: Vec<usize> = Vec::new();
     let mut arrive_uses: Vec<(usize, usize)> = Vec::new();
@@ -5773,7 +5901,7 @@ fn reallocate_barriers_in(
             std::env::var("CUBIT_SHARED_BATCH").ok().as_deref() == Some("1");
         // (a synchronisation word's result / token is never batched: its own scoreboard)
         let is_sync_word = |k: usize| sync_on && crate::sync_class::classify(&insns[k]).is_some();
-        let batchable = !is_variable_latency_sched2(op) && op != "REDUX" && op != "SHFL" && !is_sync_word(i);
+        let batchable = !is_variable_latency_sched2(op) && op != "REDUX" && op != "SHFL" && op != "FCHK" && !is_sync_word(i);
         let kind = load_kind_sched2(op);
         let w0 = width_of(insns[i].opcode_full.as_str());
         let key0 = load_addr_key(&insns[i]);
@@ -5793,9 +5921,24 @@ fn reallocate_barriers_in(
                 let prodj = insn_needs_write_bar(&insns[j], table, true)
                     && !is_warp_mma(opj) && can_wb[j] && !insns[j].hand_sched;
                 if prodj {
-                    let batchablej = !is_variable_latency_sched2(opj) && opj != "REDUX" && opj != "SHFL" && !is_sync_word(j);
+                    let batchablej = !is_variable_latency_sched2(opj) && opj != "REDUX" && opj != "SHFL" && opj != "FCHK" && !is_sync_word(j);
                     if !batchablej || load_kind_sched2(opj) != kind
                         || opj != op || width_of(insns[j].opcode_full.as_str()) != w0 { break; }
+                    if sm10x_mode_a && !same_guard(&insns[i], &insns[j]) {
+                        break;
+                    }
+                    if sm10x_mode_a && op == "LDTM" {
+                        let r0 = first_readers(&[group[0]]).into_iter().min();
+                        let rj = first_readers(&[j]).into_iter().min();
+                        if let (Some(r0), Some(rj)) = (r0, rj) {
+                            let r_min = r0.min(rj);
+                            let reads_both = reads[r_min].iter().any(|r| writes[group[0]].contains(r))
+                                && reads[r_min].iter().any(|r| writes[j].contains(r));
+                            if r0.abs_diff(rj) > 2 && !reads_both {
+                                break;
+                            }
+                        }
+                    }
                     if !(kind == 2 && shared_batch_unsafe) {
                         // memory loads: provably same-line only; non-memory producers
                         // (no address operand -> (None, None)) stay class-batchable
@@ -5923,6 +6066,96 @@ fn reallocate_barriers_in(
         i = if const_batch[i].is_some() { i + 1 } else { last + 1 };
     }
 
+    // sm_10x Mode A (`BUG-4` / `F3` / `REG-1` / `GAP-3` cold prologue & pre-inner-loop unpinning):
+    // an unguarded `LDCU` / `S2UR` (non-loop or outer-loop pre-header) or non-loop prologue `LDG`
+    // whose consumer sits inside/behind an inner loop would otherwise pin `SB4`/`SB5` across every
+    // iteration of the inner mainloop (`bf16`/`fp8` `wb[31,222]`, `fp4` `wb[42,45]`, `fmha`/`mla`
+    // `S2UR UR37` & `LDCU UR38/UR46`). Drain it on an UNGUARDED (`!guarded[k]`) instruction at the
+    // end of its straight-line block (strictly post-dominating all setters before any branch or
+    // inner-loop header) so scoreboards stay free inside inner mainloops with zero RAW risk.
+    if sm10x_mode_a {
+        if let Some(c) = cfg.as_ref() {
+            for (u, use_) in uses.iter_mut().enumerate() {
+                if use_.is_rb
+                    || pin_of[u].is_some()
+                    || use_.setters.is_empty()
+                    || use_.waiters.is_empty()
+                {
+                    continue;
+                }
+                let base_ltop = ltop[use_.setters[0]];
+                let all_same_loop = use_.setters.iter().all(|&s| ltop[s] == base_ltop);
+                if !all_same_loop {
+                    continue;
+                }
+                let all_ldcu_or_s2ur = use_.setters.iter().all(|&s| {
+                    matches!(insns[s].opcode.as_str(), "LDCU" | "S2UR")
+                        && !guarded[s]
+                        && !insns[s].hand_sched
+                });
+                let all_ldg = !all_ldcu_or_s2ur
+                    && base_ltop == usize::MAX
+                    && use_.setters.iter().all(|&s| {
+                        insns[s].opcode == "LDG"
+                            && !guarded[s]
+                            && !insns[s].hand_sched
+                    });
+                if !all_ldcu_or_s2ur && !all_ldg {
+                    continue;
+                }
+                let first_s = *use_.setters.iter().min().unwrap();
+                let last_s = *use_.setters.iter().max().unwrap();
+                if !(first_s..last_s).all(|m| c.succ[m].len() == 1 && c.succ[m][0] == m + 1) {
+                    continue;
+                }
+                let spans_inner_loop = use_.segs.iter().any(|&(a, b)| {
+                    (a..=b.min(n - 1)).any(|k| ltop[k] != usize::MAX && ltop[k] != base_ltop)
+                });
+                let span: usize = use_.segs.iter().map(|&(a, b)| b.saturating_sub(a) + 1).sum();
+                if all_ldg || base_ltop != usize::MAX {
+                    if !spans_inner_loop {
+                        continue;
+                    }
+                } else if !spans_inner_loop && span <= 128 {
+                    continue;
+                }
+                let mut end_bb = last_s;
+                while end_bb + 1 < n
+                    && c.succ[end_bb].len() == 1
+                    && c.succ[end_bb][0] == end_bb + 1
+                    && c.pred[end_bb + 1].len() == 1
+                    && ltop[end_bb + 1] == base_ltop
+                    && !use_.waiters.contains(&(end_bb + 1))
+                {
+                    end_bb += 1;
+                }
+                if end_bb <= last_s || !use_.waiters.iter().all(|&w| w > end_bb || w < first_s) {
+                    continue;
+                }
+                let w_early = ((last_s + 1)..=end_bb)
+                    .rev()
+                    .find(|&k| {
+                        can_wait[k]
+                            && !guarded[k]
+                            && !insns[k].hand_sched
+                            && !matches!(insns[k].opcode.as_str(), "LDCU" | "LDG" | "S2UR")
+                    })
+                    .or_else(|| {
+                        ((last_s + 1)..=end_bb)
+                            .rev()
+                            .find(|&k| can_wait[k] && !guarded[k] && !insns[k].hand_sched)
+                    });
+                if let Some(we) = w_early {
+                    use_.waiters = vec![we];
+                    use_.segs = vec![(first_s, we)];
+                    for &s in &use_.setters {
+                        raw_stop[s] = vec![we];
+                    }
+                }
+            }
+        }
+    }
+
     // ---- WAR: read-barriers on memory ops whose late operands are overwritten ----
     // CUBIT_SB_SHARE policy: early release of far WAR uses (see war_overwriter::early).
     let sb_share_policy = sb_share_enabled();
@@ -6017,7 +6250,22 @@ fn reallocate_barriers_in(
                 vec![(idx, e)]
             }
             Some(c) => {
-                let (w, on) = c.first_overwriters(&writes, idx, &opk, &raw_stop[idx], rb_early);
+                let (w, on) = if sm10x_mode_a && insn_is_store(&insns[idx], table) {
+                    c.first_overwriters_with_loop_stop(
+                        &writes,
+                        idx,
+                        &opk,
+                        &raw_stop[idx],
+                        rb_early,
+                        &ltop,
+                        &lback,
+                        &guarded,
+                        &hand_sched_flags,
+                        &can_wait,
+                    )
+                } else {
+                    c.first_overwriters(&writes, idx, &opk, &raw_stop[idx], rb_early)
+                };
                 waiters = w;
                 crate::cfg_flow::runs(&on)
             }
@@ -6075,7 +6323,10 @@ fn reallocate_barriers_in(
                 crate::sync_class::WriteBar::Token(_) => &[],
                 _ => &raw_stop[idx],
             };
-            let (mut waiters, mut on) = c.first_overwriters(&writes, idx, &opk, stop_slice, rb_early);
+            // P0-4a: STTM defers its :R read barrier to the actual GPR overwriter of Rm..Rm+N-1
+            // rather than truncating prematurely onto an adjacent `@!P BRA` (`rb_early = None`).
+            let sync_rb_early = if insns[idx].opcode == "STTM" { None } else { rb_early };
+            let (mut waiters, mut on) = c.first_overwriters(&writes, idx, &opk, stop_slice, sync_rb_early);
             // UTCATOMSWS.AND URZ, URn (tcgen05.dealloc): even if URn is never overwritten before
             // EXIT, arm :R and wait on the immediately following waitable op.
             if waiters.is_empty() && insns[idx].opcode == "UTCATOMSWS" {
@@ -6400,7 +6651,9 @@ fn reallocate_barriers_in(
     let mut over_uses: Vec<(bool, usize, Flight)> = Vec::new();
     // CUBIT_SB_KIND (see `SbKind`): the clause's value, the occupancy by kind it reads, the forms
     // of the global loads, and what the trial is told of this run
-    let kind_mode: Option<SbKind> = kind_back.and_then(|_| sb_kind_request().ok().flatten());
+    let kind_mode: Option<SbKind> = kind_back.and_then(|_| effective_sb_kind(table));
+    let no_early_alias = sb_no_early_alias(table);
+    let has_tcgen05 = sm10x_mode_a && insns.iter().any(is_tcgen05_async_rb);
     let mut kocc: Option<KindOcc> = kind_mode.map(|_| KindOcc::new(n));
     let mut g_forms: Vec<String> = Vec::new();
     let mut coloured: Vec<((bool, usize), u8, Flight)> = Vec::new();
@@ -6448,7 +6701,7 @@ fn reallocate_barriers_in(
         let by_clause = kind_mode.filter(|_| chosen.is_none() && !sent_back && (uses[u].is_rb || gform != 0));
         // ... and no use takes the scoreboard of the other barrier of its own word (a use the
         // trial sent back keeps that much of the clause)
-        let own_other: u8 = if kind_mode.is_some() {
+        let own_other: u8 = if kind_mode.is_some() || no_early_alias {
             (0..uses.len())
                 .filter(|&v| {
                     v != u
@@ -6461,6 +6714,395 @@ fn reallocate_barriers_in(
         } else {
             0
         };
+        // P0-4e (`no_early_wait_alias`): active on sm_10x Mode A (default ON) and SM120 opt-in,
+        // restricted strictly to long-latency `wb` producers (`SYNCS.PHASECHK`, `LDTM`, `MUFU`,
+        // `LDL`, `LDG`, `FENCE`) so short `rb` stores never displace long-horizon loads. Checks
+        // BOTH directions:
+        //  - forward (`early_wait_cut`): no already-assigned `wb`/`rb` cuts `u` early;
+        //  - reverse (`cuts_assigned_p04e`): assigning `u` (including `wide` `rb_joins` and
+        //    overflowing short `wb`s) never cuts an already-assigned long-latency `wb` (or
+        //    tcgen05 `SYNCS.PHASECHK :R`) early!
+        let is_p04e_wb = no_early_alias
+            && !uses[u].is_rb
+            && uses[u].setters.iter().any(|&s| is_p04e_long_wb(&insns[s]));
+        let s_u = uses[u].setters[0];
+        let is_membar_rb = sm10x_mode_a
+            && uses[u].is_rb
+            && uses[u].setters.len() == 1
+            && insns[s_u].opcode == "MEMBAR";
+        let is_syncs_pc_rb = has_tcgen05
+            && uses[u].is_rb
+            && uses[u].setters.iter().any(|&s| is_syncs_phasechk(&insns[s]));
+        let is_stl_rb = sm10x_mode_a
+            && uses[u].is_rb
+            && uses[u].setters.len() == 1
+            && insns[s_u].opcode == "STL";
+        let w_u = uses[u]
+            .waiters
+            .iter()
+            .copied()
+            .filter(|&w| w > s_u)
+            .min()
+            .unwrap_or(usize::MAX);
+        // Segment-aware early-wait cut (`REG-1`): checks whether a wait at `w_hit` lands inside
+        // ANY live segment `(seg_lo, seg_hi)` of `target` (covering BOTH forward flights AND
+        // loop-carried backedge prefetches like `bf16_gemm`/`fp8_gemm` `@797 SYNCS.PHASECHK`!).
+        let seg_cut = |target: &BarUse, w_hit: usize| -> usize {
+            if target.setters.contains(&w_hit) || target.waiters.contains(&w_hit) {
+                return 0;
+            }
+            let mut best = 0usize;
+            for &(seg_lo, seg_hi) in &target.segs {
+                if w_hit < seg_lo || w_hit > seg_hi {
+                    continue;
+                }
+                let cut = if target.waiters.contains(&seg_hi) {
+                    seg_hi.saturating_sub(w_hit)
+                } else {
+                    seg_hi.saturating_sub(w_hit) + 1
+                };
+                if cut > best {
+                    best = cut;
+                }
+            }
+            best
+        };
+        let early_wait_cut = |b: u8| -> usize {
+            if !(is_p04e_wb || is_syncs_pc_rb) {
+                return 0;
+            }
+            (0..uses.len())
+                .filter(|&v| {
+                    v != u
+                        && assigned[v] == b
+                        && !covered.contains(&v)
+                        && !not_written.contains(&v)
+                })
+                .flat_map(|v| uses[v].waiters.iter().copied())
+                .map(|w_v| seg_cut(&uses[u], w_v))
+                .max()
+                .unwrap_or(0)
+        };
+        let cuts_assigned_p04e = |b: u8, drain_at_first: bool| -> usize {
+            if !no_early_alias {
+                return 0;
+            }
+            let mut max_cut = 0usize;
+            for v in 0..uses.len() {
+                if v == u || assigned[v] != b || covered.contains(&v) || not_written.contains(&v) {
+                    continue;
+                }
+                let protected = (!uses[v].is_rb
+                    && uses[v].setters.iter().any(|&s| is_p04e_long_wb(&insns[s])))
+                    || (has_tcgen05
+                        && uses[v].is_rb
+                        && uses[v].setters.iter().any(|&s| is_syncs_phasechk(&insns[s])));
+                if !protected {
+                    continue;
+                }
+                for &w_hit in &uses[u].waiters {
+                    max_cut = max_cut.max(seg_cut(&uses[v], w_hit));
+                }
+                if drain_at_first {
+                    max_cut = max_cut.max(seg_cut(&uses[v], s_u));
+                }
+            }
+            max_cut
+        };
+        // sm_10x Mode A (`GAP-4`): split pre-merged multi-setter `LDL`/`LDG` batches of length
+        // >= 6 (`mla` 31x `LDL`, `fmha_bf16` 23x `LDL`) directly at colouring time whenever >= 2
+        // clean free scoreboards exist over their full consumer flights, preserving `lowest` for
+        // any own `:R` read barrier so later shorter uses never steal their scoreboards.
+        if sm10x_mode_a
+            && !trial
+            && !uses[u].is_rb
+            && pin_of[u].is_none()
+            && chosen.is_none()
+            && !sent_back
+            && uses[u].setters.len() >= 6
+        {
+            let op0 = insns[uses[u].setters[0]].opcode.as_str();
+            if matches!(op0, "LDL" | "LDG")
+                && uses[u]
+                    .setters
+                    .iter()
+                    .all(|&s| insns[s].opcode == op0 && !guarded[s] && !insns[s].hand_sched)
+            {
+                if let Some(c) = cfg.as_ref() {
+                    let first_ld = *uses[u].setters.iter().min().unwrap();
+                    let last_ld = *uses[u].setters.iter().max().unwrap();
+                    let orig_first_w = uses[u].waiters.iter().copied().min().unwrap_or(usize::MAX);
+                    let mut loads: Vec<(usize, usize)> = Vec::with_capacity(uses[u].setters.len());
+                    let mut split_ok = true;
+                    for &k in &uses[u].setters {
+                        if writes[k].is_empty() {
+                            split_ok = false;
+                            break;
+                        }
+                        let guarded_here: Vec<bool> = (0..n)
+                            .map(|m| guarded[m] && !guard_key[m].is_some_and(|gk| writes[k].contains(&gk)))
+                            .collect();
+                        let (w_k, on_k) = c.first_consumers(
+                            &reads,
+                            &writes,
+                            &guarded_here,
+                            &[k],
+                            &writes[k],
+                            guarded_reader_settles(),
+                            &[],
+                        );
+                        if w_k.is_empty()
+                            || !w_k.iter().all(|&w| {
+                                w > last_ld
+                                    && w <= last_ld + 512
+                                    && can_wait[w]
+                                    && !insns[w].hand_sched
+                                    && !guarded[w]
+                            })
+                            || !on_k.iter().all(|&x| x >= first_ld && x <= last_ld + 512)
+                        {
+                            split_ok = false;
+                            break;
+                        }
+                        let max_wk = *w_k.iter().max().unwrap();
+                        if max_wk > orig_first_w {
+                            let has_rb_k = (0..uses.len()).any(|v| {
+                                uses[v].is_rb
+                                    && !covered.contains(&v)
+                                    && !not_written.contains(&v)
+                                    && uses[v].setters.contains(&k)
+                            });
+                            if !has_rb_k {
+                                let addr_keys: Vec<u16> = load_addr_gprs(&insns[k])
+                                    .into_iter()
+                                    .map(|r| rk(false, r as u16))
+                                    .collect();
+                                if on_k
+                                    .iter()
+                                    .any(|&m| m != k && writes[m].iter().any(|w| addr_keys.contains(w)))
+                                {
+                                    split_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        loads.push((*w_k.iter().min().unwrap(), k));
+                    }
+                    if split_ok {
+                        loads.sort_unstable();
+                        let len = loads.len();
+                        if loads[0].0 != loads[len - 1].0 {
+                            let has_own_rb = (0..uses.len()).any(|v| {
+                                uses[v].is_rb
+                                    && !covered.contains(&v)
+                                    && !not_written.contains(&v)
+                                    && uses[v].setters.iter().any(|s| uses[u].setters.contains(s))
+                            });
+                            let min_sb = if has_own_rb {
+                                lowest.saturating_add(1).min(NUM_BARRIERS as u8 - 1)
+                            } else {
+                                lowest
+                            };
+                            let mut col_layouts: Vec<Vec<usize>> = Vec::new();
+                            if op0 == "LDG" {
+                                if len > 5 {
+                                    col_layouts.push(vec![0, 1, 2, 5, len]);
+                                }
+                                if len > 2 {
+                                    col_layouts.push(vec![0, 1, 2, len]);
+                                }
+                                col_layouts.push(vec![0, 1.min(len), len]);
+                            } else {
+                                if len > 11 {
+                                    col_layouts.push(vec![0, 2, 5, 11, len]);
+                                }
+                                if len > 5 {
+                                    col_layouts.push(vec![0, 2, 5, len]);
+                                }
+                                col_layouts.push(vec![0, 2.min(len), len]);
+                            }
+                            let mut chosen_col: Option<Vec<(u8, BarUse)>> = None;
+                            for cuts in col_layouts {
+                                let nb = cuts.len() - 1;
+                                let mut b_uses: Vec<(BarUse, Vec<u8>)> = Vec::with_capacity(nb);
+                                let mut ok_lay = true;
+                                for bi in 0..nb {
+                                    let grp = &loads[cuts[bi]..cuts[bi + 1]];
+                                    if grp.is_empty() {
+                                        ok_lay = false;
+                                        break;
+                                    }
+                                    let mut grp_pcs: Vec<usize> = grp.iter().map(|&(_, pc)| pc).collect();
+                                    grp_pcs.sort_unstable();
+                                    let mut gd_b: Vec<u16> = Vec::new();
+                                    for &pc in &grp_pcs {
+                                        for &d in &writes[pc] {
+                                            if !gd_b.contains(&d) {
+                                                gd_b.push(d);
+                                            }
+                                        }
+                                    }
+                                    let guarded_here: Vec<bool> = (0..n)
+                                        .map(|m| guarded[m] && !guard_key[m].is_some_and(|gk| gd_b.contains(&gk)))
+                                        .collect();
+                                    let (w_b, on_b) = c.first_consumers(
+                                        &reads,
+                                        &writes,
+                                        &guarded_here,
+                                        &grp_pcs,
+                                        &gd_b,
+                                        guarded_reader_settles(),
+                                        &[],
+                                    );
+                                    if w_b.is_empty() || on_b.is_empty() {
+                                        ok_lay = false;
+                                        break;
+                                    }
+                                    let segs_b = crate::cfg_flow::runs(&on_b);
+                                    let idx_b = idxset(&segs_b);
+                                    let bu = BarUse {
+                                        setters: grp_pcs,
+                                        waiters: w_b.clone(),
+                                        is_rb: false,
+                                        segs: segs_b,
+                                    };
+                                    let mut elig: Vec<u8> = Vec::new();
+                                    for b in (min_sb..NUM_BARRIERS as u8).rev() {
+                                        if own_other & (1 << b) != 0 {
+                                            continue;
+                                        }
+                                        if !idx_b.iter().all(|&x| occ[x] & (1 << b) == 0) {
+                                            continue;
+                                        }
+                                        if let Some(ko) = kocc.as_ref() {
+                                            if !idx_b.iter().all(|&x| ko.rb[x] & (1 << b) == 0) {
+                                                continue;
+                                            }
+                                        }
+                                        let e_cut = (0..uses.len())
+                                            .filter(|&v| {
+                                                v != u
+                                                    && assigned[v] == b
+                                                    && !covered.contains(&v)
+                                                    && !not_written.contains(&v)
+                                            })
+                                            .flat_map(|v| uses[v].waiters.iter().copied())
+                                            .map(|w_v| seg_cut(&bu, w_v))
+                                            .max()
+                                            .unwrap_or(0);
+                                        if e_cut > 0 {
+                                            continue;
+                                        }
+                                        let mut r_cut = 0usize;
+                                        for v in 0..uses.len() {
+                                            if v == u
+                                                || assigned[v] != b
+                                                || covered.contains(&v)
+                                                || not_written.contains(&v)
+                                            {
+                                                continue;
+                                            }
+                                            let prot = (!uses[v].is_rb
+                                                && uses[v].setters.iter().any(|&s| is_p04e_long_wb(&insns[s])))
+                                                || (has_tcgen05
+                                                    && uses[v].is_rb
+                                                    && uses[v].setters.iter().any(|&s| is_syncs_phasechk(&insns[s])));
+                                            if prot {
+                                                for &w_hit in &w_b {
+                                                    r_cut = r_cut.max(seg_cut(&uses[v], w_hit));
+                                                }
+                                            }
+                                        }
+                                        if r_cut > 0 {
+                                            continue;
+                                        }
+                                        elig.push(b);
+                                    }
+                                    if elig.is_empty() {
+                                        ok_lay = false;
+                                        break;
+                                    }
+                                    b_uses.push((bu, elig));
+                                }
+                                if !ok_lay {
+                                    continue;
+                                }
+                                fn match_col_sbs(
+                                    idx: usize,
+                                    info: &[(BarUse, Vec<u8>)],
+                                    used: u8,
+                                    out: &mut Vec<u8>,
+                                ) -> bool {
+                                    if idx == info.len() {
+                                        return true;
+                                    }
+                                    for &sb in &info[idx].1 {
+                                        if used & (1 << sb) != 0 {
+                                            continue;
+                                        }
+                                        out.push(sb);
+                                        if match_col_sbs(idx + 1, info, used | (1 << sb), out) {
+                                            return true;
+                                        }
+                                        out.pop();
+                                    }
+                                    false
+                                }
+                                let mut pick: Vec<u8> = Vec::with_capacity(nb);
+                                if match_col_sbs(0, &b_uses, 0, &mut pick) {
+                                    chosen_col = Some(
+                                        pick.into_iter()
+                                            .zip(b_uses.into_iter().map(|(bu, _)| bu))
+                                            .collect(),
+                                    );
+                                    break;
+                                }
+                            }
+                            if let Some(sub_uses) = chosen_col {
+                                if sub_uses.len() >= 2 {
+                                    let mut it = sub_uses.into_iter();
+                                    let (sb0_b, use0) = it.next().unwrap();
+                                    let idx0 = idxset(&use0.segs);
+                                    for &x in &idx0 {
+                                        occ[x] |= 1 << sb0_b;
+                                    }
+                                    if let Some(k) = kocc.as_mut() {
+                                        k.mark(&idx0, sb0_b, false, gform);
+                                    }
+                                    if dump_colour {
+                                        eprintln!(
+                                            "COL b={} wb pin=- setters={:?} waiters={:?} segs={:?} split_p04c",
+                                            sb0_b, use0.setters, use0.waiters, use0.segs
+                                        );
+                                    }
+                                    uses[u] = use0;
+                                    assigned[u] = sb0_b;
+                                    for (sb_k, use_k) in it {
+                                        let idx_k = idxset(&use_k.segs);
+                                        for &x in &idx_k {
+                                            occ[x] |= 1 << sb_k;
+                                        }
+                                        if let Some(k) = kocc.as_mut() {
+                                            k.mark(&idx_k, sb_k, false, gform);
+                                        }
+                                        if dump_colour {
+                                            eprintln!(
+                                                "COL b={} wb pin=- setters={:?} waiters={:?} segs={:?} split_p04c",
+                                                sb_k, use_k.setters, use_k.waiters, use_k.segs
+                                            );
+                                        }
+                                        uses.push(use_k);
+                                        pin_of.push(None);
+                                        assigned.push(sb_k);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // (a read barrier that JOINS the low scoreboards under `wide` keeps no scoreboard busy)
         let mut rb_joins = false;
         if let (Some(mode), Some(k)) = (by_clause, kocc.as_ref()) {
@@ -6468,22 +7110,195 @@ fn reallocate_barriers_in(
             let free_on = |b: &u8| own_other & (1 << *b) == 0 && sidx.iter().all(|&i| occ[i] & (1 << *b) == 0);
             chosen = if !uses[u].is_rb {
                 // (G) the highest free scoreboard -- `wide`: that carries no read barrier either
-                (lowest..NUM_BARRIERS as u8).rev().find(|b| free_on(b) && (!wide || sidx.iter().all(|&i| k.rb[i] & (1 << *b) == 0)))
+                if is_p04e_wb {
+                    (lowest..NUM_BARRIERS as u8)
+                        .rev()
+                        .filter(|b| free_on(b) && (!wide || sidx.iter().all(|&i| k.rb[i] & (1 << *b) == 0)))
+                        .min_by_key(|&b| {
+                            let c = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
+                            (c > 0, c, std::cmp::Reverse(b))
+                        })
+                } else {
+                    (lowest..NUM_BARRIERS as u8).rev().find(|b| free_on(b) && (!wide || sidx.iter().all(|&i| k.rb[i] & (1 << *b) == 0)))
+                }
+            } else if wide && is_membar_rb {
+                // sm_10x Mode A (`BUG-5`): colour `MEMBAR.ALL.CTA :R` disjoint from pending store
+                // (`STS`) read barriers so the immediately following `FENCE.VIEW.ASYNC.S` never
+                // synchronously drains preceding shared-memory stores.
+                let fence_i = (s_u + 1).min(n - 1);
+                let mut store_rb_mask = 0u8;
+                for v in 0..uses.len() {
+                    if v == u
+                        || !uses[v].is_rb
+                        || assigned[v] >= NUM_BARRIERS as u8
+                        || covered.contains(&v)
+                        || not_written.contains(&v)
+                    {
+                        continue;
+                    }
+                    if uses[v].setters.iter().any(|&s| is_store(insns[s].opcode.as_str()))
+                        && uses[v]
+                            .segs
+                            .iter()
+                            .any(|&(a, e)| (a <= s_u && s_u <= e) || (a <= fence_i && fence_i <= e))
+                    {
+                        store_rb_mask |= 1 << assigned[v];
+                    }
+                }
+                rb_joins = false;
+                (lowest..NUM_BARRIERS as u8)
+                    .filter(|&b| own_other & (1 << b) == 0)
+                    .min_by_key(|&b| {
+                        let cut = cuts_assigned_p04e(b, false);
+                        (
+                            store_rb_mask & (1 << b) != 0,
+                            cut > 0,
+                            cut,
+                            occ[fence_i] & (1 << b) != 0,
+                            k.rb[s_u] & (1 << b) != 0,
+                            b,
+                        )
+                    })
+            } else if wide && is_syncs_pc_rb {
+                // sm_10x Mode A (`BUG-6a`): keep `SYNCS.PHASECHK :R` off `SB0` (and off any SB
+                // holding tcgen05 `UTCCP`/`UTCOMMA`/`UTCBAR` `rb`s) so `UIADD3 [B0]` never drains
+                // a prefetched `SYNCS.PHASECHK` early.
+                let mut tc_rb_mask: u8 = 1 << 0;
+                for v in 0..uses.len() {
+                    if v == u
+                        || !uses[v].is_rb
+                        || assigned[v] >= NUM_BARRIERS as u8
+                        || covered.contains(&v)
+                        || not_written.contains(&v)
+                    {
+                        continue;
+                    }
+                    if uses[v].setters.iter().any(|&s| is_tcgen05_async_rb(&insns[s]))
+                        && uses[v]
+                            .segs
+                            .iter()
+                            .any(|&(a0, a1)| uses[u].segs.iter().any(|&(b0, b1)| a0 <= b1 && b0 <= a1))
+                    {
+                        tc_rb_mask |= 1 << assigned[v];
+                    }
+                }
+                let best = (lowest..NUM_BARRIERS as u8)
+                    .filter(|&b| own_other & (1 << b) == 0)
+                    .min_by_key(|&b| {
+                        let c = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
+                        let g_busy = !sidx.iter().all(|&i| k.global[i] & (1 << b) == 0);
+                        let o_busy = !sidx.iter().all(|&i| occ[i] & (1 << b) == 0);
+                        (tc_rb_mask & (1 << b) != 0, c > 0, c, g_busy, o_busy, b)
+                    });
+                rb_joins = best.is_some_and(|b| !sidx.iter().all(|&i| occ[i] & (1 << b) == 0));
+                best
             } else if wide {
+                // sm_10x Mode A (`BUG-4` `P0-4d`): consecutive `STL` bursts ping-pong across
+                // `R1`/`R2` when both are clean and non-cutting, avoiding serializing all `STL`s
+                // onto one read barrier.
+                let mut stl_pick: Option<u8> = None;
+                if is_stl_rb {
+                    let lo_w = s_u.saturating_sub(3);
+                    let hi_w = (s_u + 3).min(n - 1);
+                    let in_stl_burst = (lo_w..=hi_w)
+                        .any(|j| j != s_u && insns[j].opcode == "STL");
+                    if in_stl_burst {
+                        let prev_b = (lo_w..s_u).rev().find_map(|p| {
+                            if insns[p].opcode != "STL" {
+                                return None;
+                            }
+                            (0..uses.len()).find_map(|v| {
+                                (uses[v].is_rb
+                                    && uses[v].setters == [p]
+                                    && assigned[v] < NUM_BARRIERS as u8)
+                                    .then_some(assigned[v])
+                            })
+                        });
+                        let pref = if prev_b == Some(1) { [2u8, 1u8] } else { [1u8, 2u8] };
+                        stl_pick = pref.into_iter().find(|&b| {
+                            b >= lowest
+                                && own_other & (1 << b) == 0
+                                && sidx.iter().all(|&i| k.global[i] & (1 << b) == 0)
+                                && sidx.iter().all(|&i| occ[i] & (1 << b) == 0)
+                                && cuts_assigned_p04e(b, false) == 0
+                        });
+                    }
+                }
                 // (R) the lowest scoreboard on which no global load flies over the flight, free
-                // or not: the waits that stand on it release the read barrier with the rest
-                let low = (lowest..NUM_BARRIERS as u8).find(|b| own_other & (1 << *b) == 0 && sidx.iter().all(|&i| k.global[i] & (1 << *b) == 0));
+                // or not: the waits that stand on it release the read barrier with the rest.
+                // Under P0-4e (`no_early_alias`), never join a scoreboard `b` that would cut an
+                // already-assigned long-latency `wb` use (`LDTM`/`MUFU`/`SYNCS.PHASECHK`/`LDL`/`LDG`) early!
+                // On `sm_10x` Mode A (`GAP-2`), short forward-WAR stores (e.g. `kda` wave-1 `STS.128`
+                // -> wave-2 `LDG` 3 insns later) also avoid aliasing onto another short store `:R`
+                // with a different waiter when a free non-global scoreboard exists.
+                let is_short_store_rb = sm10x_mode_a
+                    && uses[u].setters.len() == 1
+                    && is_store(insns[s_u].opcode.as_str())
+                    && w_u < usize::MAX
+                    && w_u > s_u
+                    && w_u - s_u <= 8;
+                let short_store_alias = |b: u8| -> bool {
+                    if !is_short_store_rb {
+                        return false;
+                    }
+                    (0..uses.len()).any(|v| {
+                        v != u
+                            && uses[v].is_rb
+                            && assigned[v] == b
+                            && !covered.contains(&v)
+                            && !not_written.contains(&v)
+                            && uses[v].setters.len() == 1
+                            && is_store(insns[uses[v].setters[0]].opcode.as_str())
+                            && uses[v].waiters != uses[u].waiters
+                            && uses[v]
+                                .segs
+                                .iter()
+                                .any(|&(a0, a1)| uses[u].segs.iter().any(|&(b0, b1)| a0 <= b1 && b0 <= a1))
+                    })
+                };
+                let low = stl_pick.or_else(|| {
+                    if no_early_alias {
+                        (lowest..NUM_BARRIERS as u8)
+                            .filter(|b| own_other & (1 << *b) == 0 && sidx.iter().all(|&i| k.global[i] & (1 << *b) == 0))
+                            .min_by_key(|&b| {
+                                let c = cuts_assigned_p04e(b, false);
+                                let sa = short_store_alias(b);
+                                let o_busy = is_short_store_rb && !sidx.iter().all(|&i| occ[i] & (1 << b) == 0);
+                                (c > 0, c, sa, o_busy, b)
+                            })
+                    } else {
+                        (lowest..NUM_BARRIERS as u8).find(|b| own_other & (1 << *b) == 0 && sidx.iter().all(|&i| k.global[i] & (1 << *b) == 0))
+                    }
+                });
                 rb_joins = low.is_some();
                 low.or_else(|| (first_colour..NUM_BARRIERS as u8).find(free_on))
             } else {
                 (first_colour..NUM_BARRIERS as u8).find(free_on)
             };
         }
-        for b in first_colour..NUM_BARRIERS as u8 {
-            if chosen.is_some() || by_clause.is_some() { break; }
-            // CUBIT_SB_KIND: never the scoreboard of the other barrier of the use's own word
-            if own_other & (1 << b) != 0 { continue; }
-            if sidx.iter().all(|&i| occ[i] & (1 << b) == 0) { chosen = Some(b); break; }
+        if chosen.is_none() && by_clause.is_none() {
+            if is_p04e_wb {
+                chosen = (first_colour..NUM_BARRIERS as u8)
+                    .filter(|&b| own_other & (1 << b) == 0 && sidx.iter().all(|&i| occ[i] & (1 << b) == 0))
+                    .min_by_key(|&b| {
+                        let c = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
+                        let pref = if sm10x_mode_a { NUM_BARRIERS as u8 - 1 - b } else { b };
+                        (c > 0, c, pref)
+                    });
+            } else if no_early_alias {
+                chosen = (first_colour..NUM_BARRIERS as u8)
+                    .filter(|&b| own_other & (1 << b) == 0 && sidx.iter().all(|&i| occ[i] & (1 << b) == 0))
+                    .min_by_key(|&b| {
+                        let c = cuts_assigned_p04e(b, false);
+                        (c > 0, c, b)
+                    });
+            } else {
+                for b in first_colour..NUM_BARRIERS as u8 {
+                    // CUBIT_SB_KIND: never the scoreboard of the other barrier of the use's own word
+                    if own_other & (1 << b) != 0 { continue; }
+                    if sidx.iter().all(|&i| occ[i] & (1 << b) == 0) { chosen = Some(b); break; }
+                }
+            }
         }
         // (for CUBIT_DUMP_COLOUR: no scoreboard was free over the use's flight)
         let over = chosen.is_none();
@@ -6590,11 +7405,13 @@ fn reallocate_barriers_in(
             // CUBIT_SB_KIND, no scoreboard free: the ladder -- the busiest scoreboard of the first
             // step that has one, never the one of the other barrier of the use's own word
             let busiest = |ok: &dyn Fn(u8) -> bool| -> Option<u8> {
-                let mut best: Option<(usize, u8)> = None;
+                let mut best: Option<((bool, usize, usize), u8)> = None;
                 for b in lowest..NUM_BARRIERS as u8 {
                     if own_other & (1 << b) != 0 || !ok(b) { continue; }
                     let free = sidx.iter().filter(|&&i| occ[i] & (1 << b) == 0).count();
-                    if best.is_none_or(|(f, _)| free < f) { best = Some((free, b)); }
+                    let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
+                    let key = (cut > 0, cut, free);
+                    if best.is_none_or(|(k, _)| key < k) { best = Some((key, b)); }
                 }
                 best.map(|(_, b)| b)
             };
@@ -6613,16 +7430,19 @@ fn reallocate_barriers_in(
             }
         }
         if chosen.is_none() && sb_share {
-            // share: the scoreboard already busiest over our segment (clustering)
+            // share: the scoreboard already busiest over our segment (clustering), or under P0-4e
+            // the scoreboard with minimum early-wait cut first.
             let mut best = first_colour;
-            let mut best_cost = usize::MAX;
+            let mut best_cost = (true, usize::MAX, usize::MAX);
             for b in first_colour..NUM_BARRIERS as u8 {
                 // CUBIT_SB_LONG_KEEP: a short use never shares with a long one
                 if sb_long_keep && !is_long && sidx.iter().any(|&i| occ_long[i] & (1 << b) != 0) { continue; }
                 // CUBIT_SB_KIND: never the scoreboard of the other barrier of the use's own word
                 if own_other & (1 << b) != 0 { continue; }
                 let free = sidx.iter().filter(|&&i| occ[i] & (1 << b) == 0).count();
-                if free < best_cost { best_cost = free; best = b; }
+                let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
+                let key = (cut > 0, cut, free);
+                if key < best_cost { best_cost = key; best = b; }
             }
             chosen = Some(best);
         }
@@ -6637,11 +7457,23 @@ fn reallocate_barriers_in(
                 // dropped, only serialised.
                 let first = uses[u].setters[0];
                 let mut best = lowest;
-                let mut best_cost = usize::MAX;
-                for b in lowest..NUM_BARRIERS as u8 {
-                    if occ[first] & (1 << b) != 0 { continue; }
-                    let cost = sidx.iter().filter(|&&i| occ[i] & (1 << b) != 0).count();
-                    if cost < best_cost { best_cost = cost; best = b; }
+                if no_early_alias {
+                    let mut best_key = (true, true, usize::MAX, usize::MAX);
+                    for b in lowest..NUM_BARRIERS as u8 {
+                        if own_other & (1 << b) != 0 { continue; }
+                        let live_at_first = occ[first] & (1 << b) != 0;
+                        let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, true));
+                        let cost = sidx.iter().filter(|&&i| occ[i] & (1 << b) != 0).count();
+                        let key = (cut > 0, live_at_first, cut, cost);
+                        if key < best_key { best_key = key; best = b; }
+                    }
+                } else {
+                    let mut best_cost = usize::MAX;
+                    for b in lowest..NUM_BARRIERS as u8 {
+                        if occ[first] & (1 << b) != 0 { continue; }
+                        let cost = sidx.iter().filter(|&&i| occ[i] & (1 << b) != 0).count();
+                        if cost < best_cost { best_cost = cost; best = b; }
+                    }
                 }
                 inject_wait[first] |= 1 << best;
                 best
@@ -6724,7 +7556,7 @@ fn reallocate_barriers_in(
             })
             .collect()
     };
-    let apart = !trial && cfg.is_some() && sb_apart();
+    let apart = !trial && cfg.is_some() && effective_sb_apart(table);
     // (CUBIT_SB_APART: the uses' scoreboards as the recipe WITHOUT the switch leaves them -- what a
     // waiter's bit was, for the bits that stay: `sb_apart::kept`, at the emit below)
     let mut unbarred: Option<Vec<u8>> = if apart { Some(assigned.clone()) } else { None };
@@ -6936,7 +7768,7 @@ fn reallocate_barriers_in(
 
     // CUBIT_WAIT_DRAINED (with CUBIT_WAIT_POLICY): the rule that does not write a wait on a drained
     // scoreboard (`wait_drained`) -- it is told which wait bit is written for which use
-    let drained = if trial || !policy { None } else { crate::wait_drained::request().ok().flatten() };
+    let drained = if trial || !policy { None } else { effective_wait_drained(table) };
     let mut written_for: Vec<crate::wait_drained::Written> = Vec::new();
 
     // ---- emit barrier fields ----
@@ -7115,6 +7947,9 @@ fn reallocate_barriers_in(
             .collect();
         let ordered: Vec<bool> = insns.iter().map(crate::wait_drained::ordered_event).collect();
         for (w, a, v) in crate::sb_apart::kept(&view, &old, &ordered) {
+            if sm10x_mode_a && is_syncs_spin_nanosleep(insns, w) {
+                continue;
+            }
             if can_wait[w] && !insns[w].hand_sched {
                 inject_wait[w] |= 1 << a;
                 if drained.is_some() {
@@ -7184,14 +8019,386 @@ fn reallocate_barriers_in(
     }
 
     // ---- CUBIT_WAIT_DRAINED: no wait on a drained scoreboard (see `wait_drained`) ----
-    // Behind the emit step, on the fields as they stand, and in front of the two closing clauses
-    // below: they close the schedule on the waits that are left.
+    // Behind the emit step, on the fields as they stand, and in front of `P0-4c` + the two closing
+    // clauses below so `P0-4c` sees scoreboards already freed by drained-wait stripping (e.g.
+    // `fmha_fwd_fp8` `SB2` behind `@1303 [B2]`).
     let mut drained_off: Vec<(usize, u8, bool)> = Vec::new();
     let mut drained_kept = [0usize; 3]; // for an unmeasured set, for a jump table, for the fields
     if let (Some(mode), Some(c)) = (drained, &cfg) {
         let out = crate::wait_drained::apply(insns, c, &written_for, mode);
         drained_off = out.off;
         drained_kept = [out.kept, out.tables, out.fields];
+    }
+
+    // ---- sm_10x Mode A (`BUG-4` `P0-4c`): FIFO load-burst bucketing for >= 6 LDG/LDL on 1 SB ----
+    // Splits runs of >= 6 consecutive (or <= 2-insn ALU-gapped) unguarded `LDG`/`LDL` loads that
+    // collapsed onto one scoreboard `sb0` into consumer-PC-ordered FIFO buckets (`[0, 1, 2, 5, L]`
+    // for `LDG`, `[0, 2, 5, 11, L]` for `LDL`) across all CFG-free scoreboards, using exact CFG
+    // `first_consumers` per bucket so 0 RAW/WAR hazards can be introduced.
+    if sm10x_mode_a && !trial {
+        if let Some(c) = cfg.as_ref() {
+            let mut i = 0usize;
+            while i < n {
+                let op_kind = insns[i].opcode.as_str();
+                let sb0 = insns[i].ctrl.write_bar;
+                if !matches!(op_kind, "LDG" | "LDL")
+                    || insns[i].hand_sched
+                    || guarded[i]
+                    || sb0 >= NUM_BARRIERS as u8
+                {
+                    i += 1;
+                    continue;
+                }
+                let mut burst_pcs: Vec<usize> = vec![i];
+                let mut burst_dsts: Vec<u16> = writes[i].clone();
+                let mut j = i + 1;
+                let mut gap = 0usize;
+                while j < n {
+                    if c.pred[j].len() != 1 || c.pred[j][0] != j - 1 {
+                        break;
+                    }
+                    let opj = insns[j].opcode.as_str();
+                    if opj == op_kind
+                        && !insns[j].hand_sched
+                        && !guarded[j]
+                        && insns[j].ctrl.write_bar == sb0
+                    {
+                        if (insns[j].ctrl.wait_mask & (1 << sb0)) != 0
+                            || reads[j].iter().any(|r| burst_dsts.contains(r))
+                            || writes[j].iter().any(|w| burst_dsts.contains(w))
+                        {
+                            break;
+                        }
+                        burst_pcs.push(j);
+                        for &d in &writes[j] {
+                            if !burst_dsts.contains(&d) {
+                                burst_dsts.push(d);
+                            }
+                        }
+                        gap = 0;
+                        j += 1;
+                    } else if opj == op_kind
+                        && !insns[j].hand_sched
+                        && !guarded[j]
+                        && insns[j].ctrl.write_bar != sb0
+                        && insns[j].ctrl.read_bar != sb0
+                        && (insns[j].ctrl.wait_mask & (1 << sb0)) == 0
+                        && !reads[j].iter().any(|r| burst_dsts.contains(r))
+                        && !writes[j].iter().any(|w| burst_dsts.contains(w))
+                    {
+                        j += 1;
+                    } else if gap < 2
+                        && !is_control_flow(opj)
+                        && !is_barrier_insn(opj)
+                        && !matches!(
+                            opj,
+                            "SYNCS" | "ARRIVES" | "LDG" | "LDL" | "LDS" | "LDSM"
+                                | "STG" | "STS" | "STL" | "STTM" | "LDTM"
+                        )
+                        && insns[j].ctrl.write_bar != sb0
+                        && insns[j].ctrl.read_bar != sb0
+                        && (insns[j].ctrl.wait_mask & (1 << sb0)) == 0
+                        && !reads[j].iter().any(|r| burst_dsts.contains(r))
+                        && !writes[j].iter().any(|w| burst_dsts.contains(w))
+                    {
+                        gap += 1;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if burst_pcs.len() < 6 {
+                    i = (*burst_pcs.last().unwrap() + 1).max(i + 1);
+                    continue;
+                }
+                let first_ld = burst_pcs[0];
+                let last_ld = *burst_pcs.last().unwrap();
+                let mut loads: Vec<(usize, usize)> = Vec::with_capacity(burst_pcs.len());
+                let mut max_c = last_ld;
+                let mut ok = true;
+                for &k in &burst_pcs {
+                    if writes[k].is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    let guarded_here: Vec<bool> = (0..n)
+                        .map(|m| guarded[m] && !guard_key[m].is_some_and(|gk| writes[k].contains(&gk)))
+                        .collect();
+                    let (w_k, on_k) = c.first_consumers(
+                        &reads,
+                        &writes,
+                        &guarded_here,
+                        &[k],
+                        &writes[k],
+                        guarded_reader_settles(),
+                        &[],
+                    );
+                    if w_k.is_empty()
+                        || !w_k
+                            .iter()
+                            .all(|&w| w > last_ld && w <= last_ld + 512 && can_wait[w] && !insns[w].hand_sched)
+                        || !on_k.iter().all(|&x| x >= first_ld && x <= last_ld + 512)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let first_c = *w_k.iter().min().unwrap();
+                    let last_c = *w_k.iter().max().unwrap();
+                    if last_c > max_c {
+                        max_c = last_c;
+                    }
+                    loads.push((first_c, k));
+                }
+                if !ok {
+                    i = last_ld + 1;
+                    continue;
+                }
+                // Re-check every `on_k` stays inside `first_ld..=max_c` so every exit drains inside window.
+                let all_inside_max = burst_pcs.iter().all(|&k| {
+                    let guarded_here: Vec<bool> = (0..n)
+                        .map(|m| guarded[m] && !guard_key[m].is_some_and(|gk| writes[k].contains(&gk)))
+                        .collect();
+                    let (_, on_k) = c.first_consumers(
+                        &reads,
+                        &writes,
+                        &guarded_here,
+                        &[k],
+                        &writes[k],
+                        guarded_reader_settles(),
+                        &[],
+                    );
+                    on_k.iter().all(|&x| x >= first_ld && x <= max_c)
+                });
+                // F4 fix: require `!guarded[p]` when treating a wait on `bp` as draining `bp`,
+                // and parameterize by `seeds` so out-of-line side-entries into `(last_ld+1)..clr_end`
+                // or per-bucket live windows are checked with exact CFG soundness!
+                let sb_live_from = |bp: u8, seeds: &[usize]| -> bool {
+                    let mut seen = vec![false; n];
+                    let mut stack: Vec<usize> = seeds.to_vec();
+                    while let Some(p) = stack.pop() {
+                        if seen[p] {
+                            continue;
+                        }
+                        seen[p] = true;
+                        if insns[p].ctrl.write_bar == bp || insns[p].ctrl.read_bar == bp {
+                            return true;
+                        }
+                        if !guarded[p] && (insns[p].ctrl.wait_mask & (1 << bp)) != 0 {
+                            continue;
+                        }
+                        stack.extend(c.pred[p].iter().copied());
+                    }
+                    false
+                };
+                let first_ext_sb0 = ((last_ld + 1)..=max_c)
+                    .find(|&k| insns[k].ctrl.write_bar == sb0 || insns[k].ctrl.read_bar == sb0)
+                    .unwrap_or(max_c + 1);
+                let clr_end = first_ext_sb0.min(max_c + 1);
+                let mut sb0_side_seeds: Vec<usize> = Vec::new();
+                for k in (last_ld + 1)..clr_end {
+                    for &p in &c.pred[k] {
+                        if (p < first_ld || p >= clr_end) && !sb0_side_seeds.contains(&p) {
+                            sb0_side_seeds.push(p);
+                        }
+                    }
+                }
+                let sb0_live_external = sb_live_from(sb0, &c.pred[first_ld])
+                    || sb_live_from(sb0, &sb0_side_seeds);
+                let old_sb0_waits: Vec<usize> = ((last_ld + 1)..clr_end)
+                    .filter(|&k| !insns[k].hand_sched && (insns[k].ctrl.wait_mask & (1 << sb0)) != 0)
+                    .collect();
+                let sb0_in_burst_clean = all_inside_max
+                    && (first_ld..=last_ld).all(|k| {
+                        burst_pcs.contains(&k)
+                            || (insns[k].ctrl.write_bar != sb0 && insns[k].ctrl.read_bar != sb0)
+                    })
+                    && burst_pcs.iter().all(|&k| insns[k].ctrl.read_bar != sb0);
+                if sb0_in_burst_clean {
+                    loads.sort_unstable();
+                    let len = loads.len();
+                    let orig_first_w = loads[0].0;
+                    // Build candidate bucket layouts (4 -> 3 -> 2 SBs) and pick the highest-bucket
+                    // layout whose buckets all have clean per-bucket CFG-free scoreboards!
+                    let mut layouts: Vec<Vec<usize>> = Vec::new();
+                    if op_kind == "LDG" {
+                        if len > 5 {
+                            layouts.push(vec![0, 1, 2, 5, len]);
+                        }
+                        if len > 2 {
+                            layouts.push(vec![0, 1, 2, len]);
+                        }
+                        layouts.push(vec![0, 2.min(len), len]);
+                    } else {
+                        if len > 11 {
+                            layouts.push(vec![0, 2, 5, 11, len]);
+                        }
+                        if len > 7 {
+                            layouts.push(vec![0, 2, 7, len]);
+                        }
+                        layouts.push(vec![0, if len > 11 { 6 } else { 5.min(len) }, len]);
+                    }
+                    type BucketPlan = (Vec<u8>, Vec<(Vec<usize>, Vec<usize>)>);
+                    let mut chosen_plan: Option<BucketPlan> = None;
+                    for cuts in layouts {
+                        let nb = cuts.len() - 1;
+                        let mut bucket_info: Vec<(Vec<usize>, Vec<usize>, Vec<u8>)> = Vec::with_capacity(nb);
+                        let mut layout_ok = true;
+                        for bi in 0..nb {
+                            let grp = &loads[cuts[bi]..cuts[bi + 1]];
+                            if grp.is_empty() {
+                                layout_ok = false;
+                                break;
+                            }
+                            let grp_pcs: Vec<usize> = grp.iter().map(|&(_, pc)| pc).collect();
+                            let mut gd: Vec<u16> = Vec::new();
+                            for &pc in &grp_pcs {
+                                for &d in &writes[pc] {
+                                    if !gd.contains(&d) {
+                                        gd.push(d);
+                                    }
+                                }
+                            }
+                            let guarded_here: Vec<bool> = (0..n)
+                                .map(|m| guarded[m] && !guard_key[m].is_some_and(|gk| gd.contains(&gk)))
+                                .collect();
+                            let (w_b, on_b) = c.first_consumers(
+                                &reads,
+                                &writes,
+                                &guarded_here,
+                                &grp_pcs,
+                                &gd,
+                                guarded_reader_settles(),
+                                &[],
+                            );
+                            if w_b.is_empty()
+                                || on_b.is_empty()
+                                || !w_b.iter().all(|&w| can_wait[w] && !insns[w].hand_sched && (!guarded[w] || !guarded_here[w]))
+                            {
+                                layout_ok = false;
+                                break;
+                            }
+                            // WAR safety: if moving a load's waiter past `orig_first_w`, ensure
+                            // its address registers are either already read-barriered or never
+                            // overwritten inside `on_b`.
+                            let max_wb = *w_b.iter().max().unwrap();
+                            if max_wb > orig_first_w {
+                                let war_unsafe = grp_pcs.iter().any(|&pc| {
+                                    if insns[pc].ctrl.read_bar < NUM_BARRIERS as u8 {
+                                        return false;
+                                    }
+                                    let addr_keys: Vec<u16> = load_addr_gprs(&insns[pc])
+                                        .into_iter()
+                                        .map(|r| rk(false, r as u16))
+                                        .collect();
+                                    on_b.iter().any(|&m| m != pc && writes[m].iter().any(|w| addr_keys.contains(w)))
+                                });
+                                if war_unsafe {
+                                    layout_ok = false;
+                                    break;
+                                }
+                            }
+                            let b_lo = *on_b.iter().min().unwrap();
+                            let b_hi = *on_b.iter().max().unwrap();
+                            let mut in_on = vec![false; n];
+                            for &x in &on_b {
+                                in_on[x] = true;
+                            }
+                            let mut entry_preds: Vec<usize> = Vec::new();
+                            for &x in &on_b {
+                                for &p in &c.pred[x] {
+                                    if !in_on[p] && !entry_preds.contains(&p) {
+                                        entry_preds.push(p);
+                                    }
+                                }
+                            }
+                            let mut elig: Vec<u8> = Vec::new();
+                            if w_b.iter().all(|&w| w < first_ext_sb0) && on_b.iter().all(|&x| x < first_ext_sb0) {
+                                elig.push(sb0);
+                            }
+                            for bp in [2u8, 3, 4, 5, 1] {
+                                if bp == sb0 {
+                                    continue;
+                                }
+                                let free_b = (b_lo..=b_hi).all(|k| {
+                                    insns[k].ctrl.write_bar != bp
+                                        && insns[k].ctrl.read_bar != bp
+                                        && (insns[k].ctrl.wait_mask & (1 << bp)) == 0
+                                });
+                                if free_b && !sb_live_from(bp, &entry_preds) {
+                                    elig.push(bp);
+                                }
+                            }
+                            if elig.is_empty() {
+                                layout_ok = false;
+                                break;
+                            }
+                            bucket_info.push((grp_pcs, w_b, elig));
+                        }
+                        if !layout_ok {
+                            continue;
+                        }
+                        // Small exact backtracking matcher over <= 4 buckets to assign distinct SBs.
+                        fn match_sbs(
+                            idx: usize,
+                            info: &[(Vec<usize>, Vec<usize>, Vec<u8>)],
+                            used: u8,
+                            out: &mut Vec<u8>,
+                        ) -> bool {
+                            if idx == info.len() {
+                                return true;
+                            }
+                            for &sb in &info[idx].2 {
+                                if used & (1 << sb) != 0 {
+                                    continue;
+                                }
+                                out.push(sb);
+                                if match_sbs(idx + 1, info, used | (1 << sb), out) {
+                                    return true;
+                                }
+                                out.pop();
+                            }
+                            false
+                        }
+                        let mut sbs_pick: Vec<u8> = Vec::with_capacity(nb);
+                        if match_sbs(0, &bucket_info, 0, &mut sbs_pick) {
+                            let sb0_preserved = !sb0_live_external
+                                || sbs_pick.iter().enumerate().any(|(bi, &sb)| {
+                                    sb == sb0
+                                        && old_sb0_waits
+                                            .iter()
+                                            .all(|w| bucket_info[bi].1.contains(w))
+                                });
+                            if sb0_preserved {
+                                let pairs: Vec<(Vec<usize>, Vec<usize>)> =
+                                    bucket_info.into_iter().map(|(p, w, _)| (p, w)).collect();
+                                chosen_plan = Some((sbs_pick, pairs));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((sbs_pick, pairs)) = chosen_plan {
+                        if !sb0_live_external {
+                            for k in (last_ld + 1)..clr_end {
+                                if !insns[k].hand_sched {
+                                    insns[k].ctrl.wait_mask &= !(1 << sb0);
+                                }
+                            }
+                        }
+                        for (sb, (grp_pcs, b_waiters)) in sbs_pick.into_iter().zip(pairs) {
+                            for &pc in &grp_pcs {
+                                insns[pc].ctrl.write_bar = sb;
+                            }
+                            for w in b_waiters {
+                                if can_wait[w] && !insns[w].hand_sched {
+                                    insns[w].ctrl.wait_mask |= 1 << sb;
+                                }
+                            }
+                        }
+                    }
+                }
+                i = last_ld + 1;
+            }
+        }
     }
 
     // ---- BUG-489: write after write the scans above do not see ----
@@ -7268,11 +8475,40 @@ fn reallocate_barriers_in(
             if !can_wait[*w] || insns[*w].hand_sched {
                 continue;
             }
+            if sm10x_mode_a && is_syncs_spin_nanosleep(insns, *w) {
+                continue;
+            }
             let fields: Vec<(u8, u8)> = insns.iter().map(|x| (arms(x), crate::store_paths::waits(x))).collect();
             if crate::sb_apart::armed_beside(&paths, &fields, setters, *w, *a) {
                 insns[*w].ctrl.wait_mask |= 1 << *a;
                 if !quiet && std::env::var("CUBIT_DUMP_USES").is_ok() {
                     eprintln!("BESIDE b={a} word={w} rb={setters:?}");
+                }
+            }
+        }
+    }
+
+    // sm_10x Mode A (`BUG-6c` / `GAP-3`): strip stale outer `B0` on `NANOSLEEP` inside a
+    // 4-instruction `SYNCS.PHASECHK.TRYWAIT ; @!Pp NANOSLEEP ; @!Pp SYNCS.PHASECHK ; @!Pp BRA`
+    // spin loop when `TRYWAIT` uses a different write barrier (`W != 0`) and no `SB0` use
+    // genuinely waits there (placed AFTER `sb_apart::armed_beside` so `beside` cannot re-add `B0`).
+    if sm10x_mode_a && !trial {
+        for k in 0..n.saturating_sub(3) {
+            if !is_syncs_spin_nanosleep(insns, k + 1) || insns[k + 1].hand_sched {
+                continue;
+            }
+            let tw_wb = insns[k].ctrl.write_bar;
+            if tw_wb < NUM_BARRIERS as u8 && tw_wb != 0 && (insns[k + 1].ctrl.wait_mask & 1) != 0 {
+                let real_sb0 = (0..uses.len()).any(|v| {
+                    assigned[v] == 0
+                        && !covered.contains(&v)
+                        && !not_written.contains(&v)
+                        && (uses[v].waiters.contains(&(k + 1)) || uses[v].waiters.contains(&(k + 2)))
+                }) || (k..=(k + 3)).any(|m| {
+                    insns[m].ctrl.write_bar == 0 || insns[m].ctrl.read_bar == 0
+                });
+                if !real_sb0 {
+                    insns[k + 1].ctrl.wait_mask &= !1;
                 }
             }
         }

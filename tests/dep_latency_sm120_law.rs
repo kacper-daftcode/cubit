@@ -179,11 +179,11 @@ fn promoted_three_column_law_cells_are_present_and_cross_checked() {
     // under CUBIT_SCHED2_LAT=sm120; the remaining entries are form-scoped or high-word-unmeasured.
     for (p, c, role) in [
         ("SHF", "SEL", "r1"),
+        ("F2FP.UNPACK", "STS", "r1h"),
         ("SHF", "BRX", "r0"),
         ("MOV", "QMMA", "*"),
         ("LOP3", "QMMA", "*"),
         ("MOV", "IADD", "r1"),
-        ("IADD", "IADD", "r1"),
     ] {
         assert!(find_cell(p, c, role).is_none(), "{p} -> {c} {role} must stay outside base table");
     }

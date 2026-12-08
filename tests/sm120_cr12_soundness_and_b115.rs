@@ -318,7 +318,7 @@ fn sm120_isetp_s64_and_u64_predicate_floor_6_while_u32_stays_5() {
 fn sm120_b115a_b115b_three_column_law_cells_present_and_enforced() {
     let t: Value = serde_json::from_str(SM120_TABLE).unwrap();
     let cells = t["cells"].as_array().unwrap();
-    assert_eq!(cells.len(), 612, "587 + 25 new b115a/b115b 3-column LAW cells (F2FP.UNPACK->STS r1h gated behind CUBIT_CELL_ROWS)");
+    assert_eq!(cells.len(), 611, "587 + 24 new b115a/b115b 3-column LAW cells (F2FP.UNPACK->STS r1h gated behind CUBIT_CELL_ROWS; MOV->IADD r1 bridge kept outside base table)");
 
     let find = |p: &str, c: &str, r: &str| {
         cells
@@ -327,8 +327,7 @@ fn sm120_b115a_b115b_three_column_law_cells_present_and_enforced() {
     };
 
     let expected: &[(&str, &str, &str, u64)] = &[
-        // Bridge + b115a (15 keys)
-        ("MOV", "IADD", "r1", 5),
+        // b115a (14 keys)
         ("MOV", "IADD", "r2", 5),
         ("IMAD.WIDE", "IADD", "r1", 1),
         ("IADD", "IADD", "r1", 4),
@@ -370,9 +369,21 @@ fn sm120_b115a_b115b_three_column_law_cells_present_and_enforced() {
     }
 
     // Option-B guard: F2FP.UNPACK -> STS r1h stays outside base table behind CUBIT_CELL_ROWS
-    // so 6/6 committed SM120 attention cubins and memstall 18/18 remain 100% byte-identical.
+    // so 6/6 committed SM120 attention cubins and memstall 18/18 remain 100% byte-identical,
+    // and bridge MOV -> IADD r1 stays outside base table for CUBIT_CELL_ROWS law tests.
     assert!(find("F2FP.UNPACK", "STS", "r1h").is_none());
     assert!(find("SHF", "SEL", "r1").is_none());
+    assert!(find("MOV", "IADD", "r1").is_none());
+
+    // Full 64-bit pair IMAD.WIDE R6 -> IADD.64 R18, R6, R12 STILL charges 5 cycles via result_high
+    // on upper register R7 (preserving the 2026-11-10 pairs_e floor=4 on R6:R7), while low-word r1=1.
+    let lat = DepLatTable::from_json(SM120_TABLE).unwrap();
+    let mut seq64 = kernel(&[
+        "IMAD.WIDE.U32 R6, R4, 0x240, R12 ;",
+        "IADD.64 R18, R6, R12 ;",
+    ]);
+    dep_stall::apply(&mut seq64, &lat);
+    assert_eq!(seq64[0].ctrl.stall, 5, "IMAD.WIDE R6:R7 -> IADD.64 must hold 5 via result_high on R7");
 
     // result_high carries IMAD.WIDE -> IMAD r2 = 4, and CS2R producer_form exempts STG r1.
     let rh = t["result_high"]["cells"].as_array().unwrap();

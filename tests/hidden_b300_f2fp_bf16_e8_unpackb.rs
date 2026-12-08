@@ -5,7 +5,7 @@ use cubit::{decoder::DecodeIndex, table::IsaTable};
 use serde_json::Value;
 use std::sync::OnceLock;
 
-const SOURCE: &str = "rows-f2fp-bf16-e8-unpackb-production-2026-11-09";
+const SOURCE: &str = "rows-phase1-utmaldg-2cta-f2fp-e8-2026-12-07";
 static ARCHES: std::sync::LazyLock<[(&str, &str); 2]> = std::sync::LazyLock::new(|| [
     (
         "sm103a",
@@ -91,7 +91,7 @@ fn measured_production_and_field_words_roundtrip() {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(raw["_meta"]["provenance"]["sources"][SOURCE]["rows"], 1);
+        assert_eq!(raw["_meta"]["provenance"]["sources"][SOURCE]["rows"], 11);
         let entry = &raw["instructions"]["F2FP_R_R"];
         assert_eq!(entry["operand_sig"], "R_R");
         assert_eq!(entry["scheduling"]["pipe_name"], "UNKNOWN");
@@ -102,14 +102,21 @@ fn measured_production_and_field_words_roundtrip() {
         let group = &entry["mod_groups"]["BF16,E8,UNPACK_B"];
         assert_eq!(group["_src"], SOURCE);
         assert_eq!(group["and_base"], "0x00000000020816ff00000000ff00023e");
-        assert_eq!(group["variable_mask"], "0x0000000000000000000000ff00fff000"); // T-26: the canonical table writes masks with the 0x prefix (the candidate wrote this one bare)
+        assert_eq!(group["variable_mask"], "0x0000000001000000000000ff00fff000");
         assert_eq!(hex(&group["and_base"]) >> 96, 0);
-        assert_eq!(group.get("claim_forbid"), None);
+        assert_eq!(
+            group.get("claim_forbid"),
+            Some(&serde_json::json!([
+                {"bits": 1, "shift": 122, "values": [1]},
+                {"bits": 1, "shift": 124, "values": [1]}
+            ]))
+        );
         let fields = group["fields"].as_array().unwrap();
         let expected = [
             (4, 12, 0, "guard"),
             (8, 16, 1, "reg"),
             (8, 32, 2, "reg"),
+            (1, 88, 2, "opmod:H1"),
         ];
         assert_eq!(fields.len(), expected.len());
         for (field, (bits, shift, token, extraction)) in fields.iter().zip(expected) {
@@ -139,6 +146,19 @@ fn unlicensed_encodings_do_not_enter_bf16_e8_unpackb() {
                 other => panic!("unexpected negative kind {other}"),
             }
             let word = hex(&row["word"]);
+            if kind == "adjacent_modifier" {
+                // Bit 88 (`opmod:H1`) is now licensed on BF16,E8,UNPACK_B; verify exact text & roundtrip.
+                let decoded = index
+                    .decode(word, 0, table)
+                    .unwrap_or_else(|e| panic!("{arch} {word:032x}: {e}"));
+                assert_eq!(decoded.mod_group, "BF16,E8,UNPACK_B");
+                assert_eq!(
+                    cubit::printer::to_sass_lossless(&decoded),
+                    row["nvidia_sass"].as_str().unwrap(),
+                    "{arch} adjacent_modifier {word:032x}"
+                );
+                continue;
+            }
             if let Ok(decoded) = index.decode(word, 0, table) {
                 assert_ne!(
                     decoded.mod_group, "BF16,E8,UNPACK_B",

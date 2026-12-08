@@ -147,7 +147,7 @@ fn dist(w: &[Word], from: &str, to: &str) -> u32 {
 #[test]
 fn b114_single_gpu_silicon_cells_present_with_honest_provenance() {
     let t: Value = serde_json::from_str(TABLE).unwrap();
-    assert_eq!(t["cells"].as_array().unwrap().len(), 612, "587 + 25 new b115a/b115b cells");
+    assert_eq!(t["cells"].as_array().unwrap().len(), 611, "587 + 24 new b115a/b115b cells");
 
     for (p, c, role, l) in B114_CELLS {
         let cell = find_cell(&t, p, c, role)

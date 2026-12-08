@@ -355,6 +355,85 @@ impl Cfg {
         let on: Vec<usize> = if waiters.is_empty() { vec![i] } else { (0..n).filter(|&k| live_on[k]).collect() };
         (waiters, on)
     }
+
+    /// Variant of [`first_overwriters`] for `sm_10x` Mode A stores: when walking out of the
+    /// store's loop/region, drain once at an unguarded waitable pre-header `j != i` before
+    /// stepping into a foreign inner loop `[ltop[s]..=lback[s]]` that either overwrites `opk`
+    /// or would trigger `rb_early` inside that loop (preventing outer/consumer store `:R` edges
+    /// from spraying spurious `B0` waits inside an inner producer K-loop).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn first_overwriters_with_loop_stop(
+        &self,
+        writes: &[Vec<u16>],
+        i: usize,
+        opk: &[u16],
+        stop_at: &[usize],
+        early: Option<(usize, &[bool])>,
+        ltop: &[usize],
+        lback: &[usize],
+        guarded: &[bool],
+        hand_sched: &[bool],
+        can_wait: &[bool],
+    ) -> (Vec<usize>, Vec<usize>) {
+        let n = self.succ.len();
+        let mut waiters: Vec<usize> = Vec::new();
+        let mut live_on = vec![false; n];
+        live_on[i] = true;
+        let mut depth = vec![usize::MAX; n];
+        let mut work: std::collections::VecDeque<(usize, usize)> = self.succ[i].iter().map(|&s| (s, 1usize)).collect();
+        while let Some((j, d)) = work.pop_front() {
+            if j == i || depth[j] <= d {
+                continue;
+            }
+            depth[j] = d;
+            live_on[j] = true;
+            if writes[j].iter().any(|w| opk.contains(w)) {
+                if !waiters.contains(&j) {
+                    waiters.push(j);
+                }
+                continue;
+            }
+            if stop_at.contains(&j) {
+                continue;
+            }
+            if let Some((dist, cw)) = early {
+                if d >= dist && cw[j] {
+                    if !waiters.contains(&j) {
+                        waiters.push(j);
+                    }
+                    continue;
+                }
+            }
+            if !guarded[j] && can_wait[j] && !hand_sched[j] {
+                let enters_foreign_loop = self.succ[j].iter().any(|&s| {
+                    let lt = ltop[s];
+                    if lt == usize::MAX || lt == ltop[j] {
+                        return false;
+                    }
+                    let lb = lback[s];
+                    if i >= lt && i <= lb {
+                        return false;
+                    }
+                    let writes_in_loop = (lt..=lb.min(n - 1))
+                        .any(|m| writes[m].iter().any(|w| opk.contains(w)));
+                    let early_in_loop = early.is_some_and(|(dist, _)| d + (lb.saturating_sub(lt)) >= dist);
+                    writes_in_loop || early_in_loop
+                });
+                if enters_foreign_loop {
+                    if !waiters.contains(&j) {
+                        waiters.push(j);
+                    }
+                    continue;
+                }
+            }
+            for &s in &self.succ[j] {
+                work.push_back((s, d + 1));
+            }
+        }
+        waiters.sort_unstable();
+        let on: Vec<usize> = if waiters.is_empty() { vec![i] } else { (0..n).filter(|&k| live_on[k]).collect() };
+        (waiters, on)
+    }
 }
 
 /// An index set as the runs the colouring iterates (`(first, last)` inclusive).

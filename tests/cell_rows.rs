@@ -148,7 +148,7 @@ fn without_the_variable_the_default_prices_the_pair() {
     let b = build(A_SUM_BEHIND_A_MOVE, &[], &[]);
     assert!(b.ok, "{}", b.log);
     assert_eq!(b.stall("MOV R4, R3"), 6);
-    assert_eq!(b.stall("IADD.64 R6, R4, R8"), 6);
+    assert_eq!(b.stall("IADD.64 R6, R4, R8"), 4); // IADD -> IADD r1 = 4 (b115a three-column silicon law)
     assert!(!b.log.contains("cell rows"), "{}", b.log);
 }
 
@@ -177,14 +177,14 @@ fn a_row_is_the_cell_of_a_table_that_holds_it() {
 
 #[test]
 fn a_requirement_outside_the_forms_of_a_row_keeps_todays_number() {
-    let row = |forms: &str| format!(r#""kind":"trial","producer":"IADD","consumer":"IADD","role":"r1","L":4,"consumer_forms":[{forms}]"#);
-    // the reader of the sum is the form with an immediate: a row of the form with two registers leaves it at 6
-    let other = build(A_SUM_BEHIND_A_MOVE, &with("rr", &[&row(r#""IADD.64 R,R""#)]), &SWITCH);
+    let row = |forms: &str| format!(r#""kind":"trial","producer":"MOV","consumer":"IADD","role":"r1","L":5,"consumer_forms":[{forms}]"#);
+    // the reader of the move is `IADD.64 R6, R4, R8` (two registers): a row restricted to the immediate form leaves it at 6
+    let other = build(A_SUM_BEHIND_A_MOVE, &with("ri", &[&row(r#""IADD.64 R,imm""#)]), &SWITCH);
     assert!(other.ok, "{}", other.log);
-    assert_eq!(other.stall("IADD.64 R6, R4, R8"), 6);
-    let own = build(A_SUM_BEHIND_A_MOVE, &with("ri", &[&row(r#""IADD.64 R,imm""#)]), &SWITCH);
+    assert_eq!(other.stall("MOV R4, R3"), 6);
+    let own = build(A_SUM_BEHIND_A_MOVE, &with("rr", &[&row(r#""IADD.64 R,R""#)]), &SWITCH);
     assert!(own.ok, "{}", own.log);
-    assert_eq!(own.stall("IADD.64 R6, R4, R8"), 4);
+    assert_eq!(own.stall("MOV R4, R3"), 5);
     // and a producer's form likewise: the move of a register is not the move of the zero register
     let zero = format!(r#"{MOV_R1},"producer_forms":["MOV RZ"]"#);
     let b = build(A_SUM_BEHIND_A_MOVE, &with("z", &[&zero]), &SWITCH);

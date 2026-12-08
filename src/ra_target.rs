@@ -133,11 +133,6 @@ pub fn target_xfer(target: RaTarget, ins: &Instruction) -> RegXfer {
                 let has = |m: &str| ins.modifiers.iter().any(|x| x == m);
                 if ins.opcode == "CS2R" && !has(".32") {
                     add_span(&mut x, RegDom::R, d, 2, true);
-                } else if ins.opcode == "LDSM" {
-                    let w = crate::scheduling_pass::ldsm_stsm_width(ins) as usize;
-                    if w > 1 {
-                        add_span(&mut x, RegDom::R, d, w, true);
-                    }
                 }
             }
             for sp in x.spans.iter_mut() {

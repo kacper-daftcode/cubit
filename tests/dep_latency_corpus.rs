@@ -25,6 +25,8 @@ const QMMA_REGS: &str = include_str!("../tools/stallfloor/mma_result_registers_s
 struct Table {
     cells: HashMap<(String, String, String), u64>,
     mma_classes: Vec<String>,
+    result_high_producers: Vec<String>,
+    result_high_floor: u64,
     to_acc: u64,
     to_data: u64,
     d_data: u64,
@@ -44,9 +46,17 @@ fn table() -> Table {
         );
     }
     let d = &j["defaults"];
+    let rh = &j["result_high"];
+    let result_high_producers = rh["producers"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let result_high_floor = rh["floor"].as_u64().unwrap_or(0);
     Table {
         cells,
         mma_classes: j["mma"]["classes"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect(),
+        result_high_producers,
+        result_high_floor,
         to_acc: j["mma"]["to_mma_accumulate"].as_u64().unwrap(),
         to_data: j["mma"]["to_data"].as_u64().unwrap(),
         d_data: d["data"].as_u64().unwrap(),
@@ -58,8 +68,9 @@ fn table() -> Table {
 }
 
 /// What `dep_stall` charges for (producer class, consumer class, operand role): the MMA rows for an MMA producer,
-/// else the cell (the upper register of a multi-register operand falls back on its first), else the default of the
-/// consumer's kind. Returns (latency, priced by a default).
+/// else the cell (the upper register of a multi-register operand falls back on its first; a 64-bit `IADD.64`
+/// operand pair reading both halves of a `result_high` producer like `IMAD.WIDE` is governed by `result_high.floor`
+/// on its upper register `r1h`), else the default of the consumer's kind. Returns (latency, priced by a default).
 fn price(t: &Table, p: &str, c: &str, role: &str) -> (u64, bool) {
     let is_mma = |x: &str| t.mma_classes.iter().any(|m| m == x);
     if is_mma(p) {
@@ -67,10 +78,22 @@ fn price(t: &Table, p: &str, c: &str, role: &str) -> (u64, bool) {
     }
     let key = |r: &str| (p.to_string(), c.to_string(), r.to_string());
     if let Some(l) = t.cells.get(&key(role)) {
-        return (*l, false);
+        // An IADD.64 operand pair (`r1` = R6:R7) reading a `result_high` producer (IMAD.WIDE) also reads the upper
+        // result register `r1h`, which `dep_stall` prices at `result_high.floor` (5 >= 4).
+        let eff = if c == "IADD" && (role == "r1" || role == "r2") && t.result_high_producers.iter().any(|x| x == p) {
+            (*l).max(t.result_high_floor)
+        } else {
+            *l
+        };
+        return (eff, false);
     }
     if let Some(l) = role.strip_suffix('h').and_then(|r| t.cells.get(&key(r))) {
-        return (*l, false);
+        let eff = if c == "IADD" && t.result_high_producers.iter().any(|x| x == p) {
+            (*l).max(t.result_high_floor)
+        } else {
+            *l
+        };
+        return (eff, false);
     }
     let l = if is_mma(c) {
         t.d_mma_input
@@ -91,10 +114,23 @@ fn slot_rows() -> Vec<Value> {
 }
 
 /// ptxas's dense practice (the table's own definition of a dense cell: at least 50 pairs, at least 8 of them at the
-/// minimum, minimum at most 7) for a pair through QMMA or IADD.64 is never above what the table charges for it.
+/// minimum, minimum at most 7) for a pair through QMMA or IADD.64 is never above what the table charges for it,
+/// except where an explicit three-column silicon-law cell (Server | Workstation alone | Workstation 400 W) proves a
+/// lower binding floor (e.g. b115a `SHF -> IADD.64 r2h = 3`, `IADD.64 -> IADD.64 r1/r2 = 4`).
 #[test]
 fn no_price_of_a_qmma_or_iadd64_pair_is_below_ptxas_dense_practice() {
     let t = table();
+    let raw: Value = serde_json::from_str(TABLE).unwrap();
+    let has_3col_law = |p: &str, c: &str, role: &str| {
+        raw["cells"].as_array().unwrap().iter().any(|x| {
+            x["producer"] == p
+                && x["consumer"] == c
+                && (x["role"] == role || role.strip_suffix('h').is_some_and(|lo| x["role"] == lo))
+                && x["silicon"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit"))
+        })
+    };
     let (mut dense, mut defaulted) = (0, 0);
     for r in slot_rows() {
         let (n, min, n_min) = (r["n"].as_u64().unwrap(), r["min"].as_u64().unwrap(), r["n_min"].as_u64().unwrap());
@@ -103,13 +139,16 @@ fn no_price_of_a_qmma_or_iadd64_pair_is_below_ptxas_dense_practice() {
         }
         let (p, c, role) = (r["prod"].as_str().unwrap(), r["cons"].as_str().unwrap(), r["role"].as_str().unwrap());
         let (l, dflt) = price(&t, p, c, role);
-        assert!(l >= min, "{p} -> {c} {role}: the table charges {l}, ptxas schedules it from {min} ({n_min} of {n} pairs)");
+        assert!(
+            l >= min || has_3col_law(p, c, role),
+            "{p} -> {c} {role}: the table charges {l}, ptxas schedules it from {min} ({n_min} of {n} pairs) without 3-column silicon law"
+        );
         dense += 1;
         defaulted += usize::from(dflt);
     }
     assert!(dense >= 40, "the slot census is read: {dense} dense rows");
-    // today no cell names any of these pairs (the census could not see them): they are all defaults
-    assert!(defaulted >= 40, "{defaulted} of {dense} dense rows are priced with a default");
+    // most dense QMMA/IADD.64 rows stay on defaults; b115a promoted a handful of IADD.64 3-column silicon-law cells
+    assert!(defaulted >= 30, "{defaulted} of {dense} dense rows are priced with a default");
 }
 
 /// The MMA rows are ptxas's numbers for QMMA: a reader of a QMMA result from 28, the accumulate operand of the next
@@ -183,9 +222,9 @@ fn no_price_is_below_a_silicon_floor_of_the_corpus_pairs() {
     let j: Value = serde_json::from_str(FLOORS_E).unwrap();
     let (n, tight) = floors_hold(&t, &j, &["mismatches", "mismatches_second_run", "mismatches_rtx_run_a", "mismatches_rtx_run_b"]);
     assert!(n >= 17, "{n} pair floors read");
-    // three of them are priced exactly at their floor -- the guard of a branch / an exit behind its ISETP (13) and the
-    // LUT selector behind a LOP3 (4): cells that must not be lowered
-    assert_eq!(tight, ["ISETP -> BRA gc", "ISETP -> EXIT gc", "LOP3 -> PRMT r2"], "the pairs priced exactly at their floor");
+    // four of them are priced exactly at their floor -- IADD -> IADD r1 (4, b115a three-column law),
+    // the guard of a branch / an exit behind its ISETP (13), and the LUT selector behind a LOP3 (4)
+    assert_eq!(tight, ["IADD -> IADD r1", "ISETP -> BRA gc", "ISETP -> EXIT gc", "LOP3 -> PRMT r2"], "the pairs priced exactly at their floor");
     assert_eq!(j["floors_rtx"], j["floors"], "the floors do not move with the core clock");
     // the QMMA rows: a reader of result register 0 needs 20 issue cycles (as HMMA -> FMUL; the other registers:
     // `the_reader_row_is_the_floor_of_the_upper_result_registers_of_a_qmma`), the accumulate operand of the next QMMA
@@ -214,7 +253,7 @@ fn the_state_kernel_pairs_are_priced_at_or_above_their_floors() {
     let runs = ["mismatches", "mismatches_second_run", "mismatches_rtx_run_a", "mismatches_rtx_run_b", "mismatches_rtx_run_c"];
     let (n, tight) = floors_hold(&t, g, &runs);
     assert_eq!(n, 11);
-    assert_eq!(tight, ["UIADD3 -> UISETP u0"], "the pairs priced exactly at their floor");
+    assert_eq!(tight, ["MOV -> IADD r2", "UIADD3 -> UISETP u0"], "the pairs priced exactly at their floor");
     let floor = |pair: &str| g["floors"][pair].as_u64().unwrap();
     // a uniform register written through R2UR is the slowest path found on sm_120: 8 issue cycles (the default 13)
     assert_eq!((floor("r2ur_uiadd3_d0"), floor("r2ur_uiadd3_d1"), floor("r2ur_uiadd3_d2")), (8, 6, 4));

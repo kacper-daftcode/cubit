@@ -158,7 +158,7 @@ fn is_uniform_alu_class(c: &str) -> bool {
 }
 
 fn is_uniform_consumer(cc: &str) -> bool {
-    is_uniform_alu_class(cc) || matches!(cc, "UMOV" | "UPLOP3")
+    is_uniform_alu_class(cc) || matches!(cc, "UPLOP3")
 }
 
 fn is_stage0_uniform_consumer(cc: &str, role: &str) -> bool {
@@ -743,11 +743,20 @@ impl DepLatTable {
         }
         // a read of an UPPER register of a multi-register result is priced apart for the producers
         // of `result_high` (the high half of an IMAD.WIDE product: silicon 5 into IADD3 / LEA /
-        // LOP3 / SHF / MOV / SEL and 4 into ISETP / IMAD where the low half needs 1-3)
+        // LOP3 / SHF / MOV / SEL and 4 into ISETP / IMAD where the low half needs 1-3).
+        // Without CUBIT_SYNC_CLASSES=1, `src_regs()` omits the upper register (`Rn+1`) of
+        // `IADD.64`, so a 64-bit pair operand reading a `result_high` producer (`IMAD.WIDE`)
+        // must still honour `result_high.floor` on its low-register edge.
+        let iadd64_implicit_high = !crate::sync_class::enabled()
+            && cons.opcode == "IADD"
+            && cons.modifiers.iter().any(|m| m == ".64")
+            && roles.iter().any(|r| r == "r1" || r == "r2");
         let high_floor = self
             .result_high
             .as_ref()
-            .filter(|(producers, _)| producers.contains(&pc) && upper_result_register(prod, key))
+            .filter(|(producers, _)| {
+                producers.contains(&pc) && (upper_result_register(prod, key) || iadd64_implicit_high)
+            })
             .map(|(_, floor)| *floor);
         // the result of a producer FORM the table names (`producer_forms`: `CS2R` without `.32`, the
         // pair form) is never read closer than the form's own number, in any role but its exceptions
@@ -795,7 +804,11 @@ impl DepLatTable {
                     self.defaults.pred_operand
                 } else if key >= KEY_UNI {
                     if cons.opcode_full.starts_with("BRA.DIV") {
-                        self.defaults.uniform
+                        if self.arch == "sm_103a" && pc == "UMOV" {
+                            3
+                        } else {
+                            self.defaults.uniform
+                        }
                     } else if pc == "UMOV" {
                         self.defaults.uniform_from_umov.unwrap_or(self.defaults.uniform)
                     } else if pc == "R2UR" {
@@ -852,6 +865,15 @@ impl DepLatTable {
                 && prod.modifiers.iter().any(|m| matches!(m.as_str(), ".S64" | ".U64"))
             {
                 l = l.max(self.defaults.pred_operand.max(6));
+            }
+            // sm_103a silicon cliff (5 FAIL / 6 PASS; ptxas=7): `UIMAD.WIDE.U32 -> UMOV`
+            // reading the upper result register `URd+1` requires >= 7 cycles.
+            if self.arch == "sm_103a"
+                && pc == "UIMAD"
+                && cc == "UMOV"
+                && prod.modifiers.iter().any(|m| m == ".WIDE")
+            {
+                l = l.max(7);
             }
             defaulted |= role_defaulted;
             best = best.max(l);
@@ -1566,7 +1588,14 @@ pub(crate) fn needs_of(
             } else {
                 crate::sync_class::Landing::Register
             };
-            if let Some(l) = crate::sync_class::settle_need(cons, what) {
+            if let Some(mut l) = crate::sync_class::settle_need(cons, what) {
+                if cons.opcode == "BSYNC" && what == crate::sync_class::Landing::Register {
+                    if let Some(ov) = bsync_settle_override() {
+                        l = ov;
+                    } else if t.arch == "sm_103a" {
+                        l = 1;
+                    }
+                }
                 if !out.iter().any(|n| n.def == d && n.need >= l) {
                     out.push(Need { key, def: d, need: l, kind: "settle", res: None, defaulted: false });
                 }
@@ -1717,19 +1746,106 @@ fn room(insn: &Instruction) -> u8 {
 }
 
 /// Raise the stalls in front of consumer `c` on the linear path so that the distance from
+/// Optional `CUBIT_BSYNC_SETTLE=<n>` override for `BSYNC` register settle distance.
+fn bsync_settle_override() -> Option<u8> {
+    std::env::var("CUBIT_BSYNC_SETTLE").ok().and_then(|v| v.parse::<u8>().ok())
+}
+
+/// Raise stalls along the linear fall-through segment `[def, c)` until the distance from
 /// `def` reaches `need`: the instruction right before `c` first, then backwards down to the
-/// producer itself. Returns the cycles that could not be placed.
-fn raise_linear(insns: &mut [Instruction], binding: &mut [bool], def: usize, c: usize, mut deficit: u8, rep: &mut Report) -> u8 {
-    let mut j = c;
-    while deficit > 0 && j > def {
-        j -= 1;
-        let add = room(&insns[j]).min(deficit);
+/// producer itself. When `sm103_opt` is true (`sm_103a`), prefer avoiding multi-predecessor CFG
+/// join nodes (`pred[j].len() > 1`) and immediately preceding `STTM`/`LDTM` slots (`P0-1`) on
+/// the first pass so shared stalls land on overlapping predecessor words instead of dumping
+/// onto join NOPs or tensor-memory stores/loads. Returns the cycles that could not be placed.
+#[allow(clippy::too_many_arguments)]
+fn raise_linear(
+    insns: &mut [Instruction],
+    binding: &mut [bool],
+    def: usize,
+    c: usize,
+    mut deficit: u8,
+    rep: &mut Report,
+    sm103_opt: bool,
+    pred: &[Vec<usize>],
+) -> u8 {
+    let place = |j: usize, insns: &mut [Instruction], binding: &mut [bool], deficit: &mut u8, rep: &mut Report| {
+        let add = room(&insns[j]).min(*deficit);
         if add > 0 {
             insns[j].ctrl.stall += add;
             binding[j] = true;
             rep.raised += 1;
             rep.added_cycles += add as usize;
-            deficit -= add;
+            *deficit -= add;
+        }
+    };
+    if !sm103_opt {
+        let mut j = c;
+        while deficit > 0 && j > def {
+            j -= 1;
+            place(j, insns, binding, &mut deficit, rep);
+        }
+        return deficit;
+    }
+    // Pass 1 (sm_103a): non-join slots, skipping STTM/LDTM at c - 1 when def < c - 1 so shared
+    // stalls land on overlapping words (e.g. ISETP in R2UR -> ISETP -> STTM -> BRA), and skipping
+    // never-executed `@!UPT`/`@!PT` pads so S11/S12 stalls stay on the preceding producer rather
+    // than dumping onto the pad and leaving unpaced S01 uALU pairs behind.
+    let skip_tmem = c > def + 1 && matches!(insns[c - 1].opcode.as_str(), "STTM" | "LDTM");
+    let has_pad = (def..c).any(|k| crate::sync_class::never_executes(&insns[k]));
+    let pad_room: u8 = if has_pad {
+        (def..c)
+            .filter(|&k| crate::sync_class::never_executes(&insns[k]))
+            .map(|k| room(&insns[k]))
+            .fold(0u8, u8::saturating_add)
+    } else {
+        0
+    };
+    let mut j = c;
+    while deficit > 0 && j > def {
+        j -= 1;
+        if pred[j].len() > 1
+            || (skip_tmem && j == c - 1)
+            || crate::sync_class::never_executes(&insns[j])
+        {
+            continue;
+        }
+        // When a `@!UPT` pad sits in `(def..c)` and keeping the producer at `<= S11` (yield-safe)
+        // leaves only 1..=2 cycles for the pad (e.g. R2UR S11:Y + @!UPT pad S02:Y -> UTCBAR = 13),
+        // split cleanly instead of pushing the producer to S12:- or dumping S12 on the pad.
+        if has_pad && insns[j].ctrl.stall < 11 {
+            let y_room = 11 - insns[j].ctrl.stall;
+            if deficit > y_room && deficit - y_room <= 2 && deficit - y_room <= pad_room {
+                insns[j].ctrl.stall += y_room;
+                binding[j] = true;
+                rep.raised += 1;
+                rep.added_cycles += y_room as usize;
+                deficit -= y_room;
+                continue;
+            }
+        }
+        place(j, insns, binding, &mut deficit, rep);
+    }
+    // Pass 2: allow STTM/LDTM at c - 1 and never-executed pads if deficit remains.
+    if deficit > 0 && skip_tmem && pred[c - 1].len() <= 1 && !crate::sync_class::never_executes(&insns[c - 1]) {
+        place(c - 1, insns, binding, &mut deficit, rep);
+    }
+    if deficit > 0 && has_pad {
+        let mut j = c;
+        while deficit > 0 && j > def {
+            j -= 1;
+            if pred[j].len() <= 1 && crate::sync_class::never_executes(&insns[j]) {
+                place(j, insns, binding, &mut deficit, rep);
+            }
+        }
+    }
+    // Pass 3: fall back to join slots only if no non-join room existed in [def, c).
+    if deficit > 0 {
+        let mut j = c;
+        while deficit > 0 && j > def {
+            j -= 1;
+            if pred[j].len() > 1 {
+                place(j, insns, binding, &mut deficit, rep);
+            }
         }
     }
     deficit
@@ -1841,6 +1957,7 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
     let sem = semantics(insns, t);
     let mut binding = vec![false; n];
     let mut defaulted: HashSet<String> = HashSet::new();
+    let sm103_opt = t.arch == "sm_103a";
 
     // Phase 1 — the fall-through paths, tight: one forward walk with the linear reaching
     // definitions (reset where the text is not an execution path).
@@ -1858,7 +1975,7 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
                     }
                 }
                 if (have as u8) < nd.need && have < CAP as u32 {
-                    let _ = raise_linear(insns, &mut binding, nd.def, c, nd.need - have as u8, &mut rep);
+                    let _ = raise_linear(insns, &mut binding, nd.def, c, nd.need - have as u8, &mut rep, sm103_opt, &flow.pred);
                 }
             }
             if flow.falls[c] {
@@ -1896,10 +2013,102 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
                     if e >= nd.need {
                         continue;
                     }
+                    // sm_103a join-node avoidance: when `p` is a multi-predecessor CFG join
+                    // (e.g. `L_join: NOP` before `BSYNC` or a post-join consumer) and not the
+                    // producer itself, place each offending branch arm's deficit on its incoming
+                    // predecessor before falling back to raising the shared join node `p`.
+                    if sm103_opt && p != nd.def && flow.pred[p].len() > 1 {
+                        let p_stall = insns[p].ctrl.stall;
+                        let mut arm_fixed = false;
+                        let mut arm_all_ok = true;
+                        for &pp in &flow.pred[p] {
+                            let Some(ppst) = &an.ins[pp] else { continue };
+                            let pp_out = transfer(pp, ppst, &sem[pp], insns[pp].ctrl.stall);
+                            let Some(e_pp) = elapsed_in(&pp_out, nd.key, nd.def) else { continue };
+                            let via_p = e_pp.saturating_add(p_stall);
+                            if via_p >= nd.need {
+                                continue;
+                            }
+                            let mut d_arm = nd.need - via_p;
+                            let mut q = pp;
+                            loop {
+                                if flow.pred[q].len() > 1 && q != nd.def {
+                                    break;
+                                }
+                                let add = room(&insns[q]).min(d_arm);
+                                if add > 0 {
+                                    insns[q].ctrl.stall += add;
+                                    binding[q] = true;
+                                    rep.raised += 1;
+                                    rep.added_cycles += add as usize;
+                                    d_arm -= add;
+                                    touched = true;
+                                    arm_fixed = true;
+                                }
+                                if d_arm == 0 || q == nd.def {
+                                    break;
+                                }
+                                if q > 0 && flow.pred[q].len() == 1 && flow.pred[q][0] == q - 1 {
+                                    q -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if d_arm > 0 {
+                                arm_all_ok = false;
+                            }
+                        }
+                        if arm_fixed && arm_all_ok {
+                            continue;
+                        }
+                    }
                     let mut deficit = nd.need - e;
+                    // sm_103a pad avoidance in Phase 2: if `p` is a never-executed `@!UPT`/`@!PT`
+                    // pad on a single-predecessor fall-through chain behind `nd.def`, place the
+                    // stall on the preceding producer first (keeping `<= S11` when the pad can
+                    // carry a 1..=2 cycle remainder) before falling back to `p`.
+                    if sm103_opt
+                        && crate::sync_class::never_executes(&insns[p])
+                        && p != nd.def
+                        && p > 0
+                        && flow.pred[p].len() == 1
+                        && flow.pred[p][0] == p - 1
+                    {
+                        let mut q = p - 1;
+                        loop {
+                            if !crate::sync_class::never_executes(&insns[q]) {
+                                let p_room = room(&insns[p]);
+                                let add = if insns[q].ctrl.stall < 11
+                                    && deficit > (11 - insns[q].ctrl.stall)
+                                    && deficit - (11 - insns[q].ctrl.stall) <= 2
+                                    && deficit - (11 - insns[q].ctrl.stall) <= p_room
+                                {
+                                    11 - insns[q].ctrl.stall
+                                } else {
+                                    room(&insns[q]).min(deficit)
+                                };
+                                if add > 0 {
+                                    insns[q].ctrl.stall += add;
+                                    binding[q] = true;
+                                    rep.raised += 1;
+                                    rep.added_cycles += add as usize;
+                                    deficit -= add;
+                                    touched = true;
+                                }
+                            }
+                            if deficit == 0 || q == nd.def {
+                                break;
+                            }
+                            if q > 0 && flow.pred[q].len() == 1 && flow.pred[q][0] == q - 1 {
+                                q -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     // walk back from p along single-predecessor fall-through links
                     let mut q = p;
-                    loop {
+                    while deficit > 0 {
                         let add = room(&insns[q]).min(deficit);
                         if add > 0 {
                             insns[q].ctrl.stall += add;
@@ -2467,7 +2676,7 @@ mod tests {
         assert_eq!(section[0]["without"], serde_json::json!([".32"]));
         assert_eq!(section[0]["L"], 7);
         assert_eq!(section[0]["except"], serde_json::json!([{"consumer": "STS", "role": "r1"}, {"consumer": "STG", "role": "r1"}]));
-        assert_eq!(j["cells"].as_array().unwrap().len(), 612);
+        assert_eq!(j["cells"].as_array().unwrap().len(), 611);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let pair = ins("CS2R R6, SRZ");
         assert_eq!(old.latency(&pair, &ins("IMAD R8, R6, R5, R4"), 6), (6, false));
@@ -2477,7 +2686,7 @@ mod tests {
 
     /// A table without the section (every table written before it, a deployment's own copy) loads
     /// and prices both registers with the pair's cell, as before; the section does not touch the
-    /// pair cells (a binary that does not know it reads the same 612 cells).
+    /// pair cells (a binary that does not know it reads the same 611 cells).
     #[test]
     fn a_table_without_the_result_split_prices_the_pair() {
         let mut j: serde_json::Value = serde_json::from_str(SM120_TABLE).unwrap();
@@ -2485,7 +2694,7 @@ mod tests {
         assert_eq!(section["producers"], serde_json::json!(["IMAD.WIDE"]));
         assert_eq!(section["floor"], 5);
         assert_eq!(section["cells"].as_array().unwrap().len(), 8);
-        assert_eq!(j["cells"].as_array().unwrap().len(), 612);
+        assert_eq!(j["cells"].as_array().unwrap().len(), 611);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let wide = ins("IMAD.WIDE.U32 R6, R4, R5, RZ");
         let lop3 = ins("LOP3.LUT R8, R7, R5, RZ, 0x3c, !PT");
