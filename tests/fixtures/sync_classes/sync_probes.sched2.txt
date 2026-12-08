@@ -335,7 +335,7 @@ L_1320:  [B------:R-:W-:-:S00] BRA L_1320 ;
 [B------:R-:W-:Y:S01] IMAD R0, R14, -0x7a143595, RZ ;
 [B------:R-:W-:Y:S01] LOP3.LUT R4, R4, 0x7c, RZ, 0xc0, !PT ;
 [B-1----:R-:W-:-:S04] IMAD.WIDE.U32 R2, R11, 0x80, R2 ;
-[B------:R-:W-:Y:S02] IMAD R0, R11, -0x61c88647, R0 ;
+[B------:R-:W-:Y:S01] IMAD R0, R11, -0x61c88647, R0 ;
 [B------:R-:W-:Y:S02] IADD.64 R2, R2, R4 ;
 [B-----5:R-:W-:-:S04] IMAD.WIDE.U32 R4, R11, 0x4, R6 ;
 [B------:R-:W-:Y:S01] IMAD.WIDE.U32 R6, R11, 0x4, R8 ;

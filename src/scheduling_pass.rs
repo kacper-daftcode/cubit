@@ -1065,6 +1065,34 @@ pub(crate) fn is_warp_mma(op: &str) -> bool {
     matches!(op, "QMMA" | "HMMA" | "IMMA" | "DMMA")
 }
 
+/// Exact per-thread GPR span for all `LDSM` / `STSM` matrix shapes, element sizes, and matrix
+/// counts: `((elems * bits) / 1024).max(1) * count`.
+/// Examples: `LDSM.16.M88` = 1, `LDSM.16.M88.2` = 2, `LDSM.16.M88.4` = 4,
+/// `LDSM.8.MT1616.2` = 4 (`R64..R67`), `STSM.16.MT168` = 2.
+pub(crate) fn ldsm_stsm_width(insn: &Instruction) -> u16 {
+    let mods: Vec<&str> = insn.opcode_full.split('.').skip(1).collect();
+    let count: usize = if mods.contains(&"4") {
+        4
+    } else if mods.contains(&"2") {
+        2
+    } else {
+        1
+    };
+    let elems: usize = if mods.iter().any(|m| matches!(*m, "M88" | "MT88")) {
+        64
+    } else if mods.iter().any(|m| matches!(*m, "M816" | "MT168")) {
+        128
+    } else {
+        256
+    };
+    let bits: usize = if mods.iter().any(|m| matches!(*m, "8" | "U4x16P64TO8" | "U6x16P32TO8")) {
+        8
+    } else {
+        16
+    };
+    (((elems * bits) / 1024).max(1) * count).min(16) as u16
+}
+
 /// Returns true when the instruction is a store (no result, fire-and-forget).
 #[allow(dead_code)]
 pub(crate) fn insn_is_store(insn: &Instruction, table: Option<&IsaTable>) -> bool {
@@ -1995,6 +2023,13 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                         if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
                     }
                 }
+                // LDSM writes `ldsm_stsm_width(insn)` consecutive GPRs (e.g. `LDSM.8.MT1616.2 R64`
+                // -> R64..R67, `LDSM.16.M88.4 R48` -> R48..R51, `LDSM.16.M88.2 R16` -> R16..R17).
+                if op == "LDSM" {
+                    for r in 1..ldsm_stsm_width(insn) {
+                        if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
+                    }
+                }
                 // MMA writes a multi-register accumulator: m16n8 F32 = 4 regs, F16 = 2.
                 // Without this, consumers of D[1..] (e.g. R1..R3) never see the MMA as
                 // the producer and the stall/dep tracking is wrong (stale tensor readout).
@@ -2250,6 +2285,10 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                                  else if insn.opcode_full.contains(".64") { 2 } else { 1 };
                     for r in 1..w {
                         if (*num as u16) + r < 256 { out.push((false, *num as u16 + r)); }
+                    }
+                } else if op == "STSM" {
+                    for r in 1..ldsm_stsm_width(insn) {
+                        if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
                     }
                 } else if is_wide_src && op_idx > 1 && Some(op_idx) == wide_addend_idx {
                     // BUG-110: WIDE pair span applies ONLY to the addend

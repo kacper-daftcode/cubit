@@ -147,7 +147,7 @@ fn dist(w: &[Word], from: &str, to: &str) -> u32 {
 #[test]
 fn b114_single_gpu_silicon_cells_present_with_honest_provenance() {
     let t: Value = serde_json::from_str(TABLE).unwrap();
-    assert_eq!(t["cells"].as_array().unwrap().len(), 587, "573 + 14 new b114 cells");
+    assert_eq!(t["cells"].as_array().unwrap().len(), 612, "587 + 25 new b115a/b115b cells");
 
     for (p, c, role, l) in B114_CELLS {
         let cell = find_cell(&t, p, c, role)
@@ -157,6 +157,14 @@ fn b114_single_gpu_silicon_cells_present_with_honest_provenance() {
         let sil = cell["silicon"]
             .as_str()
             .unwrap_or_else(|| panic!("{p} -> {c} {role} missing silicon floor note"));
+        if matches!((p, c, role), ("I2FP", "FMUL", "r1") | ("USHF", "UIMAD", "u1")) {
+            // Promoted from single-GPU b114 to 3-column silicon law in b115b.
+            assert!(
+                basis.contains("three-column") && sil.contains(&format!("{l} | {l} | {l}")),
+                "{p} -> {c} {role} promoted to 3-column law: basis={basis:?} silicon={sil:?}"
+            );
+            continue;
+        }
         assert!(
             basis.contains("single-GPU") && sil.contains("single-GPU") && sil.contains("not 3-column law"),
             "{p} -> {c} {role} must be honestly classified as single-GPU SM120 silicon (not 3-column law): basis={basis:?} silicon={sil:?}"

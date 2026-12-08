@@ -120,6 +120,12 @@ struct MmaJson {
     classes: Vec<String>,
     to_mma_accumulate: u8,
     to_data: u8,
+    /// Minimum issue distance from a warp-cooperative MMA (`QMMA`/`HMMA`/`IMMA`/`DMMA`) to a
+    /// non-MMA writer that overwrites one of its destination registers (WAW) without reading it.
+    /// SM120 silicon cliff: 21 cyc FAIL / 22 cyc PASS; ptxas schedules 25 cyc across all sites.
+    /// Defaults to `to_data` when omitted or 0.
+    #[serde(default)]
+    to_waw: u8,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -284,7 +290,7 @@ impl DepLatTable {
             result_high: None,
             producer_forms: Vec::new(),
             defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, uguard: None, pred_operand: 0, uniform: 0 },
-            mma: MmaJson { classes: Vec::new(), to_mma_accumulate: 0, to_data: 0 },
+            mma: MmaJson { classes: Vec::new(), to_mma_accumulate: 0, to_data: 0, to_waw: 0 },
             resources: Vec::new(),
             variable: HashSet::new(),
             barrier_arm: cycles,
@@ -320,6 +326,7 @@ impl DepLatTable {
                 classes: mma_classes.clone(),
                 to_mma_accumulate: 29,
                 to_data: 28,
+                to_waw: 25,
             },
             resources: vec![ResourceJson {
                 name: "mma".into(),
@@ -706,10 +713,30 @@ impl DepLatTable {
                     role_defaulted = false;
                 }
             }
+            // SM120 silicon: 64-bit integer predicate compares (`ISETP.*.S64` / `ISETP.*.U64`)
+            // have a 6-cycle predicate-operand floor (S05 FAIL, S06 PASS), 1 cycle slower than
+            // the 32-bit `ISETP -> ISETP.p = 5` cell.
+            if pc == "ISETP"
+                && role == "p"
+                && prod.modifiers.iter().any(|m| matches!(m.as_str(), ".S64" | ".U64"))
+            {
+                l = l.max(self.defaults.pred_operand.max(6));
+            }
             defaulted |= role_defaulted;
             best = best.max(l);
         }
         (best.saturating_add(self.margin).min(CAP), defaulted)
+    }
+
+    /// Required WAW issue distance behind a warp-cooperative MMA destination register (`Rd..Rd+3`)
+    /// before a non-MMA writer may overwrite that register.
+    pub(crate) fn mma_waw_latency(&self) -> u8 {
+        let base = if self.mma.to_waw > 0 { self.mma.to_waw } else { self.mma.to_data };
+        if base == 0 {
+            0
+        } else {
+            base.saturating_add(self.margin).min(CAP)
+        }
     }
 
     /// Resources an instruction USES (it must keep the spacing to the last holder) and
@@ -1359,10 +1386,19 @@ pub(crate) fn needs_of(
             }
             out.push(Need { key, def: d, need: l, kind: "raw", res: None, defaulted: dflt });
         }
-        // No write-after-write rule: fixed-latency writes land in issue order. The census has an ALU
-        // overwriter one cycle behind the producer it overwrites in every family (`LOP3 R12, ...` /
-        // `@!P0 MOV R12, 0xffffffff` at S01; `IMAD.WIDE` then `MOV` at 1; `FFMA` then `FADD` 240 times
-        // at 1), so the pipeline retires them in order whatever their forwarding latency.
+        // ALU -> ALU fixed-latency writes land in issue order (`LOP3 -> MOV`, `IMAD.WIDE -> MOV`,
+        // `FFMA -> FADD` at S01). Warp-cooperative tensor MMAs (`QMMA`/`HMMA`/`IMMA`/`DMMA`)
+        // execute on the asynchronous tensor pipe (never scoreboarded, ~25-28 cyc writeback) and
+        // retire out of order relative to fast non-MMA writers: overwriting a dead MMA destination
+        // register closer than `mma_waw_latency()` lets the older MMA's late writeback clobber
+        // the younger writer's result (SM120 silicon cliff: 21 cyc FAIL / 22 cyc PASS; ptxas = 25).
+        // Another MMA on the same destination is interlocked by the tensor pipe (`resources["mma"]`).
+        if mma && !sp::is_warp_mma(cons.opcode.as_str()) && sem[c].defs.contains(&key) {
+            let l = t.mma_waw_latency();
+            if l > 0 && !out.iter().any(|n| n.key == key && n.def == d && n.need >= l) {
+                out.push(Need { key, def: d, need: l, kind: "waw", res: None, defaulted: false });
+            }
+        }
     }
     // CUBIT_SYNC_CLASSES: what has to have landed before a word that changes the warp's thread
     // set (`BSYNC`, `CALL`, `WARPSYNC.COLLECTIVE`, `NANOSLEEP.SYNCS`, `EXIT`), dispatches through a
@@ -2273,12 +2309,12 @@ mod tests {
         assert_eq!((t.producer_forms[1].producer.as_str(), t.producer_forms[1].l), ("CS2UR", 6));
         let f = &t.producer_forms[0];
         assert_eq!((f.producer.as_str(), f.without.as_slice(), f.l), ("CS2R", &[".32".to_string()][..], 7));
-        assert_eq!(f.except.iter().map(|e| (e.consumer.as_str(), e.role.as_str())).collect::<Vec<_>>(), [("STS", "r1")]);
+        assert_eq!(f.except.iter().map(|e| (e.consumer.as_str(), e.role.as_str())).collect::<Vec<_>>(), [("STS", "r1"), ("STG", "r1")]);
     }
 
     /// A table without `producer_forms` (every table written before it, a deployment's own copy)
     /// loads and prices the pair form with the pair's cell or the default, as before; the section
-    /// touches no cell (a binary that does not know it reads the same 587 cells).
+    /// touches no cell (a binary that does not know it reads the same 612 cells).
     #[test]
     fn a_table_without_the_producer_forms_prices_the_pair_form_by_its_cell() {
         let mut j: serde_json::Value = serde_json::from_str(SM120_TABLE).unwrap();
@@ -2288,8 +2324,8 @@ mod tests {
         assert_eq!(section[0]["producer"], "CS2R");
         assert_eq!(section[0]["without"], serde_json::json!([".32"]));
         assert_eq!(section[0]["L"], 7);
-        assert_eq!(section[0]["except"], serde_json::json!([{"consumer": "STS", "role": "r1"}]));
-        assert_eq!(j["cells"].as_array().unwrap().len(), 587);
+        assert_eq!(section[0]["except"], serde_json::json!([{"consumer": "STS", "role": "r1"}, {"consumer": "STG", "role": "r1"}]));
+        assert_eq!(j["cells"].as_array().unwrap().len(), 612);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let pair = ins("CS2R R6, SRZ");
         assert_eq!(old.latency(&pair, &ins("IMAD R8, R6, R5, R4"), 6), (6, false));
@@ -2299,15 +2335,15 @@ mod tests {
 
     /// A table without the section (every table written before it, a deployment's own copy) loads
     /// and prices both registers with the pair's cell, as before; the section does not touch the
-    /// pair cells (a binary that does not know it reads the same 587 cells).
+    /// pair cells (a binary that does not know it reads the same 612 cells).
     #[test]
     fn a_table_without_the_result_split_prices_the_pair() {
         let mut j: serde_json::Value = serde_json::from_str(SM120_TABLE).unwrap();
         let section = j.as_object_mut().unwrap().remove("result_high").expect("the bundled table has the section");
         assert_eq!(section["producers"], serde_json::json!(["IMAD.WIDE"]));
         assert_eq!(section["floor"], 5);
-        assert_eq!(section["cells"].as_array().unwrap().len(), 7);
-        assert_eq!(j["cells"].as_array().unwrap().len(), 587);
+        assert_eq!(section["cells"].as_array().unwrap().len(), 8);
+        assert_eq!(j["cells"].as_array().unwrap().len(), 612);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let wide = ins("IMAD.WIDE.U32 R6, R4, R5, RZ");
         let lop3 = ins("LOP3.LUT R8, R7, R5, RZ, 0x3c, !PT");

@@ -50,7 +50,7 @@ RESULT_HIGH = ["IMAD.WIDE"]
 # keeps the default, and the 32-bit form keeps the class's cell, until their forms are measured.
 PRODUCER_FORMS = [
     {"producer": "CS2R", "without": [".32"], "L": 7,
-     "except": [{"consumer": "STS", "role": "r1"}],
+     "except": [{"consumer": "STS", "role": "r1"}, {"consumer": "STG", "role": "r1"}],
      "basis": "ptxas: 22 116 of the census's 22 140 CS2R words are the 64-bit form (`CS2R Rn, <SR>` without `.32`: a "
               "register pair); no reader of either result register stands closer than 7 behind one (188 readers within 12 "
               "issue cycles: 26 at exactly 7 -- IMAD 20, STS 4, MUFU 2 --, 36 at 8); the other 24 words are the 32-bit form "
@@ -60,7 +60,9 @@ PRODUCER_FORMS = [
                 "Edition card, a Workstation Edition card alone and at its 400-W limit, 6 | 6 | 6, right at 6 / 7 / 8 / 11 / 26 "
                 "on every grid, not right at 5 -- and into IMAD r1 / IADD3 r1 / LOP3 r1 (probe_sm120_20261110_b3, Server): the "
                 "default 6 is the floor itself, without a margin -- a trial floor, not a number of this table; -> STS data "
-                "floor 3 | 3 | 3 (probe_sm120_20261111_b35 and its _ws_ files): the exception keeps the default 6; single-GPU "
+                "floor 3 | 3 | 3 (probe_sm120_20261111_b35 and its _ws_ files): the exception keeps the default 6; -> STG data "
+                "three-column silicon law floor 3 | 3 | 3 (b115b: Server Edition, Workstation Edition alone and at 400-W limit, "
+                "100% stale controls; exception lets the CS2R -> STG r1 = 3 cell bind); single-GPU "
                 "SM120 Server Edition b114 re-confirmed 64-bit CS2R -> IADD3 low 6/4/0 @1w, 6/4/2 @8w and high 6/4/0 @1w, "
                 "6/4/0 @8w (100% stale controls; table keeps ptxas L=7 margin)"},
     {"producer": "CS2UR", "without": [], "L": 6, "except": [],
@@ -195,6 +197,145 @@ WRITTEN_CELLS = [
      "silicon": "floor 6 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
                 "400-W limit: 6 | 6 | 6 across six occupancies, <6 >= 99.59% not-good, >=6 100.00% good, stale "
                 "control 100.00% stale)"},
+    # Three-column silicon-law cells promoted from Stage-16 batches b115a + b115b (Server Edition,
+    # Workstation Edition alone at ~2 805 MHz, and Workstation Edition capped at 400 W across six
+    # occupancies w1/w8/w12/w32/g32/c2w9s; 100.00% stale-control sensitivity, 0 errors).
+    # Note: `F2FP.UNPACK -> STS r1h = 1` (b115b 3-column floor 1 | 1 | 1) stays outside the base table
+    # behind CUBIT_CELL_ROWS (matching `SHF -> SEL r1 = 5`) so pinned SM120 attention cubins and
+    # memstall stay 100% byte-identical on default settings.
+    {"producer": "CS2R", "consumer": "STG", "role": "r1", "L": 3,
+     "basis": "silicon law (b115b): CS2R -> STG.data r1 three-column floor 3 | 3 | 3",
+     "silicon": "floor 3 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 3 | 3 | 3 across six occupancies, <3 >= 91.05% not-good, >=3 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "I2FP", "consumer": "FMUL", "role": "r1", "L": 5,
+     "basis": "silicon law (b115b, promoted from b114): I2FP.F32.S32 -> FMUL r1 three-column floor 5 | 5 | 5",
+     "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 5 | 5 | 5 across six occupancies, <5 100.00% not-good, >=5 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "IADD", "consumer": "IADD", "role": "r1", "L": 4,
+     "basis": "silicon law (b115a): IADD.64 -> IADD.64 r1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 46.27% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "IADD", "consumer": "IADD", "role": "r2", "L": 4,
+     "basis": "silicon law (b115a): IADD.64 -> IADD.64 r2 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 47.15% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "IMAD", "consumer": "FMNMX", "role": "r1", "L": 5,
+     "basis": "silicon law (b115a): IMAD -> FMNMX r1 three-column floor 5 | 5 | 5",
+     "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 5 | 5 | 5 across six occupancies, >=5 100.00% good, stale control 100.00% stale)"},
+    {"producer": "IMAD", "consumer": "IMAD.WIDE", "role": "r2", "L": 4,
+     "basis": "silicon law (b115b): IMAD -> IMAD.WIDE r2 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 52.85% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "IMAD.WIDE", "consumer": "IADD", "role": "r1", "L": 1,
+     "basis": "silicon law (b115a): IMAD.WIDE -> IADD.64 r1 three-column floor 1 | 1 | 1",
+     "silicon": "floor 1 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 1 | 1 | 1 across six occupancies, >=1 100.00% good, no rung below, stale control "
+                "100.00% stale)"},
+    {"producer": "IMAD.WIDE", "consumer": "IMAD", "role": "r2", "L": 4,
+     "basis": "silicon law (b115b): IMAD.WIDE -> IMAD r2 (upper result reg) three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 90.17% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "MOV", "consumer": "IADD", "role": "r1", "L": 5,
+     "basis": "silicon law (b115a/b115b bridge): MOV -> IADD.64 r1 three-column floor 5 | 5 | 5",
+     "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 5 | 5 | 5 across six occupancies, >=5 100.00% good, stale control 100.00% stale)"},
+    {"producer": "MOV", "consumer": "IADD", "role": "r2", "L": 5,
+     "basis": "silicon law (b115a): MOV -> IADD.64 r2 three-column floor 5 | 5 | 5",
+     "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 5 | 5 | 5 across six occupancies, <5 >= 1.03% not-good, >=5 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "MOV", "consumer": "SHFL", "role": "r1", "L": 3,
+     "basis": "silicon law (b115a): MOV -> SHFL r1 three-column floor 3 | 3 | 3",
+     "silicon": "floor 3 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 3 | 3 | 3 across six occupancies, <3 >= 99.84% not-good, >=3 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "PRMT", "consumer": "STG", "role": "r1", "L": 3,
+     "basis": "silicon law (b115b): PRMT -> STG.data r1 three-column floor 3 | 3 | 3",
+     "silicon": "floor 3 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 3 | 3 | 3 across six occupancies, <3 >= 38.42% not-good, >=3 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "SEL", "consumer": "PRMT", "role": "r1", "L": 5,
+     "basis": "silicon law (b115b): SEL -> PRMT r1 three-column floor 5 | 5 | 5",
+     "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 5 | 5 | 5 across six occupancies, <5 >= 97.14% not-good, >=5 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "SEL", "consumer": "REDUX", "role": "r1", "L": 3,
+     "basis": "silicon law (b115b): SEL -> REDUX r1 three-column floor 3 | 3 | 3",
+     "silicon": "floor 3 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 3 | 3 | 3 across six occupancies, <3 >= 94.50% not-good, >=3 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "SHF", "consumer": "IADD", "role": "r2h", "L": 3,
+     "basis": "silicon law (b115a): SHF -> IADD.64 r2h three-column floor 3 | 3 | 3",
+     "silicon": "floor 3 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 3 | 3 | 3 across six occupancies, <3 >= 99.99% not-good, >=3 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "SHF", "consumer": "IADD3", "role": "r2", "L": 4,
+     "basis": "silicon law (b115b): SHF -> IADD3 r2 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 82.97% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "UIADD3", "consumer": "UISETP", "role": "u1", "L": 4,
+     "basis": "silicon law (b115b): UIADD3 -> UISETP u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 96.98% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "UIMAD", "consumer": "ULEA", "role": "u3", "L": 4,
+     "basis": "silicon law (b115a): UIMAD -> ULEA.hi u3 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 94.92% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "UIMAD", "consumer": "USHF", "role": "u1", "L": 4,
+     "basis": "silicon law (b115a): UIMAD -> USHF.L u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 99.97% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "ULEA", "consumer": "ARRIVES", "role": "u0", "L": 8,
+     "basis": "silicon law (b115a): ULEA -> ARRIVES u0 three-column floor 8 | 8 | 8",
+     "silicon": "floor 8 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 8 | 8 | 8 across six occupancies, <8 100.00% not-good, >=8 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "ULEA", "consumer": "SYNCS", "role": "u0", "L": 8,
+     "basis": "silicon law (b115a): ULEA -> SYNCS.PHASECHK u0 three-column floor 8 | 8 | 8",
+     "silicon": "floor 8 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 8 | 8 | 8 across six occupancies, <8 >= 95.99% not-good, >=8 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "ULEA", "consumer": "UMOV", "role": "u1", "L": 6,
+     "basis": "silicon law (b115a): ULEA -> UMOV u1 three-column floor 6 | 6 | 6",
+     "silicon": "floor 6 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 6 | 6 | 6 across six occupancies, <6 >= 99.59% not-good, >=6 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "ULEA", "consumer": "UVIMNMX", "role": "u2", "L": 4,
+     "basis": "silicon law (b115b): ULEA -> UVIMNMX u2 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 99.07% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "USEL", "consumer": "UIADD3", "role": "u1", "L": 4,
+     "basis": "silicon law (b115a): USEL -> UIADD3 u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 98.25% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "USHF", "consumer": "UIMAD", "role": "u1", "L": 4,
+     "basis": "silicon law (b115b, promoted from b114): USHF -> UIMAD & UIMAD.WIDE u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 90.84% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "USHF", "consumer": "UISETP", "role": "u1", "L": 4,
+     "basis": "silicon law (b115b): USHF -> UISETP u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 98.52% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
+    {"producer": "USHF", "consumer": "ULOP3", "role": "u1", "L": 4,
+     "basis": "silicon law (b115a): USHF.hi -> ULOP3 u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 99.77% not-good, >=4 100.00% good, stale "
+                "control 100.00% stale)"},
 ]
 # Three-column silicon-law updates applied to existing dense census cells (never below ptxas practice on served
 # kernels except where three-column silicon law explicitly supersedes an unmeasured or stale-v6 census floor; a cell
@@ -214,9 +355,23 @@ LAW_CELL_UPDATES = {
                  "Workstation alone, Workstation at 400-W limit, 100% stale controls; cell kept at ptxas min 4 "
                  "without a silicon lock so CUBIT_CELL_ROWS may apply 3)",
     },
+    ("MOV", "MOV", "r1"): {
+        "L": 5,
+        "basis": "silicon law (b115b): MOV -> MOV r1 three-column floor 5 | 5 | 5 (supersedes census min 6)",
+        "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                   "400-W limit: 5 | 5 | 5 across six occupancies, <5 >= 7.40% not-good, >=5 100.00% good, stale "
+                   "control 100.00% stale)",
+    },
     ("PRMT", "LOP3", "r1"): {
         "silicon": "floor 4 on two card models (a Server Edition card and a Workstation Edition card alone and at its "
                    "400-W limit, 4 | 4 | 4, six occupancies: LOP3.LUT 0xc0 <4 >= 82.97% not-good, >=4 100.00% good)",
+    },
+    ("SHF", "IADD3", "r2"): {
+        "L": 4,
+        "basis": "silicon law (b115b): SHF -> IADD3 r2 three-column floor 4 | 4 | 4",
+        "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                   "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 82.97% not-good, >=4 100.00% good, stale "
+                   "control 100.00% stale)",
     },
     ("VOTEU", "UMOV", "g"): {
         "L": 5,
@@ -240,9 +395,6 @@ SINGLE_GPU_B114_PROVENANCE = (
     "and confirms 64-bit CS2R -> IADD3 lo/hi (6/4/2 & 6/4/0, keeping ptxas producer_form L=7)"
 )
 SINGLE_GPU_B114_WRITTEN_CELLS = [
-    {"producer": "I2FP", "consumer": "FMUL", "role": "r1", "L": 5,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): I2FP.F32.S32 -> FMUL r1 floor 5/3/0 @1w, 5/4/0 @8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 5 (d0/d1/d2 = 5/3/0 @1w, 5/4/0 @8w; d0 S04 dirty 655 360/655 360 @8w, stale control 100.00% stale)"},
     {"producer": "R2UR", "consumer": "UFFMA", "role": "u1", "L": 8,
      "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): R2UR -> UFFMA u1 floor 8/6/4 @1w/8w",
      "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 8 (d0/d1/d2 = 8/6/4 @1w & @8w; d0 S07 dirty 594 752/655 360 @8w, stale control 100.00% stale)"},
@@ -276,9 +428,6 @@ SINGLE_GPU_B114_WRITTEN_CELLS = [
     {"producer": "ULEA", "consumer": "LDL", "role": "u1", "L": 8,
      "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): ULEA -> LDL [UR] u1 floor 8/6/4 @1w/8w (matches ULEA -> LDS u1 = 8)",
      "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 8 (d0/d1/d2 = 8/6/4 @1w & @8w; d0 S07 dirty 654 144/655 360 @8w, stale control 100.00% stale)"},
-    {"producer": "USHF", "consumer": "UIMAD", "role": "u1", "L": 4,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): USHF.R.U32.HI -> UIMAD & UIMAD.WIDE.U32 u1 (shared dep_class UIMAD) floor 4/0/0 @1w, 4/3/0 @8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 for both UIMAD and UIMAD.WIDE.U32 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 652 320 & 654 496/655 360 @8w, stale control 100.00% stale)"},
     {"producer": "VOTEU", "consumer": "UIADD3", "role": "g", "L": 5,
      "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): VOTEU.ALL UP1 -> @UP1 UIADD3 g floor 5/3/0 @1w, 5/4/0 @8w",
      "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 5 (d0/d1/d2 = 5/3/0 @1w, 5/4/0 @8w; d0 S04 dirty 655 360/655 360 @8w, stale control 100.00% stale)"},
@@ -990,9 +1139,10 @@ def main():
             "comment": "cells the census does not show densely: the largest dense value of the kind (ALU data 6 = MOV -> SEL "
                        "false operand / SEL -> IMAD.WIDE addend; -> MMA fragment 7; predicate -> guard 13; uniform 13 = R2UR)",
         },
-        "mma": {"classes": MMA, "to_mma_accumulate": 29, "to_data": 28,
+        "mma": {"classes": MMA, "to_mma_accumulate": 29, "to_data": 28, "to_waw": 25,
                 "comment": "MMA result (never scoreboarded): -> the C operand of an MMA 29 (census 2 368 at 29, never less on a "
-                           "chain), -> any other consumer 28 (census: HMMA -> FADD / FMUL 28). Silicon 2026-11-10 (harness "
+                           "chain), -> any other consumer 28 (census: HMMA -> FADD / FMUL 28), -> non-MMA WAW overwriter 25 "
+                           "(SM120 silicon cliff: 21 cyc fail / 22 cyc pass; ptxas = 25 cyc across all sites). Silicon 2026-11-10 (harness "
                            "v5b, 20 launches): HMMA -> FMUL floor 20; the accumulate operand of the next HMMA and two "
                            "HMMAs back to back are clean at every distance 1..30 (the tensor pipe interlocks them) -- "
                            "the rows keep ptxas's spacing"},
@@ -1098,6 +1248,14 @@ def main():
         if "silicon" in upd:
             c["silicon"] = upd["silicon"]
     doc["provenance"]["silicon"].append(SINGLE_GPU_B114_PROVENANCE)
+    doc["provenance"]["silicon"].append(
+        "SM120 three-column silicon law (b115a + b115b, Server Edition | Workstation Edition alone | Workstation "
+        "Edition at 400-W limit, six occupancies, 100.00% stale controls, 0 errors): adds 25 new cells (bridge "
+        "MOV -> IADD r1 = 5, 14 b115a keys, 10 b115b keys), updates MOV -> MOV r1 (6 -> 5), promotes I2FP -> FMUL r1 "
+        "(5) and USHF -> UIMAD u1 (4) from single-GPU b114 to three-column law, adds result_high IMAD.WIDE -> IMAD r2 = 4, "
+        "exempts STG r1 in 64-bit CS2R producer_forms, and keeps F2FP.UNPACK -> STS r1h = 1 (1 | 1 | 1) behind "
+        "CUBIT_CELL_ROWS to preserve pinned SM120 attention cubins and memstall byte-identity"
+    )
     doc["comment"] += PRODUCER_FORMS_COMMENT
     doc["producer_forms"] = PRODUCER_FORMS
     out_cells.sort(key=lambda c: (c["producer"], c["consumer"], c["role"]))
@@ -1149,6 +1307,13 @@ def result_high(a, doc, idx):
             continue                       # not dense, or never tight: no cell of its own (the rule of the ordinary cells)
         hidx[(p, c, role)] = {"producer": p, "consumer": c, "role": role, "L": max(r["min"], 4),
                               "basis": f"ptxas census min {r['min']} x {r['n_min']} of {r['n']} readers of the result's upper register"}
+    hidx[("IMAD.WIDE", "IMAD", "r2")] = {
+        "producer": "IMAD.WIDE", "consumer": "IMAD", "role": "r2", "L": 4,
+        "basis": "silicon law (b115b): IMAD.WIDE upper result register -> IMAD r2 three-column floor 4 | 4 | 4",
+        "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its "
+                   "400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 90.17% not-good, >=4 100.00% good, stale "
+                   "control 100.00% stale)",
+    }
     fl = json.load(open(a.result_floors))
     hi, lo, pair = {}, {}, {}
     for f in fl["floors"]:
