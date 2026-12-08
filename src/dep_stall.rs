@@ -166,6 +166,10 @@ pub struct DepLatTable {
     pub arch: String,
     cells: HashMap<(String, String, String), u8>,
     any_role: HashMap<(String, String), u8>,
+    /// Largest non-guard / non-predicate cell per `(producer, consumer)` pair, used for GPR/UR
+    /// `"*"` fallback so a predicate guard cell (e.g. `("LOP3", "IADD", "g") = 13`) can never
+    /// poison an ordinary data-register `"*"` lookup.
+    any_role_data: HashMap<(String, String), u8>,
     /// Cells of the readers of an upper result register (`result_high.cells`), same key.
     cells_high: HashMap<(String, String, String), u8>,
     /// The producers whose upper result register is priced apart, and the floor of such a
@@ -225,6 +229,7 @@ impl DepLatTable {
         let j: TableJson = serde_json::from_str(text)?;
         let mut cells = HashMap::new();
         let mut any_role: HashMap<(String, String), u8> = HashMap::new();
+        let mut any_role_data: HashMap<(String, String), u8> = HashMap::new();
         let mut measured = HashSet::new();
         for c in &j.cells {
             if c.silicon.is_some() {
@@ -233,6 +238,10 @@ impl DepLatTable {
             cells.insert((c.producer.clone(), c.consumer.clone(), c.role.clone()), c.l);
             let e = any_role.entry((c.producer.clone(), c.consumer.clone())).or_insert(0);
             *e = (*e).max(c.l);
+            if !matches!(c.role.as_str(), "g" | "gc" | "p") {
+                let ed = any_role_data.entry((c.producer.clone(), c.consumer.clone())).or_insert(0);
+                *ed = (*ed).max(c.l);
+            }
         }
         let mut cells_high = HashMap::new();
         for c in j.result_high.iter().flat_map(|r| r.cells.iter()) {
@@ -242,6 +251,7 @@ impl DepLatTable {
             arch: j.arch,
             cells,
             any_role,
+            any_role_data,
             cells_high,
             result_high: j.result_high.map(|r| (r.producers.into_iter().collect(), r.floor)),
             producer_forms: j.producer_forms,
@@ -269,6 +279,7 @@ impl DepLatTable {
             arch: "any".into(),
             cells: HashMap::new(),
             any_role: HashMap::new(),
+            any_role_data: HashMap::new(),
             cells_high: HashMap::new(),
             result_high: None,
             producer_forms: Vec::new(),
@@ -300,6 +311,7 @@ impl DepLatTable {
             arch: "sm_120".into(),
             cells: HashMap::new(),
             any_role: HashMap::new(),
+            any_role_data: HashMap::new(),
             cells_high: HashMap::new(),
             result_high: None,
             producer_forms: Vec::new(),
@@ -644,7 +656,14 @@ impl DepLatTable {
                 *l
             } else if let Some(l) = low.as_ref().and_then(|k| self.cells.get(k)) {
                 *l
-            } else if let Some(l) = self.any_role.get(&(pc.clone(), cc.clone())).filter(|_| role == "*") {
+            } else if let Some(l) = (if key < KEY_PRED || (KEY_UNI..KEY_UPRED).contains(&key) {
+                &self.any_role_data
+            } else {
+                &self.any_role
+            })
+            .get(&(pc.clone(), cc.clone()))
+            .filter(|_| role == "*")
+            {
                 *l
             } else {
                 role_defaulted = true;
@@ -857,14 +876,94 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
         }
         return out;
     }
-    let widths: Vec<(u8, usize)> = crate::reg_liveness::reg_xfer(cons)
+    let rx = crate::reg_liveness::reg_xfer(cons);
+    let r_widths: Vec<(u8, usize)> = rx
         .spans
         .iter()
-        .filter(|s| !s.is_def)
+        .filter(|s| !s.is_def && s.dom == crate::reg_liveness::RegDom::R)
         .map(|s| (s.base, s.width))
         .collect();
-    let width_of = |base: u8| -> u16 {
-        widths.iter().filter(|(b, _)| *b == base).map(|(_, w)| *w as u16).max().unwrap_or(1).max(1)
+    let ur_widths: Vec<(u8, usize)> = rx
+        .spans
+        .iter()
+        .filter(|s| !s.is_def && s.dom == crate::reg_liveness::RegDom::UR)
+        .map(|s| (s.base, s.width))
+        .collect();
+    let op = cons.opcode.as_str();
+    let is_indirect_branch = matches!(op, "BRX" | "BRXU" | "JMX" | "JMXU" | "RET" | "PRET");
+    let has_64_mod = cons
+        .opcode_full
+        .split('.')
+        .any(|m| matches!(m, "64" | "S64" | "U64" | "F64"));
+    let is_wide_64_op = matches!(
+        op,
+        "IADD" | "MOV" | "UMOV" | "SEL" | "USEL" | "UIADD3" | "I2F" | "ISETP" | "UISETP" | "UIMNMX"
+    ) && has_64_mod;
+    let is_wide_addend_op = cons.modifiers.iter().any(|m| m == ".WIDE");
+    let wide_addend_pos: Option<usize> = if is_wide_addend_op {
+        let mut np = 0usize;
+        let mut last_pos = None;
+        for o in &cons.operands {
+            if !matches!(o, Operand::Pred { .. } | Operand::UPred { .. }) {
+                last_pos = Some(np);
+                np += 1;
+            }
+        }
+        last_pos.filter(|&p| p >= 2)
+    } else {
+        None
+    };
+    let r_width_of = |base: u8, pos: usize| -> u16 {
+        let mut w = r_widths
+            .iter()
+            .filter(|(b, _)| *b == base)
+            .map(|(_, w)| *w as u16)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        if (is_wide_64_op && (pos > 0 || matches!(op, "ISETP" | "UISETP")))
+            || matches!(op, "BRX" | "JMX" | "RET")
+            || Some(pos) == wide_addend_pos
+        {
+            w = w.max(2);
+        } else if matches!(op, "QMMA" | "HMMA" | "IMMA" | "DMMA" | "OMMA") {
+            let mw = match pos {
+                1 => {
+                    if op == "HMMA" && cons.modifiers.iter().any(|m| m == ".1688") {
+                        2
+                    } else {
+                        4
+                    }
+                }
+                2 => {
+                    if op == "HMMA" && cons.modifiers.iter().any(|m| m == ".1688") {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                3 => 4,
+                _ => 1,
+            };
+            w = w.max(mw);
+        }
+        w
+    };
+    let ur_width_of = |base: u8, pos: usize| -> u16 {
+        let mut w = ur_widths
+            .iter()
+            .filter(|(b, _)| *b == base)
+            .map(|(_, w)| *w as u16)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        if (is_wide_64_op && (pos > 0 || matches!(op, "ISETP" | "UISETP")))
+            || Some(pos) == wide_addend_pos
+            || matches!(op, "DFMA" | "DADD" | "DMUL" | "DSETP" | "D2I" | "I2D")
+        {
+            w = w.max(2);
+        }
+        w
     };
     let dests: Vec<(bool, u16)> = dest_regs(cons);
     let mut npos: usize = 0;
@@ -877,9 +976,10 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
         match o {
             Operand::Reg { num, .. } if *num != 255 && key < KEY_PRED => {
                 let b = *num as u16;
-                if key >= b && key < b + width_of(*num) {
+                if key >= b && key < b + r_width_of(*num, pos) {
                     // the destination slot: position 0 of an instruction that writes the register
-                    if pos == 0 && dests.contains(&(false, key)) {
+                    // (indirect branches like `BRX R50` read R50:R51 at pos=0 and never write it)
+                    if pos == 0 && !is_indirect_branch && dests.contains(&(false, key)) {
                         continue;
                     }
                     // the upper registers of a multi-register operand are their own role (`r3h`:
@@ -893,12 +993,18 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
                 if key < KEY_PRED =>
             {
                 let bb = *b as u16;
-                if *b != 255 && key >= bb && key < bb + width_of(*b).max(2) {
+                if *b != 255 && key >= bb && key < bb + r_width_of(*b, pos).max(2) {
                     out.push(if key > bb { format!("a{pos}h") } else { format!("a{pos}") });
                 }
             }
             Operand::UReg { num, is_zero, .. } if !*is_zero && (KEY_UNI..KEY_UPRED).contains(&key) => {
-                if *num as u16 == key - KEY_UNI || (*num as u16) + 1 == key - KEY_UNI {
+                let target = key - KEY_UNI;
+                let b = *num as u16;
+                let w = ur_width_of(*num, pos);
+                if target >= b && target < b + w {
+                    if pos == 0 && !is_indirect_branch && dests.contains(&(true, target)) {
+                        continue;
+                    }
                     out.push(format!("u{pos}"));
                 }
             }

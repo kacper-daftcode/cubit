@@ -4,6 +4,14 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-08 (SM120 scheduler: fix `dep_stall::roles_of()` UR `u0`/false-pair, `IADD.64`/`QMMA`/`BRX` `"*"`, and `LOP3 -> IADD` guard-`13` poisoning, A99)
+
+- **Fix four `dep_stall::roles_of()` / `any_role` operand-role classification bugs without changing `tables/dep_latency_sm120.json` (`ede87c20…`)** (`src/dep_stall.rs`, `tests/sm120_roles_of_v2.rs`, `docs/KNOWN_ISSUES.md` A99):
+  1. **Uniform destination `u0` skip & 64-bit `UR+1` gating:** mirrors `Operand::Reg` by skipping `pos == 0 && dests.contains(&(true, target))` on `Operand::UReg` and restricts `ur + 1` pair matching to genuine 64-bit uniform operands (from `reg_liveness` `UR` spans, `.64`/`.S64`/`.U64`/`.F64` wide ops, `.WIDE` addends, and FP64 ops) instead of unconditionally matching `URn + 1` on 32-bit uniform ops (`ULEA`, `ULOP3.LUT`, `USHF`, `UIADD3`, `UIMAD`). Fixes `UMOV UR5 -> ULEA UR5, UR4, UR5, 0x18` (`13 -> 2` cy) and `UIMAD.WIDE.U32 UR10 -> ULEA.HI.X UR9, UR10, UR13, UR9` (`13 -> 4` cy via `b113` `u1`).
+  2. **Explicit wide-operand widths for `IADD.64`, `QMMA`/`HMMA`/`IMMA`/`DMMA`/`OMMA`, and `BRX`/`JMX`/`RET`:** separates `RegDom::R` vs `RegDom::UR` spans in `roles_of()`, resolves high halves of `IADD.64` (`r1h`/`r2h`), `QMMA` A/B/C fragments (`r1h`/`r2h`/`r3h`), and `BRX` 64-bit targets (`r0h`, no longer skipped as a destination at `pos == 0`) instead of emitting `"*"`.
+  3. **Guard-cell isolation for GPR/UR `"*"` fallback:** stores non-guard/non-predicate maxima in `DepLatTable::any_role_data` so a predicate guard cell (`("LOP3", "IADD", "g") = 13`) can never poison a GPR or UR `"*"` lookup (`LOP3 R11 -> IADD.64 R10` drops from `13 -> 6` while real `@P0` guards remain at `13`).
+  Preserves `tables/dep_latency_sm120.json` (`ede87c20…`), `tables/dep_latency_sm103a.json`, and the default path 100 % byte-for-byte untouched.
+
 ## Unreleased — 2026-12-08 (SM120 scheduler: eliminate phantom read barriers on `@!PT LDS RZ, [RZ]` pads and `RZ` base registers, A98)
 
 - **Stop arming phantom `:R` read barriers on never-executed `@!PT` padding words and `RZ` (`255`) address bases under `CUBIT_SYNC_CLASSES=1`** (`src/scheduling_pass.rs`, `tests/sm120_never_exec_rb.rs`, `docs/KNOWN_ISSUES.md` A98):
