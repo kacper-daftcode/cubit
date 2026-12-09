@@ -4,6 +4,12 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-09 (Hardened opt-in SM120 Tier-2 v2 load-hoisting intra-block list scheduler & `cost_sm120.json`, A105)
+
+- **Add strictly opt-in SM120 Tier-2 v2 load-hoisting intra-block list scheduler (`CUBIT_SCHED_TIER2=1` / `CUBIT_SCHED2_REORDER=1` / `cubit sched --arch sm_120 --mode list2`) and `tables/cost_sm120.json`** (`tables/cost_sm120.json`, `src/sched.rs`, `src/elf_builder.rs`, `src/dep_stall.rs`, `src/main.rs`, `tests/sm120_sched_tier2.rs`, `docs/KNOWN_ISSUES.md` A105):
+  1. **`tables/cost_sm120.json`:** SM120 SMSP pipe/credit/resource model with realistic Tier-2 v2 memory-hierarchy hiding targets (`LDG`/`LD = 300.0`, `LDGSTS = 150.0`, `LDS`/`LDSM = 48.0`, `LDC = 20.0`, `LDL = 24.0`).
+  2. **Hardened Tier-2 v2 list scheduler (`src/sched.rs`, `src/elf_builder.rs`, `src/dep_stall.rs`, `src/main.rs`):** preserves all `F1..F5` & 70-op soundness closures (`positional_eiattr_offsets`, unconditional `sync_class::certified_xfer()` `LOP3`/`ULOP3` defs, memory-ordering qualifier anchoring, 64-bit `R`/`UR` pair tracking on FP64/`F2F`/`F2I`/`I2F`, exact `LDSM`/`STSM` widths & fail-closed anchoring, `MMA -> non-MMA` WAW `>= 25` cyc, hard anchoring of all `dep_stall::blind_spots()` instructions, and `0`-spill kernel-wide pressure ceiling), and adds Tier-2 v2 load-hoisting ready-list priority (`var_hide_ready` consumer deferral + DRAM load-first priority bands + scale-invariant per-block load-hiding guard `tier2_load_hoist_ok`). Verified across all `7/7` real SM120 production kernels (`0` spills, `0` RAW/WAR, `[0,0,0,0]` `DEP_VERIFY`, `0` `REUSE FLAG`, `7/7` `roundtrip-strict` PASS, `v46` `LDG` distance `806.0` cyc preserved 100 %) while keeping default and existing `CUBIT_SCHED2` paths 100 % byte-for-byte untouched when unset/0.
+
 ## Unreleased — 2026-12-09 (Generalizable opt-in SM120 Beat-Vendor barrier & yield rules, A104)
 
 - **Implement generalizable opt-in SM120 Beat-Vendor barrier & yield rules (`CUBIT_LOAD_COVER=all`, `CUBIT_SB_DEALIAS=1`, `CUBIT_SB_SM120=v5`, `CUBIT_TENSOR_YIELD=auto`, `CUBIT_SM120_PRESET=1`) with zero kernel hardcoding and 100 % baseline invariance when unset** (`src/sb_dealias.rs`, `src/lib.rs`, `src/scheduling_pass.rs`, `src/tensor_yield.rs`, `src/main.rs`, `tests/sm120_beat_vendor_barriers.rs`, `docs/KNOWN_ISSUES.md` A104):

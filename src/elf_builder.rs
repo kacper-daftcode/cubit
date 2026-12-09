@@ -3552,6 +3552,37 @@ pub const POSITIONAL_EIATTRS: [(u16, &str, usize); 4] = [
     (0x0039, "EIATTR_MBARRIER_INSTR_OFFSETS", 16),
 ];
 
+/// Extract every code byte offset pinned by [`POSITIONAL_EIATTRS`] inside
+/// `.nv.info.<kernel>` of `template_bytes` (so opt-in reordering passes can keep
+/// template-recorded instructions at their exact offsets without stale metadata).
+pub fn positional_eiattr_offsets(template_bytes: &[u8], kernel: &str) -> std::collections::BTreeSet<u32> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(cubin) = crate::elf::CubinFile::from_bytes(template_bytes.to_vec()) else {
+        return out;
+    };
+    let Some(idx) = cubin.find_section(&format!(".nv.info.{kernel}")) else {
+        return out;
+    };
+    let Some(bytes) = cubin.section_bytes(idx) else {
+        return out;
+    };
+    let Ok(sec) = crate::eiattr::NvInfoSection::parse(&format!(".nv.info.{kernel}"), bytes) else {
+        return out;
+    };
+    for rec in &sec.records {
+        let Some(&(_, _, stride)) = POSITIONAL_EIATTRS.iter().find(|(a, _, _)| *a == rec.attr) else {
+            continue;
+        };
+        let mut i = 0;
+        while i + 4 <= rec.data.len() {
+            let off = u32::from_le_bytes(rec.data[i..i + 4].try_into().unwrap());
+            out.insert(off);
+            i += stride;
+        }
+    }
+    out
+}
+
 /// The SM120 / SM100-family `EXIT` opcode (bits [11:0] of a word).
 const EXIT_OPCODE: u32 = 0x94d;
 

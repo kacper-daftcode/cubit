@@ -720,7 +720,7 @@ impl DepLatTable {
 
     /// `latency` where the caller knows the two words' places in the kernel (`at`: producer, consumer) --
     /// `cell_rows` reads the vendor's own distance at the same two words there; nothing else does.
-    fn latency_at(&self, prod: &Instruction, cons: &Instruction, key: u16, at: Option<(usize, usize)>) -> (u8, bool) {
+    pub(crate) fn latency_at(&self, prod: &Instruction, cons: &Instruction, key: u16, at: Option<(usize, usize)>) -> (u8, bool) {
         let pc = dep_class(prod);
         let cc = dep_class(cons);
         let cons_mma = self.is_mma_class(&cc);
@@ -894,7 +894,7 @@ impl DepLatTable {
 
     /// Resources an instruction USES (it must keep the spacing to the last holder) and
     /// DEFINES (later members must keep a spacing to it): indices into `resources`.
-    fn resource_use_def(&self, insn: &Instruction) -> (Vec<usize>, Vec<usize>) {
+    pub(crate) fn resource_use_def(&self, insn: &Instruction) -> (Vec<usize>, Vec<usize>) {
         let class = dep_class(insn);
         let op = insn.opcode.as_str();
         let member = |r: &ResourceJson| r.members.iter().any(|m| m == &class || m == op);
@@ -925,7 +925,7 @@ impl DepLatTable {
     }
 
     /// Spacing a member `cons` of resource `ri` must keep to the holder `prod`.
-    fn resource_spacing(&self, prod: &Instruction, ri: usize) -> u8 {
+    pub(crate) fn resource_spacing(&self, prod: &Instruction, ri: usize) -> u8 {
         let r = &self.resources[ri];
         let class = dep_class(prod);
         let op = prod.opcode.as_str();
@@ -953,7 +953,7 @@ impl DepLatTable {
     /// `resource_spacing`, with the one difference an edition can make: a pair of member classes
     /// it names keeps ITS spacing instead of the resource's (a `then` spacing of another resource
     /// the holder belongs to still applies). Without an edition entry: `resource_spacing`.
-    fn resource_spacing_between(&self, prod: &Instruction, cons: &Instruction, ri: usize) -> u8 {
+    pub(crate) fn resource_spacing_between(&self, prod: &Instruction, cons: &Instruction, ri: usize) -> u8 {
         let base = self.resource_spacing(prod, ri);
         if self.resource_pairs.is_empty() {
             return base;

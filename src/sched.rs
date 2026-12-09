@@ -49,11 +49,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Scheduling mode. M4.5 gates `identity`; M4.6 adds `list` (windowed list
-/// scheduler with the m9 cost plugin, plan-driven like RA's pin mode).
+/// scheduler with the m9 cost plugin, plan-driven like RA's pin mode); `list2`
+/// adds opt-in SM120 Tier-2 intra-block list scheduling.
 #[derive(Debug, Clone)]
 pub enum SchedMode {
     Identity,
     List(SchedPlan),
+    ListTier2(Option<SchedPlan>),
 }
 
 /// CLI/pyo3 mode spelling. `list` carries its plan separately, so this only
@@ -62,9 +64,10 @@ pub fn parse_mode_kind(s: &str) -> Result<&'static str> {
     match s {
         "identity" => Ok("identity"),
         "list" => Ok("list"),
+        "list2" => Ok("list2"),
         other => bail!(
             "sched: unknown mode '{other}' (implemented: 'identity' -- M4.5, \
-             'list' -- M4.6 windowed list scheduling)"
+             'list' -- M4.6 windowed list scheduling, 'list2' -- opt-in SM120 Tier-2)"
         ),
     }
 }
@@ -969,6 +972,12 @@ pub fn run_file(text: &str, mode: SchedMode, table: &IsaTable) -> Result<SchedRu
         SchedMode::List(_) => bail!(
             "sched: mode 'list' requires a cost model -- use run_file_cost()"
         ),
+        SchedMode::ListTier2(plan) => {
+            let cm = CostModel::from_str_json(SM120_COST_MODEL)?;
+            let hints = Tier2CostHints::from_str_json(SM120_COST_MODEL);
+            let dt = crate::dep_stall::DepLatTable::from_json(crate::dep_stall::SM120_TABLE)?;
+            run_file_list2(text, plan.as_ref(), table, &dt, &cm, &hints)
+        }
     }
 }
 
@@ -984,6 +993,13 @@ pub fn run_file_cost(
     match mode {
         SchedMode::Identity => run_file_identity(text, table, None),
         SchedMode::List(plan) => run_file_list(text, &plan, table, cost),
+        SchedMode::ListTier2(plan) => {
+            let default_cm = CostModel::from_str_json(SM120_COST_MODEL)?;
+            let cm = cost.unwrap_or(&default_cm);
+            let hints = Tier2CostHints::from_str_json(SM120_COST_MODEL);
+            let dt = crate::dep_stall::DepLatTable::from_json(crate::dep_stall::SM120_TABLE)?;
+            run_file_list2(text, plan.as_ref(), table, &dt, cm, &hints)
+        }
     }
 }
 
@@ -1177,6 +1193,25 @@ pub struct WindowEmit {
 /// instruction per line is required (labels on the same line are fine);
 /// anything else aborts the run (fail-closed).
 pub fn emit_permuted_splice(original: &str, edits: &[WindowEmit]) -> Result<String> {
+    emit_permuted_splice_impl(original, edits, false)
+}
+
+fn strip_reuse_from_insn_line(line: &str) -> String {
+    let (code, comment) = match line.find("//") {
+        Some(pos) => (&line[..pos], &line[pos..]),
+        None => (line, ""),
+    };
+    if !code.contains(".reuse") {
+        return line.to_string();
+    }
+    format!("{}{}", code.replace(".reuse", ""), comment)
+}
+
+fn emit_permuted_splice_impl(
+    original: &str,
+    edits: &[WindowEmit],
+    clear_reuse: bool,
+) -> Result<String> {
     use regex::Regex;
     use std::sync::LazyLock;
     static RE_LABEL: LazyLock<Regex> =
@@ -1274,7 +1309,11 @@ pub fn emit_permuted_splice(original: &str, edits: &[WindowEmit]) -> Result<Stri
                 let (w, buf) = pending.take().unwrap();
                 for &oi in &w.new_order {
                     let off = (oi - w.start) as usize;
-                    out_lines.push(buf[off].clone());
+                    if clear_reuse {
+                        out_lines.push(strip_reuse_from_insn_line(&buf[off]));
+                    } else {
+                        out_lines.push(buf[off].clone());
+                    }
                 }
             }
         }
@@ -1319,6 +1358,75 @@ fn verify_permute_proof(
             {
                 bail!(
                     "sched: permute proof: instruction {p} of kernel {} does not \
+                     carry the fields of source instruction {src} ({})",
+                    a.name,
+                    y.opcode_full
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strip_operand_reuse(ops: &[crate::ir::Operand]) -> Vec<crate::ir::Operand> {
+    ops.iter()
+        .map(|o| {
+            let mut c = o.clone();
+            if let crate::ir::Operand::Reg { reuse, .. }
+            | crate::ir::Operand::UReg { reuse, .. } = &mut c
+            {
+                *reuse = false;
+            }
+            c
+        })
+        .collect()
+}
+
+/// Tier-2 permutation proof: identical to `verify_permute_proof`, except that
+/// instructions inside moved segments (`cleared_reuse`) are proven to have ZERO
+/// remaining `.reuse` flags and to match every other operand/control field.
+fn verify_tier2_permute_proof(
+    orig: &crate::sass_file::SassFile,
+    out_text: &str,
+    perms: &BTreeMap<usize, Vec<u32>>,
+    cleared_reuse: &BTreeSet<(usize, usize)>,
+) -> Result<()> {
+    let re = crate::sass_file::parse_sass_file_str_strict(out_text)
+        .context("sched [list2]: permuted output failed strict re-parse")?;
+    if re.kernels.len() != orig.kernels.len() {
+        bail!("sched [list2]: permute proof: kernel count drifted");
+    }
+    for (kidx, (a, b)) in orig.kernels.iter().zip(re.kernels.iter()).enumerate() {
+        if a.name != b.name || a.instructions.len() != b.instructions.len() {
+            bail!("sched [list2]: permute proof: kernel {} shape drifted", a.name);
+        }
+        let identity: Vec<u32> = (0..a.instructions.len() as u32).collect();
+        let perm = perms.get(&kidx).unwrap_or(&identity);
+        for (p, (x, &src)) in b.instructions.iter().zip(perm.iter()).enumerate() {
+            let y = &a.instructions[src as usize];
+            let ops_ok = if cleared_reuse.contains(&(kidx, p)) {
+                let has_stale_reuse = x.operands.iter().any(|o| {
+                    matches!(
+                        o,
+                        crate::ir::Operand::Reg { reuse: true, .. }
+                            | crate::ir::Operand::UReg { reuse: true, .. }
+                    )
+                });
+                !has_stale_reuse
+                    && strip_operand_reuse(&x.operands) == strip_operand_reuse(&y.operands)
+            } else {
+                x.operands == y.operands
+            };
+            if x.opcode_full != y.opcode_full
+                || x.modifiers != y.modifiers
+                || x.guard != y.guard
+                || !ops_ok
+                || x.ctrl != y.ctrl
+                || x.rsd != y.rsd
+                || x.hand_sched != y.hand_sched
+            {
+                bail!(
+                    "sched [list2]: permute proof: instruction {p} of kernel {} does not \
                      carry the fields of source instruction {src} ({})",
                     a.name,
                     y.opcode_full
@@ -2082,4 +2190,2418 @@ fn run_file_list(
             kernels: reports,
         },
     })
+}
+
+// ===========================================================================
+// SM120 Tier-2 Opt-In Intra-Block List Scheduler (`CUBIT_SCHED_TIER2=1` /
+// `CUBIT_SCHED2_REORDER=1` / `cubit sched --mode list2`; KNOWN_ISSUES A105)
+// ===========================================================================
+
+/// Bundled SM120 SMSP port/resource/hiding cost model (`tables/cost_sm120.json`).
+pub const SM120_COST_MODEL: &str = include_str!("../tables/cost_sm120.json");
+
+/// Companion hints parsed from `tables/cost_sm120.json` without changing the
+/// public field layout of [`CostModel`].
+#[derive(Debug, Clone, Default)]
+pub struct Tier2CostHints {
+    pub var_latency_hide_cy: BTreeMap<String, f64>,
+    pub pipes: HashMap<String, String>,
+}
+
+impl Tier2CostHints {
+    /// Parse `var_latency_hide_cy` and `pipes` sections from a cost-model JSON string.
+    pub fn from_str_json(text: &str) -> Self {
+        let mut out = Self::default();
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+            return out;
+        };
+        if let Some(obj) = v.get("var_latency_hide_cy").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(f) = val.as_f64() {
+                    out.var_latency_hide_cy.insert(k.clone(), f);
+                }
+            }
+        }
+        if let Some(obj) = v.get("pipes").and_then(|x| x.as_object()) {
+            for (pipe_name, arr) in obj {
+                if let Some(ops) = arr.as_array() {
+                    for op in ops {
+                        if let Some(s) = op.as_str() {
+                            out.pipes.insert(s.to_string(), pipe_name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Load Tier-2 hints from a JSON file on disk, falling back to defaults if absent.
+    pub fn load(path: &std::path::Path) -> Self {
+        match crate::table::read_table_text(path) {
+            Ok(text) => Self::from_str_json(&text),
+            Err(_) => Self::from_str_json(SM120_COST_MODEL),
+        }
+    }
+
+    /// Bundled SM120 Tier-2 cost hints.
+    pub fn sm120() -> Self {
+        Self::from_str_json(SM120_COST_MODEL)
+    }
+
+    fn var_hide_cy(&self, ins: &Instruction) -> f64 {
+        self.var_latency_hide_cy
+            .get(ins.opcode.as_str())
+            .copied()
+            .unwrap_or(16.0)
+    }
+
+    fn pipe_of(&self, ins: &Instruction) -> &str {
+        self.pipes
+            .get(ins.opcode.as_str())
+            .map(String::as_str)
+            .unwrap_or("OTHER")
+    }
+}
+
+/// Validate opt-in Tier-2 intra-block list-scheduling switches
+/// (`CUBIT_SCHED_TIER2=1` or `CUBIT_SCHED2_REORDER=1`).
+///
+/// Unset / `""` / `"0"` -> `Ok(false)`; `"1"` -> `Ok(true)`; any other value
+/// fails closed.
+pub fn tier2_request() -> Result<bool> {
+    let parse = |name: &str| -> Result<bool> {
+        match std::env::var(name).ok().as_deref() {
+            None | Some("") | Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            Some(v) => bail!("{name}: expected 1 or 0, got `{v}`"),
+        }
+    };
+    let a = parse("CUBIT_SCHED_TIER2")?;
+    let b = parse("CUBIT_SCHED2_REORDER")?;
+    Ok(a || b)
+}
+
+/// Summary statistics from an opt-in SM120 Tier-2 intra-block reordering pass.
+#[derive(Debug, Clone, Default)]
+pub struct Tier2Summary {
+    pub blocks_considered: usize,
+    pub blocks_reordered: usize,
+    pub moved: usize,
+    pub span_before: u64,
+    pub span_after: u64,
+    pub peak_r_before: usize,
+    pub peak_r_after: usize,
+    pub peak_ur_before: usize,
+    pub peak_ur_after: usize,
+    pub spills: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier2MemKind {
+    None,
+    ConstRead,
+    SharedLoad,
+    SharedStore,
+    GlobalLoad,
+    GlobalStore,
+    LocalLoad,
+    LocalStore,
+    GenericLoad,
+    GenericStore,
+}
+
+fn tier2_mem_kind(ins: &Instruction) -> Tier2MemKind {
+    match ins.opcode.as_str() {
+        "LDC" => Tier2MemKind::ConstRead,
+        "LDS" | "LDSM" => Tier2MemKind::SharedLoad,
+        "STS" | "STSM" => Tier2MemKind::SharedStore,
+        "LDG" | "LDGX" | "TEX" | "TLD" | "TXQ" => Tier2MemKind::GlobalLoad,
+        "STG" | "STGX" => Tier2MemKind::GlobalStore,
+        "LDL" => Tier2MemKind::LocalLoad,
+        "STL" => Tier2MemKind::LocalStore,
+        "LD" => Tier2MemKind::GenericLoad,
+        "ST" => Tier2MemKind::GenericStore,
+        _ => Tier2MemKind::None,
+    }
+}
+
+fn tier2_is_warp_mma(ins: &Instruction) -> bool {
+    matches!(
+        ins.opcode.as_str(),
+        "QMMA" | "HMMA" | "IMMA" | "DMMA" | "OMMA"
+    )
+}
+
+fn tier2_reg_xfer(ins: &Instruction) -> reg_liveness::RegXfer {
+    let r = reg_liveness::reg_xfer(ins);
+    if r.known {
+        r
+    } else {
+        fp32x2_sched_reg_xfer(ins).unwrap_or(r)
+    }
+}
+
+/// Ops outside `sm120.json` `operand_roles` (`!rx.known`) whose exact register
+/// transfer semantics are explicitly modeled by `tier2_xfer()` + `scheduling_pass`.
+/// Every other op with `!rx.known` (or ANY op with `!px.known`) fails closed to anchor.
+fn tier2_is_explicitly_modeled(ins: &Instruction) -> bool {
+    match ins.opcode.as_str() {
+        // Dense warp QMMA (non-sparse; `_UP` forms are caught by `!px.known`).
+        "QMMA" => !ins.modifiers.iter().any(|m| m == ".SP"),
+        // 32/64-bit integer add (`dest_regs_plain` + `wide_operand_uses`).
+        "IADD" => true,
+        // 32-bit uniform address / shift ALU (`ULEA` carry UP handled by `pred_liveness`).
+        "ULEA" | "USHF" => true,
+        // Local memory load/store (`.64`/`.128`/`.256` widths in `dest_regs_plain`/`src_regs_plain`).
+        "LDL" | "STL" => true,
+        // Plain 32-bit uniform arithmetic/permute (no `.64`/`.F64` wide pairs).
+        "UFMUL" | "UFADD" | "UFFMA" | "UPRMT" => !ins
+            .opcode_full
+            .split('.')
+            .skip(1)
+            .any(|m| matches!(m, "64" | "F64" | "U64" | "S64")),
+        _ => false,
+    }
+}
+
+/// True when the instruction carries a memory-ordering or scope qualifier that
+/// must never cross or be crossed by intra-block reordering (preserves
+/// `sync_class::acquire_load()`'s 4-insn `CCTL.IVALL` lookback AND acquire/release
+/// ordering across all memory spaces).
+fn tier2_has_ordering_qualifier(ins: &Instruction) -> bool {
+    ins.opcode_full.split('.').skip(1).any(|m| {
+        matches!(
+            m,
+            "STRONG"
+                | "ACQUIRE"
+                | "RELEASE"
+                | "VOLATILE"
+                | "MMIO"
+                | "ORDERED"
+                | "SYS"
+                | "GPU"
+                | "CTA"
+                | "SM"
+                | "CLUSTER"
+        )
+    })
+}
+
+/// Exact `(dest_width, src_width)` in 32-bit registers for float/int conversion
+/// ops (`F2I`, `I2F`, `F2F`), independent of rounding/ftz modifier ordering.
+fn tier2_fcvt_widths(ins: &Instruction) -> (u8, u8) {
+    let mods: Vec<&str> = ins.opcode_full.split('.').skip(1).collect();
+    match ins.opcode.as_str() {
+        // F2I: integer type is ALWAYS the destination, float type is ALWAYS the source.
+        "F2I" => {
+            let wd = if mods.iter().any(|m| matches!(*m, "S64" | "U64" | "64")) {
+                2
+            } else {
+                1
+            };
+            let ws = if mods.iter().any(|m| matches!(*m, "F64" | "64")) {
+                2
+            } else {
+                1
+            };
+            (wd, ws)
+        }
+        // I2F: float type is ALWAYS the destination, integer type is ALWAYS the source.
+        "I2F" => {
+            let wd = if mods.iter().any(|m| matches!(*m, "F64" | "64")) {
+                2
+            } else {
+                1
+            };
+            let ws = if mods.iter().any(|m| matches!(*m, "S64" | "U64" | "64")) {
+                2
+            } else {
+                1
+            };
+            (wd, ws)
+        }
+        // F2F.<dst>.<src>: extract float type tokens in order, ignoring rounding/FTZ/SAT mods.
+        "F2F" => {
+            let ftypes: Vec<&str> = mods
+                .iter()
+                .copied()
+                .filter(|m| {
+                    matches!(
+                        *m,
+                        "F64"
+                            | "F32"
+                            | "F16"
+                            | "BF16"
+                            | "TF32"
+                            | "E4M3"
+                            | "E5M2"
+                            | "E2M1"
+                            | "E2M3"
+                            | "E3M2"
+                            | "E3M4"
+                    )
+                })
+                .collect();
+            if ftypes.len() == 2 {
+                (
+                    if ftypes[0] == "F64" { 2 } else { 1 },
+                    if ftypes[1] == "F64" { 2 } else { 1 },
+                )
+            } else if mods.iter().any(|m| matches!(*m, "F64" | "64")) {
+                (2, 2)
+            } else {
+                (1, 1)
+            }
+        }
+        _ => (1, 1),
+    }
+}
+
+/// Exact per-thread register span for all `LDSM` / `STSM` matrix shapes, element
+/// widths, and matrix counts (`(rows * cols * out_elem_bits) / 1024 * count`,
+/// e.g. `LDSM.8.MT1616.2` = `256 * 8 / 1024 * 2 = 4` regs, `STSM.16.MT168` = `2` regs).
+fn tier2_ldsm_stsm_width(ins: &Instruction) -> u8 {
+    let mods: Vec<&str> = ins.opcode_full.split('.').skip(1).collect();
+    let count: usize = if mods.contains(&"4") {
+        4
+    } else if mods.contains(&"2") {
+        2
+    } else {
+        1
+    };
+    let elems: usize = if mods.iter().any(|m| matches!(*m, "M88" | "MT88")) {
+        64
+    } else if mods.iter().any(|m| matches!(*m, "M816" | "MT168")) {
+        128
+    } else {
+        // M832 / MT1616 (256 elems) or unknown shape (conservative 256).
+        256
+    };
+    let bits: usize = if mods
+        .iter()
+        .any(|m| matches!(*m, "8" | "U4x16P64TO8" | "U6x16P32TO8"))
+    {
+        8
+    } else {
+        // .16 or unknown element width (conservative 16).
+        16
+    };
+    let regs_per_mat = ((elems * bits) / 1024).max(1);
+    (regs_per_mat * count).min(16) as u8
+}
+
+/// True ONLY for `.16.{M88,MT88}` x1/`.4` `LDSM`/`STSM` forms whose exact register
+/// widths match `reg_liveness` (`1` or `4`); all other matrix shapes/widths/counts
+/// (`.2`, `.8`, `.M816`, `.M832`, `.MT1616`, `.MT168`, `.U4x16P64TO8`, `.U6x16P32TO8`,
+/// or unknown modifiers) fail closed to anchor while still getting exact spans in `tier2_xfer()`.
+fn tier2_is_modeled_ldsm_stsm(ins: &Instruction) -> bool {
+    let mut has_16 = false;
+    let mut has_m88 = false;
+    let mut has_other = false;
+    for m in ins.opcode_full.split('.').skip(1) {
+        match m {
+            "16" => has_16 = true,
+            "M88" | "MT88" => has_m88 = true,
+            "4" => {}
+            _ => has_other = true,
+        }
+    }
+    has_16 && has_m88 && !has_other
+}
+
+/// Instructions that must NEVER cross or be crossed by Tier-2 intra-block
+/// reordering (control flow, barriers, async copies/syncs, special timers,
+/// predicate-register bulk transfers, memory-ordering qualified ops, unmodeled
+/// ops with `!rx.known || !px.known`, never-executed padding words, raw words).
+fn tier2_is_anchor(ins: &Instruction, table: &IsaTable) -> bool {
+    let op = ins.opcode.as_str();
+    if op == "__raw__"
+        || crate::sync_class::never_executes(ins)
+        || crate::sync_class::classify(ins).is_some()
+        || tier2_has_ordering_qualifier(ins)
+    {
+        return true;
+    }
+    if op.starts_with("UDLC")
+        || (matches!(op, "LDSM" | "STSM") && !tier2_is_modeled_ldsm_stsm(ins))
+        || (tier2_is_warp_mma(ins)
+            && ins
+                .opcode_full
+                .split('.')
+                .skip(1)
+                .any(|m| m == "SP" || m == "16864" || m.starts_with("INVALID")))
+        || matches!(
+            op,
+            "BRA" | "BRX" | "BRXU" | "CALL" | "JMP" | "JMX" | "JMXU" | "RET" | "PRET" | "EXIT"
+                | "PREEXIT" | "BREAK" | "BBREAK" | "BPT" | "RPCMOV" | "BAR" | "BARRIER"
+                | "DEPBAR" | "MEMBAR" | "ERRBAR" | "CGAERRBAR" | "FENCE" | "CCTL" | "BSSY"
+                | "BSYNC" | "WARPSYNC" | "ACQBULK" | "RELBULK" | "ACQSHMINIT" | "ELECT"
+                | "USETMAXREG" | "SYNCS" | "ARRIVES" | "UCGABAR" | "UTCBAR" | "TCBAR"
+                | "TPCOMMIT" | "UTMACCTL" | "UTMACMDFLUSH" | "UTMAPF" | "UTMALDG" | "UTMASTG"
+                | "UTMAREDG" | "UBLKCP" | "UBLKPF" | "UBLKRED" | "UMEMSETS" | "UGETNEXTWORKID"
+                | "UVIRTCOUNT" | "LDGMC" | "UTCATOMSWS" | "ENDCOLLECTIVE" | "NOP" | "NANOSLEEP"
+                | "YIELD" | "KILL" | "LDCU" | "ULDC" | "LEPC" | "LDGDEPBAR" | "LDGSTS" | "ATOM"
+                | "ATOMG" | "ATOMS" | "RED" | "REDG" | "S2R" | "S2UR" | "CS2R" | "CS2UR"
+                | "P2R" | "R2P" | "B2R" | "QSPC" | "BMOV" | "MOVM" | "MOV64IUR" | "GETLMEMBASE"
+                | "LDTM" | "STTM" | "STAS" | "UTCHMMA" | "UTCQMMA" | "UTCIMMA" | "UTCMMA"
+                | "UTCMXQMMA" | "UTCOMMA" | "UTCCP" | "OMMA" | "IMNMX"
+        )
+    {
+        return true;
+    }
+    if let Some(cc) = table.ctrl_class(&ins.key) {
+        if is_anchor_class(cc) {
+            return true;
+        }
+    }
+    // Fail-closed: anchor any instruction whose operand/predicate roles are unknown
+    // outside the explicitly modeled Tier-2 ops.
+    let rx = tier2_reg_xfer(ins);
+    let px = pred_liveness::pred_xfer(ins, XferMode::Strict);
+    !px.known || (!rx.known && !tier2_is_explicitly_modeled(ins))
+}
+
+#[derive(Debug, Clone, Default)]
+struct Tier2Xfer {
+    rdefs: BTreeSet<u8>,
+    ruses: BTreeSet<u8>,
+    udefs: BTreeSet<u8>,
+    uuses: BTreeSet<u8>,
+    pdefs: BTreeSet<u8>,
+    puses: BTreeSet<u8>,
+    updefs: BTreeSet<u8>,
+    upuses: BTreeSet<u8>,
+    /// True when the instruction carries a real predicate guard (`@P0..6` / `@UP0..6`),
+    /// so its definitions are conditional merges rather than unconditional kills.
+    guarded: bool,
+}
+
+fn tier2_xfer(ins: &Instruction) -> Tier2Xfer {
+    use crate::ir::Operand;
+    use crate::scheduling_pass as sp;
+    let mut x = Tier2Xfer {
+        guarded: ins.guard.as_ref().is_some_and(|g| g.pred < 7),
+        ..Default::default()
+    };
+
+    let push_key = |u: bool, k: u16, is_def: bool, x: &mut Tier2Xfer| {
+        if !u {
+            if k < 255 {
+                if is_def {
+                    x.rdefs.insert(k as u8);
+                } else {
+                    x.ruses.insert(k as u8);
+                }
+            } else if (sp::PRED_KEY..sp::PRED_KEY + 7).contains(&k) {
+                let p = (k - sp::PRED_KEY) as u8;
+                if is_def {
+                    x.pdefs.insert(p);
+                } else {
+                    x.puses.insert(p);
+                }
+            }
+        } else if k < 255 {
+            if is_def {
+                x.udefs.insert(k as u8);
+            } else {
+                x.uuses.insert(k as u8);
+            }
+        } else if (sp::UPRED_KEY..sp::UPRED_KEY + 7).contains(&k) {
+            let up = (k - sp::UPRED_KEY) as u8;
+            if is_def {
+                x.updefs.insert(up);
+            } else {
+                x.upuses.insert(up);
+            }
+        }
+    };
+
+    if crate::sync_class::owns_operands(ins) {
+        if let Some((u, p)) = crate::sync_class::result_pred(ins) {
+            if p < 7 {
+                if u {
+                    x.updefs.insert(p);
+                } else {
+                    x.pdefs.insert(p);
+                }
+            }
+        }
+        for (u, k) in crate::sync_class::source_regs(ins) {
+            push_key(u, k, false, &mut x);
+        }
+    } else {
+        // 1. Scheduler transfer sets (covers QMMA, IADD.64, ULEA, USHF, UFSETP, VOTEU, STS.128, etc.)
+        for (u, k) in sp::dest_regs(ins) {
+            push_key(u, k, true, &mut x);
+        }
+        for (u, k) in sp::src_regs(ins) {
+            push_key(u, k, false, &mut x);
+        }
+        // 2. Always consult sync_class::certified_xfer(), predicate_register_xfer(),
+        //    and wide address/operand/store-uniform uses regardless of CUBIT_SYNC_CLASSES!
+        if !matches!(
+            ins.opcode.as_str(),
+            "ST" | "STG" | "STS" | "STL" | "STSM" | "STTM" | "STAS" | "RED" | "REDG"
+        ) {
+            if let Some((defs, uses)) = crate::sync_class::certified_xfer(ins) {
+                for (u, k) in defs {
+                    push_key(u, k, true, &mut x);
+                }
+                for (u, k) in uses {
+                    push_key(u, k, false, &mut x);
+                }
+            }
+        }
+        let (pdefs, puses) = crate::sync_class::predicate_register_xfer(ins);
+        for p in pdefs {
+            if p < 7 {
+                x.pdefs.insert(p);
+            }
+        }
+        for p in puses {
+            if p < 7 {
+                x.puses.insert(p);
+            }
+        }
+        for (u, k) in crate::sync_class::wide_address_uses(ins) {
+            push_key(u, k, false, &mut x);
+        }
+        for (u, k) in crate::sync_class::wide_operand_uses(ins) {
+            push_key(u, k, false, &mut x);
+        }
+        for (u, k) in crate::sync_class::store_uniform_operands(ins) {
+            push_key(u, k, false, &mut x);
+        }
+        // 3. Union certified reg_liveness (or FP32x2 pair fallback) and Strict pred_liveness.
+        let rx = tier2_reg_xfer(ins);
+        if rx.known {
+            for r in rx.rdefs.into_iter().filter(|&r| r < 255) {
+                x.rdefs.insert(r);
+            }
+            for r in rx.ruses.into_iter().filter(|&r| r < 255) {
+                x.ruses.insert(r);
+            }
+            for u in rx.udefs.into_iter().filter(|&u| u < 255) {
+                x.udefs.insert(u);
+            }
+            for u in rx.uuses.into_iter().filter(|&u| u < 255) {
+                x.uuses.insert(u);
+            }
+        }
+        let px = pred_liveness::pred_xfer(ins, XferMode::Strict);
+        for p in px.defs.into_iter().filter(|&p| p < 7) {
+            x.pdefs.insert(p);
+        }
+        for p in px.uses.into_iter().filter(|&p| p < 7) {
+            x.puses.insert(p);
+        }
+        for up in px.udefs.into_iter().filter(|&up| up < 7) {
+            x.updefs.insert(up);
+        }
+        for up in px.uuses.into_iter().filter(|&up| up < 7) {
+            x.upuses.insert(up);
+        }
+        // 4. LOP3.LUT Pd, Rd, ... / ULOP3.LUT UPd, URd, ...: slot-1 Rd/URd is always
+        //    a register destination (never a spurious source unless read in operands[2..]).
+        if matches!(ins.opcode.as_str(), "LOP3" | "ULOP3") {
+            match (ins.operands.first(), ins.operands.get(1)) {
+                (Some(Operand::Pred { .. }), Some(Operand::Reg { num, .. })) if *num < 255 => {
+                    x.rdefs.insert(*num);
+                    let read_elsewhere = ins
+                        .operands
+                        .iter()
+                        .skip(2)
+                        .any(|o| matches!(o, Operand::Reg { num: n, .. } if n == num));
+                    if !read_elsewhere {
+                        x.ruses.remove(num);
+                    }
+                }
+                (Some(Operand::UPred { .. }), Some(Operand::UReg { num, is_zero: false, .. }))
+                    if *num < 255 =>
+                {
+                    x.udefs.insert(*num);
+                    let read_elsewhere = ins.operands.iter().skip(2).any(|o| {
+                        matches!(o, Operand::UReg { num: n, is_zero: false, .. } if n == num)
+                    });
+                    if !read_elsewhere {
+                        x.uuses.remove(num);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 5. Exact multi-register spans on OMMA / OMMA.SF (D/A/B/C/SFA/SFB/UR/UP)
+        //    and 2-register pairs on LDSM.*.2 / STSM.*.2.
+        if ins.opcode == "OMMA" {
+            let d_w: u8 = if ins.opcode_full.contains(".F32") { 4 } else { 2 };
+            let b_w: u8 = if ins.modifiers.iter().any(|m| m == ".SP" || m == ".168128") {
+                4
+            } else {
+                2
+            };
+            let c_w: u8 = if ins.opcode_full.contains(".F32") { 4 } else { 2 };
+            for (idx, o) in ins.operands.iter().enumerate() {
+                match o {
+                    Operand::Reg { num, .. } if *num < 255 => {
+                        let (is_def, w) = match idx {
+                            0 => (true, d_w),
+                            1 => (false, 4),
+                            2 => (false, b_w),
+                            3 => (false, c_w),
+                            _ => (false, 1),
+                        };
+                        for k in 0..w {
+                            if let Some(r) = num.checked_add(k).filter(|&r| r < 255) {
+                                if is_def {
+                                    x.rdefs.insert(r);
+                                } else {
+                                    x.ruses.insert(r);
+                                }
+                            }
+                        }
+                    }
+                    Operand::UReg { num, is_zero: false, .. } if *num < 255 => {
+                        x.uuses.insert(*num);
+                    }
+                    Operand::UPred { num, .. } if *num < 7 => {
+                        x.upuses.insert(*num);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if ins.opcode == "LDSM" {
+            let w = tier2_ldsm_stsm_width(ins);
+            if let Some(Operand::Reg { num, .. }) = ins.operands.first() {
+                if *num < 255 {
+                    for k in 0..w {
+                        if let Some(r) = num.checked_add(k).filter(|&r| r < 255) {
+                            x.rdefs.insert(r);
+                        }
+                    }
+                }
+            }
+        }
+        if ins.opcode == "STSM" {
+            let w = tier2_ldsm_stsm_width(ins);
+            for o in &ins.operands {
+                if let Operand::Reg { num, .. } = o {
+                    if *num < 255 {
+                        for k in 0..w {
+                            if let Some(r) = num.checked_add(k).filter(|&r| r < 255) {
+                                x.ruses.insert(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 6. 64-bit f64 ALU (`DFMA`/`DADD`/`DMUL`/`DSETP`) and float/int converts
+        //    (`F2F`/`F2I`/`I2F`): expand 64-bit R/UR source pairs and position-
+        //    independent 64-bit Rd:Rd+1 destinations (F5a/F5b).
+        match ins.opcode.as_str() {
+            "DFMA" | "DADD" | "DMUL" => {
+                if let Some(Operand::Reg { num, .. }) = ins.operands.first() {
+                    if *num < 255 {
+                        x.rdefs.insert(*num);
+                        if let Some(hi) = num.checked_add(1).filter(|&r| r < 255) {
+                            x.rdefs.insert(hi);
+                        }
+                    }
+                }
+                for o in ins.operands.iter().skip(1) {
+                    match o {
+                        Operand::Reg { num, .. } if *num < 255 => {
+                            x.ruses.insert(*num);
+                            if let Some(hi) = num.checked_add(1).filter(|&r| r < 255) {
+                                x.ruses.insert(hi);
+                            }
+                        }
+                        Operand::UReg { num, is_zero: false, .. } if *num < 255 => {
+                            x.uuses.insert(*num);
+                            if let Some(hi) = num.checked_add(1).filter(|&u| u < 255) {
+                                x.uuses.insert(hi);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "DSETP" => {
+                for o in &ins.operands {
+                    match o {
+                        Operand::Reg { num, .. } if *num < 255 => {
+                            x.ruses.insert(*num);
+                            if let Some(hi) = num.checked_add(1).filter(|&r| r < 255) {
+                                x.ruses.insert(hi);
+                            }
+                        }
+                        Operand::UReg { num, is_zero: false, .. } if *num < 255 => {
+                            x.uuses.insert(*num);
+                            if let Some(hi) = num.checked_add(1).filter(|&u| u < 255) {
+                                x.uuses.insert(hi);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "F2F" | "F2I" | "I2F" => {
+                let (wd, ws) = tier2_fcvt_widths(ins);
+                if wd > 1 {
+                    if let Some(Operand::Reg { num, .. }) = ins.operands.first() {
+                        if *num < 255 {
+                            for k in 0..wd {
+                                if let Some(r) = num.checked_add(k).filter(|&r| r < 255) {
+                                    x.rdefs.insert(r);
+                                }
+                            }
+                        }
+                    }
+                }
+                if ws > 1 {
+                    for o in ins.operands.iter().skip(1) {
+                        match o {
+                            Operand::Reg { num, .. } if *num < 255 => {
+                                for k in 0..ws {
+                                    if let Some(r) = num.checked_add(k).filter(|&r| r < 255) {
+                                        x.ruses.insert(r);
+                                    }
+                                }
+                            }
+                            Operand::UReg { num, is_zero: false, .. } if *num < 255 => {
+                                for k in 0..ws {
+                                    if let Some(u) = num.checked_add(k).filter(|&u| u < 255) {
+                                        x.uuses.insert(u);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // Carry-out predicate at slot 1 of `IMAD.* Rd, Pout, ...` is always a def.
+            "IMAD" => {
+                if let Some(Operand::Pred { num, .. }) = ins.operands.get(1) {
+                    if *num < 7 {
+                        x.pdefs.insert(*num);
+                    }
+                }
+            }
+            // Sparse or TF32-16816 HMMA B-fragment spans 4 registers.
+            "HMMA"
+                if ins.modifiers.iter().any(|m| m == ".SP")
+                    || (ins.modifiers.iter().any(|m| m == ".16816")
+                        && ins.modifiers.iter().any(|m| m == ".TF32")) =>
+            {
+                if let Some(Operand::Reg { num, .. }) = ins.operands.get(2) {
+                    if *num < 255 {
+                        for k in 0..4u8 {
+                            if let Some(r) = num.checked_add(k).filter(|&r| r < 255) {
+                                x.ruses.insert(r);
+                            }
+                        }
+                    }
+                }
+            }
+            // IMNMX P0, P1, Rd, Ra, Rb, Pin0, Pin1 (anchored; exact liveness spans).
+            "IMNMX" => {
+                let w: u8 = if ins
+                    .opcode_full
+                    .split('.')
+                    .skip(1)
+                    .any(|m| matches!(m, "S64" | "U64" | "64"))
+                {
+                    2
+                } else {
+                    1
+                };
+                if let Some(Operand::Reg { num, .. }) = ins.operands.get(2) {
+                    if *num < 255 {
+                        for k in 0..w {
+                            if let Some(r) = num.checked_add(k).filter(|&r| r < 255) {
+                                x.rdefs.insert(r);
+                            }
+                        }
+                    }
+                }
+                for o in ins.operands.iter().skip(3) {
+                    match o {
+                        Operand::Reg { num, .. } if *num < 255 => {
+                            for k in 0..w {
+                                if let Some(r) = num.checked_add(k).filter(|&r| r < 255) {
+                                    x.ruses.insert(r);
+                                }
+                            }
+                        }
+                        Operand::UReg { num, is_zero: false, .. } if *num < 255 => {
+                            for k in 0..w {
+                                if let Some(u) = num.checked_add(k).filter(|&u| u < 255) {
+                                    x.uuses.insert(u);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(g) = &ins.guard {
+        if g.pred < 7 {
+            if g.uniform {
+                x.upuses.insert(g.pred);
+            } else {
+                x.puses.insert(g.pred);
+            }
+        }
+    }
+    x
+}
+
+/// Kernel-wide backward CFG liveness (R and UR domains) using `tier2_xfer`.
+/// Returns `(live_out_r, live_out_ur)` per instruction index.
+fn compute_tier2_liveness(
+    insns: &[Instruction],
+    xfers: &[Tier2Xfer],
+) -> (Vec<BTreeSet<u8>>, Vec<BTreeSet<u8>>) {
+    let n = insns.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let flow = crate::cfg_flow::Cfg::build(insns);
+    let mut live_in_r: Vec<BTreeSet<u8>> = vec![BTreeSet::new(); n];
+    let mut live_out_r: Vec<BTreeSet<u8>> = vec![BTreeSet::new(); n];
+    let mut live_in_ur: Vec<BTreeSet<u8>> = vec![BTreeSet::new(); n];
+    let mut live_out_ur: Vec<BTreeSet<u8>> = vec![BTreeSet::new(); n];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..n).rev() {
+            let mut out_r = BTreeSet::new();
+            let mut out_ur = BTreeSet::new();
+            for &s in &flow.succ[i] {
+                if s < n {
+                    out_r.extend(live_in_r[s].iter().copied());
+                    out_ur.extend(live_in_ur[s].iter().copied());
+                }
+            }
+            let mut in_r = out_r.clone();
+            if !xfers[i].guarded {
+                for r in &xfers[i].rdefs {
+                    in_r.remove(r);
+                }
+            }
+            in_r.extend(xfers[i].ruses.iter().copied());
+
+            let mut in_ur = out_ur.clone();
+            if !xfers[i].guarded {
+                for u in &xfers[i].udefs {
+                    in_ur.remove(u);
+                }
+            }
+            in_ur.extend(xfers[i].uuses.iter().copied());
+
+            if out_r != live_out_r[i] || in_r != live_in_r[i] {
+                live_out_r[i] = out_r;
+                live_in_r[i] = in_r;
+                changed = true;
+            }
+            if out_ur != live_out_ur[i] || in_ur != live_in_ur[i] {
+                live_out_ur[i] = out_ur;
+                live_in_ur[i] = in_ur;
+                changed = true;
+            }
+        }
+    }
+    (live_out_r, live_out_ur)
+}
+
+struct Tier2BlockDag {
+    m: usize,
+    edges: BTreeSet<(usize, usize)>,
+    succ: Vec<Vec<usize>>,
+    pred: Vec<Vec<usize>>,
+    stall_lat: HashMap<(usize, usize), u32>,
+    prio_lat: HashMap<(usize, usize), f64>,
+    is_var_prod: Vec<bool>,
+    res_uses: Vec<Vec<usize>>,
+    res_defs: Vec<Vec<usize>>,
+}
+
+fn add_tier2_edge(
+    edges: &mut BTreeSet<(usize, usize)>,
+    stall_lat: &mut HashMap<(usize, usize), u32>,
+    prio_lat: &mut HashMap<(usize, usize), f64>,
+    a: usize,
+    b: usize,
+    s_lat: u32,
+    p_lat: f64,
+) {
+    if a >= b {
+        return;
+    }
+    edges.insert((a, b));
+    let es = stall_lat.entry((a, b)).or_insert(1);
+    if s_lat > *es {
+        *es = s_lat;
+    }
+    let ep = prio_lat.entry((a, b)).or_insert(1.0);
+    if p_lat > *ep {
+        *ep = p_lat;
+    }
+}
+
+fn build_tier2_block_dag(
+    block: &[Instruction],
+    xfers: &[Tier2Xfer],
+    dep_table: &crate::dep_stall::DepLatTable,
+    hints: &Tier2CostHints,
+) -> Tier2BlockDag {
+    let m = block.len();
+    let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut stall_lat: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut prio_lat: HashMap<(usize, usize), f64> = HashMap::new();
+
+    let is_var_prod: Vec<bool> = block
+        .iter()
+        .map(|ins| {
+            dep_table.is_variable(ins)
+                || crate::scheduling_pass::is_scoreboarded_producer_sched2(
+                    ins.opcode.as_str(),
+                    false,
+                )
+        })
+        .collect();
+
+    let arm = dep_table.barrier_arm.max(2) as u32;
+
+    // Guarded-safe RAW/WAR/WAW across all four register & predicate domains.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tier2Dom {
+        R,
+        Ur,
+        P,
+        Up,
+    }
+    for dom in [Tier2Dom::R, Tier2Dom::Ur, Tier2Dom::P, Tier2Dom::Up] {
+        let mut last_defs: HashMap<u8, Vec<usize>> = HashMap::new();
+        let mut readers: HashMap<u8, Vec<usize>> = HashMap::new();
+        for i in 0..m {
+            let (defs_set, uses_set) = match dom {
+                Tier2Dom::R => (&xfers[i].rdefs, &xfers[i].ruses),
+                Tier2Dom::Ur => (&xfers[i].udefs, &xfers[i].uuses),
+                Tier2Dom::P => (&xfers[i].pdefs, &xfers[i].puses),
+                Tier2Dom::Up => (&xfers[i].updefs, &xfers[i].upuses),
+            };
+            let dep_key = |r: u8| -> u16 {
+                match dom {
+                    Tier2Dom::R => r as u16,
+                    Tier2Dom::Ur => crate::dep_stall::KEY_UNI + r as u16,
+                    Tier2Dom::P => crate::dep_stall::KEY_PRED + r as u16,
+                    Tier2Dom::Up => crate::dep_stall::KEY_UPRED + r as u16,
+                }
+            };
+            let hold_key = |r: u8| -> Option<(bool, u16)> {
+                match dom {
+                    Tier2Dom::R => Some((false, r as u16)),
+                    Tier2Dom::Ur => Some((true, r as u16)),
+                    Tier2Dom::P | Tier2Dom::Up => None,
+                }
+            };
+            for &r in uses_set {
+                if let Some(ds) = last_defs.get(&r) {
+                    let dk = dep_key(r);
+                    for &d in ds {
+                        let (sl, pl) = if is_var_prod[d] {
+                            (arm, hints.var_hide_cy(&block[d]))
+                        } else {
+                            let (l, _) = dep_table.latency_at(&block[d], &block[i], dk, None);
+                            let l = l.max(1);
+                            (l as u32, l as f64)
+                        };
+                        add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, d, i, sl, pl);
+                    }
+                }
+                readers.entry(r).or_default().push(i);
+            }
+            for &r in defs_set {
+                if let Some(ds) = last_defs.get(&r) {
+                    let dk = dep_key(r);
+                    for &d in ds {
+                        let mma_waw = dom == Tier2Dom::R
+                            && tier2_is_warp_mma(&block[d])
+                            && !tier2_is_warp_mma(&block[i]);
+                        let (mut sl, mut pl) = if xfers[i].guarded {
+                            if is_var_prod[d] {
+                                (arm, hints.var_hide_cy(&block[d]))
+                            } else {
+                                let (l, _) = dep_table.latency_at(&block[d], &block[i], dk, None);
+                                let l = l.max(1);
+                                (l as u32, l as f64)
+                            }
+                        } else {
+                            (1, 1.0)
+                        };
+                        if mma_waw {
+                            let l = dep_table.mma_waw_latency().max(25);
+                            sl = sl.max(l as u32);
+                            pl = pl.max(l as f64);
+                        }
+                        add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, d, i, sl, pl);
+                    }
+                }
+                if let Some(rs) = readers.get(&r) {
+                    for &u in rs {
+                        if u != i {
+                            let (sl, pl) = match hold_key(r).and_then(|hk| {
+                                crate::sync_class::hold_need(&block[u], &block[i], hk)
+                            }) {
+                                Some(h) => (h as u32, h as f64),
+                                None => (1, 1.0),
+                            };
+                            add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, u, i, sl, pl);
+                        }
+                    }
+                }
+                if xfers[i].guarded {
+                    last_defs.entry(r).or_default().push(i);
+                    readers.entry(r).or_default().push(i);
+                } else {
+                    last_defs.insert(r, vec![i]);
+                    readers.insert(r, Vec::new());
+                }
+            }
+        }
+    }
+
+    // Space-partitioned memory aliasing: 0 = Shared, 1 = Global, 2 = Local (ConstRead has no edges).
+    let mut last_store: [Option<usize>; 3] = [None; 3];
+    let mut loads_since: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, ins) in block.iter().enumerate() {
+        match tier2_mem_kind(ins) {
+            Tier2MemKind::None | Tier2MemKind::ConstRead => {}
+            Tier2MemKind::SharedLoad => {
+                if let Some(st) = last_store[0] {
+                    add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, st, i, 1, 1.0);
+                }
+                loads_since[0].push(i);
+            }
+            Tier2MemKind::GlobalLoad => {
+                if let Some(st) = last_store[1] {
+                    add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, st, i, 1, 1.0);
+                }
+                loads_since[1].push(i);
+            }
+            Tier2MemKind::LocalLoad => {
+                if let Some(st) = last_store[2] {
+                    add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, st, i, 1, 1.0);
+                }
+                loads_since[2].push(i);
+            }
+            Tier2MemKind::SharedStore => {
+                if let Some(st) = last_store[0] {
+                    add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, st, i, 1, 1.0);
+                }
+                for &ld in &loads_since[0] {
+                    add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, ld, i, 1, 1.0);
+                }
+                loads_since[0].clear();
+                last_store[0] = Some(i);
+            }
+            Tier2MemKind::GlobalStore => {
+                if let Some(st) = last_store[1] {
+                    add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, st, i, 1, 1.0);
+                }
+                for &ld in &loads_since[1] {
+                    add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, ld, i, 1, 1.0);
+                }
+                loads_since[1].clear();
+                last_store[1] = Some(i);
+            }
+            Tier2MemKind::LocalStore => {
+                if let Some(st) = last_store[2] {
+                    add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, st, i, 1, 1.0);
+                }
+                for &ld in &loads_since[2] {
+                    add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, ld, i, 1, 1.0);
+                }
+                loads_since[2].clear();
+                last_store[2] = Some(i);
+            }
+            Tier2MemKind::GenericLoad => {
+                for sp_idx in 0..3 {
+                    if let Some(st) = last_store[sp_idx] {
+                        add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, st, i, 1, 1.0);
+                    }
+                    loads_since[sp_idx].push(i);
+                }
+            }
+            Tier2MemKind::GenericStore => {
+                for sp_idx in 0..3 {
+                    if let Some(st) = last_store[sp_idx] {
+                        add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, st, i, 1, 1.0);
+                    }
+                    for &ld in &loads_since[sp_idx] {
+                        add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, ld, i, 1, 1.0);
+                    }
+                    loads_since[sp_idx].clear();
+                    last_store[sp_idx] = Some(i);
+                }
+            }
+        }
+    }
+
+    // Preserve warp-cooperative MMA program order.
+    let mut prev_mma: Option<usize> = None;
+    for (i, ins) in block.iter().enumerate() {
+        if tier2_is_warp_mma(ins) {
+            if let Some(pm) = prev_mma {
+                add_tier2_edge(&mut edges, &mut stall_lat, &mut prio_lat, pm, i, 16, 16.0);
+            }
+            prev_mma = Some(i);
+        }
+    }
+
+    let mut succ = vec![Vec::new(); m];
+    let mut pred = vec![Vec::new(); m];
+    for &(a, b) in &edges {
+        succ[a].push(b);
+        pred[b].push(a);
+    }
+
+    let mut res_uses = Vec::with_capacity(m);
+    let mut res_defs = Vec::with_capacity(m);
+    for ins in block {
+        let (u, d) = dep_table.resource_use_def(ins);
+        res_uses.push(u);
+        res_defs.push(d);
+    }
+
+    Tier2BlockDag {
+        m,
+        edges,
+        succ,
+        pred,
+        stall_lat,
+        prio_lat,
+        is_var_prod,
+        res_uses,
+        res_defs,
+    }
+}
+
+/// Measure exact peak live R and UR counts along a given intra-block order,
+/// given the sets of registers live out of the block.
+fn block_pressure(
+    order: &[usize],
+    xfers: &[Tier2Xfer],
+    live_out_r: &BTreeSet<u8>,
+    live_out_ur: &BTreeSet<u8>,
+) -> (usize, usize) {
+    let mut rem_r: HashMap<u8, usize> = HashMap::new();
+    let mut rem_ur: HashMap<u8, usize> = HashMap::new();
+    for &r in live_out_r {
+        *rem_r.entry(r).or_insert(0) += 1;
+    }
+    for &u in live_out_ur {
+        *rem_ur.entry(u).or_insert(0) += 1;
+    }
+    for &v in order {
+        for &r in &xfers[v].ruses {
+            *rem_r.entry(r).or_insert(0) += 1;
+        }
+        for &u in &xfers[v].uuses {
+            *rem_ur.entry(u).or_insert(0) += 1;
+        }
+    }
+    // Initial live-in set: anything in live_out or read before its first unconditional def.
+    let mut live_r: BTreeSet<u8> = live_out_r.clone();
+    let mut live_ur: BTreeSet<u8> = live_out_ur.clone();
+    let mut killed_r: BTreeSet<u8> = BTreeSet::new();
+    let mut killed_ur: BTreeSet<u8> = BTreeSet::new();
+    for &v in order {
+        for &r in &xfers[v].ruses {
+            if !killed_r.contains(&r) {
+                live_r.insert(r);
+            }
+        }
+        for &u in &xfers[v].uuses {
+            if !killed_ur.contains(&u) {
+                live_ur.insert(u);
+            }
+        }
+        if !xfers[v].guarded {
+            for &r in &xfers[v].rdefs {
+                killed_r.insert(r);
+            }
+            for &u in &xfers[v].udefs {
+                killed_ur.insert(u);
+            }
+        }
+    }
+
+    let mut peak_r = live_r.len();
+    let mut peak_ur = live_ur.len();
+    for &v in order {
+        for &r in &xfers[v].rdefs {
+            live_r.insert(r);
+        }
+        for &u in &xfers[v].udefs {
+            live_ur.insert(u);
+        }
+        peak_r = peak_r.max(live_r.len());
+        peak_ur = peak_ur.max(live_ur.len());
+        for &r in &xfers[v].ruses {
+            if let Some(c) = rem_r.get_mut(&r) {
+                *c -= 1;
+                if *c == 0 && !xfers[v].rdefs.contains(&r) {
+                    live_r.remove(&r);
+                }
+            }
+        }
+        for &u in &xfers[v].uuses {
+            if let Some(c) = rem_ur.get_mut(&u) {
+                *c -= 1;
+                if *c == 0 && !xfers[v].udefs.contains(&u) {
+                    live_ur.remove(&u);
+                }
+            }
+        }
+        // Dead defs (never read in block and not in live_out) retire immediately after peak check.
+        for &r in &xfers[v].rdefs {
+            if rem_r.get(&r).copied().unwrap_or(0) == 0 {
+                live_r.remove(&r);
+            }
+        }
+        for &u in &xfers[v].udefs {
+            if rem_ur.get(&u).copied().unwrap_or(0) == 0 {
+                live_ur.remove(&u);
+            }
+        }
+    }
+    (peak_r, peak_ur)
+}
+
+fn verify_tier2_perm(dag: &Tier2BlockDag, perm: &[usize]) -> Result<()> {
+    if perm.len() != dag.m {
+        bail!("tier2: permutation length {} != block length {}", perm.len(), dag.m);
+    }
+    let mut pos = vec![usize::MAX; dag.m];
+    for (k, &old) in perm.iter().enumerate() {
+        if old >= dag.m || pos[old] != usize::MAX {
+            bail!("tier2: invalid permutation entry {old}");
+        }
+        pos[old] = k;
+    }
+    for &(a, b) in &dag.edges {
+        if pos[a] >= pos[b] {
+            bail!("tier2: inverted dependency edge {a} -> {b}");
+        }
+    }
+    Ok(())
+}
+
+struct Tier2PressureCap<'a> {
+    live_out_r: &'a BTreeSet<u8>,
+    live_out_ur: &'a BTreeSet<u8>,
+    cap_r: usize,
+    cap_ur: usize,
+}
+
+/// Schedule one SM120 Tier-2 basic block with latency + resource + hard
+/// Memory-hierarchy load tier for Tier-2 v2 load-hoisting priority (`A105`):
+/// - `2`: DRAM loads (`LDG`, `LD`, `LDGSTS`) — highest priority, must never sink onto waits.
+/// - `1`: SMEM loads (`LDS`, `LDSM`) — stay hoisted above short ALU chains while letting
+///   zero-bubble independent ALU pack into the 4-cycle `mem` spacing slot.
+/// - `0`: all other instructions.
+fn tier2_load_tier(ins: &Instruction) -> u8 {
+    match ins.opcode.as_str() {
+        "LDG" | "LD" | "LDGSTS" => 2,
+        "LDS" | "LDSM" => 1,
+        _ => 0,
+    }
+}
+
+/// Simulate `order` under SM120 latency + resource spacing and return `(span, issue_times)`.
+fn simulate_tier2_times(
+    order: &[usize],
+    block: &[Instruction],
+    dag: &Tier2BlockDag,
+    dep_table: &crate::dep_stall::DepLatTable,
+) -> (u64, Vec<u64>) {
+    let m = dag.m;
+    if m == 0 {
+        return (0, Vec::new());
+    }
+    let mut issue_t = vec![0u64; m];
+    let mut res_holder: HashMap<usize, (usize, u64)> = HashMap::new();
+    let mut cur_t: u64 = 0;
+    for (pos, &v) in order.iter().enumerate() {
+        let mut t = if pos == 0 { 0 } else { cur_t + 1 };
+        for &p in &dag.pred[v] {
+            let lat = dag.stall_lat.get(&(p, v)).copied().unwrap_or(1) as u64;
+            t = t.max(issue_t[p] + lat);
+        }
+        for &ri in &dag.res_uses[v] {
+            if let Some(&(holder, ht)) = res_holder.get(&ri) {
+                let sp = dep_table.resource_spacing_between(&block[holder], &block[v], ri) as u64;
+                t = t.max(ht + sp.max(1));
+            }
+        }
+        issue_t[v] = t;
+        cur_t = t;
+        for &ri in &dag.res_defs[v] {
+            res_holder.insert(ri, (v, t));
+        }
+    }
+    (cur_t + 1, issue_t)
+}
+
+/// Per-block Tier-2 v2 load-hiding & issue-cycle regression guard (`A105`):
+/// - DRAM loads (`LDG`/`LD`/`LDGSTS`):
+///   1. Average issue cycle never slips (`dram_t_new <= dram_t_orig`);
+///   2. Relative position within the block never sinks (`dram_t_new * orig_span <= dram_t_orig * new_span`),
+///      except when already issuing at full hardware `mem`-spacing speed from `t = 0`
+///      (`dram_t_new <= 4 * dram_cnt * (dram_cnt - 1) / 2 + 4 * dram_cnt`);
+///   3. In-block `DRAM -> consumer` hiding never collapses below `80 %` of its relative original
+///      hiding shadow (`inblk_new * orig_span * 10 >= inblk_orig * new_span * 8`).
+/// - SMEM loads (`LDS`/`LDSM`): average issue cycle must not slip by more than 4 cycles
+///   (`smem_t_new <= smem_t_orig + 4 * smem_cnt`).
+fn tier2_load_hoist_ok(
+    block: &[Instruction],
+    dag: &Tier2BlockDag,
+    orig_span: u64,
+    orig_t: &[u64],
+    new_span: u64,
+    new_t: &[u64],
+) -> bool {
+    let mut dram_cnt = 0u64;
+    let mut dram_t_orig = 0u64;
+    let mut dram_t_new = 0u64;
+    let mut dram_inblk_orig = 0u64;
+    let mut dram_inblk_new = 0u64;
+    let mut smem_t_orig = 0u64;
+    let mut smem_t_new = 0u64;
+    let mut smem_cnt = 0u64;
+
+    for (v, ins) in block.iter().enumerate() {
+        match tier2_load_tier(ins) {
+            2 => {
+                dram_cnt += 1;
+                dram_t_orig += orig_t[v];
+                dram_t_new += new_t[v];
+                let cons_orig = dag.succ[v]
+                    .iter()
+                    .filter(|&&s| dag.prio_lat.get(&(v, s)).copied().unwrap_or(1.0) >= 20.0)
+                    .map(|&s| orig_t[s])
+                    .min();
+                let cons_new = dag.succ[v]
+                    .iter()
+                    .filter(|&&s| dag.prio_lat.get(&(v, s)).copied().unwrap_or(1.0) >= 20.0)
+                    .map(|&s| new_t[s])
+                    .min();
+                if let (Some(co), Some(cn)) = (cons_orig, cons_new) {
+                    dram_inblk_orig += co.saturating_sub(orig_t[v]);
+                    dram_inblk_new += cn.saturating_sub(new_t[v]);
+                }
+            }
+            1 => {
+                smem_t_orig += orig_t[v];
+                smem_t_new += new_t[v];
+                smem_cnt += 1;
+            }
+            _ => {}
+        }
+    }
+    let hw_min_dram_t = 2 * dram_cnt * dram_cnt.saturating_sub(1) + 4 * dram_cnt;
+    let dram_rel_ok = dram_t_new <= hw_min_dram_t
+        || (dram_t_new as u128) * (orig_span as u128) <= (dram_t_orig as u128) * (new_span as u128);
+    let dram_inblk_ok = dram_inblk_orig == 0
+        || (dram_inblk_new as u128) * (orig_span as u128) * 10
+            >= (dram_inblk_orig as u128) * (new_span as u128) * 8;
+    dram_t_new <= dram_t_orig
+        && dram_rel_ok
+        && dram_inblk_ok
+        && smem_t_new <= smem_t_orig + 4 * smem_cnt
+}
+
+/// Schedule one unfrozen basic block using SM120 Tier-2 v2 load-hoisting list scheduling
+/// (critical-path height with slack-adjusted `height - 4.0 * bubble` priority, SM120 pipe
+/// switching, and a hard register-pressure ceiling `<= (orig_peak_r, orig_peak_ur)`).
+fn schedule_tier2_block(
+    block: &[Instruction],
+    xfers: &[Tier2Xfer],
+    dag: &Tier2BlockDag,
+    dep_table: &crate::dep_stall::DepLatTable,
+    hints: &Tier2CostHints,
+    cap: &Tier2PressureCap<'_>,
+) -> Vec<usize> {
+    let (live_out_r, live_out_ur, cap_r, cap_ur) =
+        (cap.live_out_r, cap.live_out_ur, cap.cap_r, cap.cap_ur);
+    let m = dag.m;
+    if m <= 1 {
+        return (0..m).collect();
+    }
+
+    // Critical-path height (reverse topological order; edges always satisfy a < b).
+    let mut height = vec![1.0f64; m];
+    for v in (0..m).rev() {
+        let mut h = 0.0f64;
+        for &s in &dag.succ[v] {
+            let w = dag.prio_lat.get(&(v, s)).copied().unwrap_or(1.0);
+            h = h.max(height[s] + w);
+        }
+        let base = if dag.is_var_prod[v] {
+            hints.var_hide_cy(&block[v])
+        } else {
+            1.0
+        };
+        height[v] = base.max(h + 1.0);
+    }
+
+    // Exact dynamic register-pressure tracking initialized from original live-in set.
+    let mut rem_r: HashMap<u8, usize> = HashMap::new();
+    let mut rem_ur: HashMap<u8, usize> = HashMap::new();
+    for &r in live_out_r {
+        *rem_r.entry(r).or_insert(0) += 1;
+    }
+    for &u in live_out_ur {
+        *rem_ur.entry(u).or_insert(0) += 1;
+    }
+    for x in xfers {
+        for &r in &x.ruses {
+            *rem_r.entry(r).or_insert(0) += 1;
+        }
+        for &u in &x.uuses {
+            *rem_ur.entry(u).or_insert(0) += 1;
+        }
+    }
+    let mut live_r: BTreeSet<u8> = live_out_r.clone();
+    let mut live_ur: BTreeSet<u8> = live_out_ur.clone();
+    let mut killed_r: BTreeSet<u8> = BTreeSet::new();
+    let mut killed_ur: BTreeSet<u8> = BTreeSet::new();
+    for x in xfers {
+        for &r in &x.ruses {
+            if !killed_r.contains(&r) {
+                live_r.insert(r);
+            }
+        }
+        for &u in &x.uuses {
+            if !killed_ur.contains(&u) {
+                live_ur.insert(u);
+            }
+        }
+        if !x.guarded {
+            for &r in &x.rdefs {
+                killed_r.insert(r);
+            }
+            for &u in &x.udefs {
+                killed_ur.insert(u);
+            }
+        }
+    }
+
+    let mut indeg: Vec<usize> = dag.pred.iter().map(Vec::len).collect();
+    let mut ready: Vec<usize> = (0..m).filter(|&i| indeg[i] == 0).collect();
+    let mut issue_t = vec![0u64; m];
+    let mut issue_step = vec![0usize; m];
+    let mut dep_ready = vec![0u64; m];
+    // Soft hiding-target clock for consumers of variable-latency loads (`LDG`/`LDS`/`LDSM`):
+    // consumers stay deferred behind independent work while `t < var_hide_ready[v]` so
+    // Tier-2 v2 never collapses load->consumer shadow onto the load itself!
+    let mut var_hide_ready = vec![0u64; m];
+    let mut res_holder: HashMap<usize, (usize, u64)> = HashMap::new();
+    let mut order = Vec::with_capacity(m);
+    let mut cur_t: u64 = 0;
+    let mut prev_pipe: Option<&str> = None;
+    let mut last_mma_step: Option<usize> = None;
+
+    for step in 0..m {
+        let base_t = if step == 0 { 0 } else { cur_t + 1 };
+
+        // True when scheduling `v` at `step` would force a NOP pad because the
+        // SM120 4-bit stall field (max S15) cannot span the required distance
+        // across `step - p_step` slots (e.g. adjacent MMA->MMA needs 16 > 15,
+        // or adjacent MMA->reader needs 28/29 > 15).
+        let needs_pad = |v: usize| -> bool {
+            if tier2_is_warp_mma(&block[v])
+                && last_mma_step.is_some_and(|ms| 15 * (step - ms) < 16)
+            {
+                return true;
+            }
+            for &p in &dag.pred[v] {
+                let lat = dag.stall_lat.get(&(p, v)).copied().unwrap_or(1) as usize;
+                if lat > 15 && 15 * (step - issue_step[p]) < lat {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let eval_candidate = |v: usize| -> (bool, u64, usize, usize, isize) {
+            let mut t = base_t.max(dep_ready[v]);
+            for &ri in &dag.res_uses[v] {
+                if let Some(&(holder, ht)) = res_holder.get(&ri) {
+                    let sp =
+                        dep_table.resource_spacing_between(&block[holder], &block[v], ri) as u64;
+                    t = t.max(ht + sp.max(1));
+                }
+            }
+            let new_r = xfers[v].rdefs.iter().filter(|r| !live_r.contains(r)).count();
+            let new_ur = xfers[v]
+                .udefs
+                .iter()
+                .filter(|u| !live_ur.contains(u))
+                .count();
+            let peak_r = live_r.len() + new_r;
+            let peak_ur = live_ur.len() + new_ur;
+            let killed_r_cnt = xfers[v]
+                .ruses
+                .iter()
+                .filter(|r| {
+                    rem_r.get(r).copied().unwrap_or(0) == 1 && !xfers[v].rdefs.contains(r)
+                })
+                .count();
+            let delta = new_r as isize - killed_r_cnt as isize;
+            (needs_pad(v), t - base_t, peak_r, peak_ur, delta)
+        };
+
+        // Prefer pressure-safe candidates (strictly <= cap_r and cap_ur),
+        // strictly preferring candidates that never force a NOP pad.
+        let mut safe_pool: Vec<(usize, bool, u64, isize)> = Vec::new();
+        let mut fallback_pool: Vec<(usize, bool, u64, usize, isize)> = Vec::new();
+        for &v in &ready {
+            let (pad, bubble, pr, pur, delta) = eval_candidate(v);
+            if pr <= cap_r && pur <= cap_ur {
+                safe_pool.push((v, pad, bubble, delta));
+            } else {
+                fallback_pool.push((
+                    v,
+                    pad,
+                    bubble,
+                    pr.saturating_sub(cap_r) + pur.saturating_sub(cap_ur),
+                    delta,
+                ));
+            }
+        }
+
+        let chosen = if !safe_pool.is_empty() {
+            // Tier-2 v2 load-hoisting comparator (`A105`):
+            //  * Never pull a consumer of an in-flight variable-latency load (`base_t + bubble < var_hide_ready[v]`)
+            //    ahead of independent work whose loads are already hidden!
+            //  0: ready (`bubble == 0`) DRAM load or its address-calc producer (`height >= 299.0`);
+            //  1: ready (`bubble == 0`) pressure-neutral/shrinking (`delta <= 0`) op that packs
+            //     into `mem`/ALU stall shadows for free without stealing DRAM load registers;
+            //  2: DRAM load (`tier >= 2`) waiting only on standard `mem` spacing (`bubble <= 4`),
+            //     kept ahead of pressure-growing ALU so it is never evicted from `safe_pool`;
+            //  3: other ready (`bubble == 0`) ops (with `LDS`/`LDSM` `height >= 48` beating short ALU);
+            //  4: stalled non-DRAM ops ordered by `bubble` then descending `height`.
+            let prio_band = |v: usize, bubble: u64, delta: isize| -> u8 {
+                if height[v] >= 299.0 && bubble == 0 {
+                    0
+                } else if bubble == 0 && delta <= 0 {
+                    1
+                } else if tier2_load_tier(&block[v]) >= 2 && bubble <= 4 {
+                    2
+                } else if bubble == 0 {
+                    3
+                } else {
+                    4
+                }
+            };
+            safe_pool.sort_by(|&(a, pa, ba, da), &(b, pb, bb, db)| {
+                let unhid_a = base_t + ba < var_hide_ready[a];
+                let unhid_b = base_t + bb < var_hide_ready[b];
+                let rem_a = var_hide_ready[a].saturating_sub(base_t + ba);
+                let rem_b = var_hide_ready[b].saturating_sub(base_t + bb);
+                let bda = prio_band(a, ba, da);
+                let bdb = prio_band(b, bb, db);
+                pa.cmp(&pb)
+                    .then_with(|| unhid_a.cmp(&unhid_b))
+                    .then_with(|| rem_a.cmp(&rem_b))
+                    .then_with(|| bda.cmp(&bdb))
+                    .then_with(|| ba.cmp(&bb))
+                    .then_with(|| {
+                        height[b]
+                            .partial_cmp(&height[a])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| tier2_load_tier(&block[b]).cmp(&tier2_load_tier(&block[a])))
+                    .then_with(|| dag.is_var_prod[b].cmp(&dag.is_var_prod[a]))
+                    .then_with(|| {
+                        let swa = prev_pipe.is_some_and(|p| p != hints.pipe_of(&block[a]));
+                        let swb = prev_pipe.is_some_and(|p| p != hints.pipe_of(&block[b]));
+                        swb.cmp(&swa)
+                    })
+                    .then_with(|| da.cmp(&db))
+                    .then_with(|| a.cmp(&b))
+            });
+            safe_pool[0].0
+        } else {
+            fallback_pool.sort_by(|&(a, pa, ba, oa, da), &(b, pb, bb, ob, db)| {
+                let eff_a = height[a] - 4.0 * (ba as f64);
+                let eff_b = height[b] - 4.0 * (bb as f64);
+                pa.cmp(&pb)
+                    .then_with(|| oa.cmp(&ob))
+                    .then_with(|| da.cmp(&db))
+                    .then_with(|| {
+                        eff_b
+                            .partial_cmp(&eff_a)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| ba.cmp(&bb))
+                    .then_with(|| a.cmp(&b))
+            });
+            fallback_pool[0].0
+        };
+
+        let (_, bubble, _, _, _) = eval_candidate(chosen);
+        let t = base_t + bubble;
+        ready.retain(|&x| x != chosen);
+        issue_t[chosen] = t;
+        issue_step[chosen] = step;
+        if tier2_is_warp_mma(&block[chosen]) {
+            last_mma_step = Some(step);
+        }
+        cur_t = t;
+        prev_pipe = Some(hints.pipe_of(&block[chosen]));
+        order.push(chosen);
+
+        // Update resource holders.
+        for &ri in &dag.res_defs[chosen] {
+            res_holder.insert(ri, (chosen, t));
+        }
+
+        // Update live sets & remaining use counts.
+        for &r in &xfers[chosen].rdefs {
+            live_r.insert(r);
+        }
+        for &u in &xfers[chosen].udefs {
+            live_ur.insert(u);
+        }
+        for &r in &xfers[chosen].ruses {
+            if let Some(c) = rem_r.get_mut(&r) {
+                *c -= 1;
+                if *c == 0 && !xfers[chosen].rdefs.contains(&r) {
+                    live_r.remove(&r);
+                }
+            }
+        }
+        for &u in &xfers[chosen].uuses {
+            if let Some(c) = rem_ur.get_mut(&u) {
+                *c -= 1;
+                if *c == 0 && !xfers[chosen].udefs.contains(&u) {
+                    live_ur.remove(&u);
+                }
+            }
+        }
+        for &r in &xfers[chosen].rdefs {
+            if rem_r.get(&r).copied().unwrap_or(0) == 0 {
+                live_r.remove(&r);
+            }
+        }
+        for &u in &xfers[chosen].udefs {
+            if rem_ur.get(&u).copied().unwrap_or(0) == 0 {
+                live_ur.remove(&u);
+            }
+        }
+
+        // Release successors.
+        for &s in &dag.succ[chosen] {
+            let lat = dag.stall_lat.get(&(chosen, s)).copied().unwrap_or(1) as u64;
+            dep_ready[s] = dep_ready[s].max(t + lat);
+            if dag.is_var_prod[chosen] {
+                let prio = dag.prio_lat.get(&(chosen, s)).copied().unwrap_or(1.0);
+                if prio >= 16.0 {
+                    var_hide_ready[s] = var_hide_ready[s].max(t + prio as u64);
+                }
+            }
+            indeg[s] -= 1;
+            if indeg[s] == 0 {
+                ready.push(s);
+            }
+        }
+    }
+
+    order
+}
+
+/// Count pairs in `order` whose required stall distance exceeds `15 * slot_gap`
+/// (which would force `CUBIT_MMA_PTXAS` / `dep_stall` to insert a `NOP` pad).
+fn count_tier2_pad_hazards(order: &[usize], block: &[Instruction], dag: &Tier2BlockDag) -> usize {
+    let mut pos = vec![0usize; dag.m];
+    for (k, &v) in order.iter().enumerate() {
+        pos[v] = k;
+    }
+    let mut hazards = 0usize;
+    for (&(a, b), &lat) in &dag.stall_lat {
+        if lat > 15 && pos[b] > pos[a] && 15 * (pos[b] - pos[a]) < lat as usize {
+            hazards += 1;
+        }
+    }
+    let mut prev_mma_pos: Option<usize> = None;
+    for (k, &v) in order.iter().enumerate() {
+        if tier2_is_warp_mma(&block[v]) {
+            if let Some(p) = prev_mma_pos {
+                if 15 * (k - p) < 16 {
+                    hazards += 1;
+                }
+            }
+            prev_mma_pos = Some(k);
+        }
+    }
+    hazards
+}
+
+/// Opt-in SM120 Tier-2 intra-block list scheduling pass for `cubit asm`
+/// (`CUBIT_SCHED_TIER2=1` / `CUBIT_SCHED2_REORDER=1`).
+///
+/// Reorders instructions strictly inside unfrozen basic blocks bounded by
+/// labels, CFG join targets, and anchor instructions (branches, barriers,
+/// async/sync ops, `@!PT` pads). Unpins `Scoreboard` barrier-producing ops
+/// because `scheduling_pass::schedule`, `reallocate_barriers`, `dep_stall`,
+/// `sync_class::hold_operands`, and `stall_lower` run immediately after.
+/// Enforces full RAW/WAR/WAW + space-partitioned memory aliasing + MMA program
+/// order + hard register-pressure ceiling (`0` spills), and clears stale `.reuse`
+/// bits on instructions inside moved blocks.
+pub fn reorder_unfrozen_blocks(
+    insns: &mut [Instruction],
+    labels: &BTreeMap<u32, Vec<String>>,
+    pinned_addrs: &BTreeSet<u32>,
+    table: &IsaTable,
+    dep_table: &crate::dep_stall::DepLatTable,
+    hints: &Tier2CostHints,
+) -> Result<Tier2Summary> {
+    let n = insns.len();
+    if n < 2 {
+        return Ok(Tier2Summary::default());
+    }
+
+    let xfers: Vec<Tier2Xfer> = insns.iter().map(tier2_xfer).collect();
+    let (live_out_r, live_out_ur) = compute_tier2_liveness(insns, &xfers);
+
+    // Collect all basic-block boundary indices (explicit label addrs + non-fallthrough CFG targets).
+    let mut block_starts: BTreeSet<usize> = BTreeSet::new();
+    let addr_to_idx: HashMap<u32, usize> = insns
+        .iter()
+        .enumerate()
+        .map(|(i, ins)| (ins.addr, i))
+        .collect();
+    for &addr in labels.keys() {
+        if let Some(&idx) = addr_to_idx.get(&addr) {
+            block_starts.insert(idx);
+        }
+    }
+    let flow = crate::cfg_flow::Cfg::build(insns);
+    for (i, succs) in flow.succ.iter().enumerate() {
+        for &s in succs {
+            if s < n && s != i + 1 {
+                block_starts.insert(s);
+            }
+        }
+    }
+
+    // Hard-anchor every instruction blind to `DEP_VERIFY` (`LOP3.LUT P*`, `UISETP UP*`,
+    // split-producer `IADD.64` / `.64` addr operands, `BRA.DIV`/`BRX`/`JMX`) alongside
+    // `tier2_is_anchor()`'s fail-closed `reg_liveness`/`pred_liveness` checks (`A105`).
+    let blind_set: BTreeSet<usize> = crate::dep_stall::blind_spots(insns)
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect();
+
+    // Partition into maximal movable runs [s, e) not crossing anchors, blind ops, hand_sched, or block starts.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut cur_s: Option<usize> = None;
+    for (i, ins) in insns.iter().enumerate() {
+        let is_start = block_starts.contains(&i);
+        let anchored = ins.hand_sched
+            || pinned_addrs.contains(&ins.addr)
+            || blind_set.contains(&i)
+            || tier2_is_anchor(ins, table);
+        if is_start {
+            if let Some(s) = cur_s.take() {
+                if i - s >= 2 {
+                    runs.push((s, i));
+                }
+            }
+        }
+        if anchored {
+            if let Some(s) = cur_s.take() {
+                if i - s >= 2 {
+                    runs.push((s, i));
+                }
+            }
+        } else if cur_s.is_none() {
+            cur_s = Some(i);
+        }
+    }
+    if let Some(s) = cur_s {
+        if n - s >= 2 {
+            runs.push((s, n));
+        }
+    }
+
+    // Pre-compute kernel-wide peak live R / UR across all movable blocks so
+    // non-peak blocks can hoist wide loads (e.g. LDS.128 = 4 regs) up to the
+    // kernel's existing register ceiling without ever increasing kernel peak
+    // pressure (strict 0-spill / 0-occupancy-loss invariant).
+    let mut kernel_peak_r = 0usize;
+    let mut kernel_peak_ur = 0usize;
+    for &(s, e) in &runs {
+        let orig_order: Vec<usize> = (0..(e - s)).collect();
+        let (pr, pur) = block_pressure(
+            &orig_order,
+            &xfers[s..e],
+            &live_out_r[e - 1],
+            &live_out_ur[e - 1],
+        );
+        kernel_peak_r = kernel_peak_r.max(pr);
+        kernel_peak_ur = kernel_peak_ur.max(pur);
+    }
+
+    let mut summary = Tier2Summary::default();
+    for (s, e) in runs {
+        let m = e - s;
+        summary.blocks_considered += 1;
+        let block = &insns[s..e];
+        let b_xfers = &xfers[s..e];
+        let lo_r = &live_out_r[e - 1];
+        let lo_ur = &live_out_ur[e - 1];
+
+        let dag = build_tier2_block_dag(block, b_xfers, dep_table, hints);
+        let orig_order: Vec<usize> = (0..m).collect();
+        let (orig_span, orig_t) = simulate_tier2_times(&orig_order, block, &dag, dep_table);
+        let (orig_pr, orig_pur) = block_pressure(&orig_order, b_xfers, lo_r, lo_ur);
+
+        summary.span_before += orig_span;
+        summary.peak_r_before = summary.peak_r_before.max(orig_pr);
+        summary.peak_ur_before = summary.peak_ur_before.max(orig_pur);
+
+        let block_cap_r = (orig_pr + 4).min(kernel_peak_r.max(orig_pr));
+        let block_cap_ur = (orig_pur + 2).min(kernel_peak_ur.max(orig_pur));
+        let cap = Tier2PressureCap {
+            live_out_r: lo_r,
+            live_out_ur: lo_ur,
+            cap_r: block_cap_r,
+            cap_ur: block_cap_ur,
+        };
+        let new_order = schedule_tier2_block(block, b_xfers, &dag, dep_table, hints, &cap);
+        verify_tier2_perm(&dag, &new_order)?;
+        let (new_span, new_t) = simulate_tier2_times(&new_order, block, &dag, dep_table);
+        let (new_pr, new_pur) = block_pressure(&new_order, b_xfers, lo_r, lo_ur);
+
+        let orig_pads = count_tier2_pad_hazards(&orig_order, block, &dag);
+        let new_pads = count_tier2_pad_hazards(&new_order, block, &dag);
+        // Never leave fewer than 2 slots after the last MMA if the original block had >= 2
+        // (2 * S15 = 30 >= 29 covers cross-block MMA spacing & accumulate without NOP pads).
+        let orig_last_mma = orig_order
+            .iter()
+            .rposition(|&v| tier2_is_warp_mma(&block[v]));
+        let new_last_mma = new_order
+            .iter()
+            .rposition(|&v| tier2_is_warp_mma(&block[v]));
+        let mma_tail_ok = match (orig_last_mma, new_last_mma) {
+            (Some(o), Some(nw)) => nw <= o || (m - 1 - nw) >= 2,
+            _ => true,
+        };
+
+        // Strict improvement, zero new pad hazards, load-hoisting invariant, and 0-spill pressure ceiling required.
+        if new_span < orig_span
+            && new_pr <= block_cap_r
+            && new_pur <= block_cap_ur
+            && new_pads <= orig_pads
+            && mma_tail_ok
+            && tier2_load_hoist_ok(block, &dag, orig_span, &orig_t, new_span, &new_t)
+        {
+            let moved_here = new_order
+                .iter()
+                .enumerate()
+                .filter(|&(pos, &old)| pos != old)
+                .count();
+            if moved_here > 0 {
+                let orig_addrs: Vec<u32> = block.iter().map(|ins| ins.addr).collect();
+                let mut reordered: Vec<Instruction> = new_order
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &old)| {
+                        let mut ins = block[old].clone();
+                        ins.addr = orig_addrs[k];
+                        // Clear stale `.reuse` flags on instructions inside a reordered block.
+                        for o in &mut ins.operands {
+                            if let crate::ir::Operand::Reg { reuse, .. }
+                            | crate::ir::Operand::UReg { reuse, .. } = o
+                            {
+                                *reuse = false;
+                            }
+                        }
+                        ins
+                    })
+                    .collect();
+                for (dst, src) in insns[s..e].iter_mut().zip(reordered.drain(..)) {
+                    *dst = src;
+                }
+                summary.blocks_reordered += 1;
+                summary.moved += moved_here;
+                summary.span_after += new_span;
+                summary.peak_r_after = summary.peak_r_after.max(new_pr);
+                summary.peak_ur_after = summary.peak_ur_after.max(new_pur);
+                continue;
+            }
+        }
+        summary.span_after += orig_span;
+        summary.peak_r_after = summary.peak_r_after.max(orig_pr);
+        summary.peak_ur_after = summary.peak_ur_after.max(orig_pur);
+    }
+
+    Ok(summary)
+}
+
+/// CLI / library entry point for `cubit sched --mode list2`: opt-in SM120 Tier-2
+/// intra-block list scheduling over a SASS text file (unpinning `Scoreboard`,
+/// enforcing space-partitioned memory aliasing + hard register-pressure ceiling,
+/// and proving every permutation with strict re-parse verification).
+pub fn run_file_list2(
+    text: &str,
+    plan: Option<&SchedPlan>,
+    table: &IsaTable,
+    dep_table: &crate::dep_stall::DepLatTable,
+    cost: &CostModel,
+    hints: &Tier2CostHints,
+) -> Result<SchedRun> {
+    let file = crate::sass_file::parse_sass_file_str_strict(text)
+        .context("sched [list2]: strict parse failed")?;
+    if let Some(pl) = plan {
+        for kname in pl.kernels.keys() {
+            if !file.kernels.iter().any(|k| &k.name == kname) {
+                bail!("sched [list2]: plan names unknown kernel {kname:?}");
+            }
+        }
+    }
+    let scans = scan_body_lines(text);
+    if scans.len() != file.kernels.len() {
+        bail!("sched [list2]: body-line scan and parser disagree on kernel count");
+    }
+
+    let mut perms: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    let mut edits: Vec<WindowEmit> = Vec::new();
+    let mut cleared_reuse: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut reports = Vec::new();
+
+    for (kidx, k) in file.kernels.iter().enumerate() {
+        let n = k.instructions.len();
+        let (scan_name, scan_lines) = &scans[kidx];
+        if scan_name != &k.name {
+            bail!(
+                "sched [list2]: body-line scan / parser mismatch ({scan_name} vs {})",
+                k.name
+            );
+        }
+        let mut inline_labeled: BTreeSet<usize> = BTreeSet::new();
+        let mut lone_label_starts: BTreeSet<usize> = BTreeSet::new();
+        for l in scan_lines {
+            match l {
+                BodyLine::Ins(i, true) => {
+                    inline_labeled.insert(*i);
+                }
+                BodyLine::LabelOnly(before) => {
+                    lone_label_starts.insert(*before);
+                }
+                _ => {}
+            }
+        }
+
+        let xfers: Vec<Tier2Xfer> = k.instructions.iter().map(tier2_xfer).collect();
+        let (live_out_r, live_out_ur) = compute_tier2_liveness(&k.instructions, &xfers);
+        let blind_set: BTreeSet<usize> = crate::dep_stall::blind_spots(&k.instructions)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        let flow = crate::cfg_flow::Cfg::build(&k.instructions);
+        let mut cfg_targets: BTreeSet<usize> = BTreeSet::new();
+        for (i, succs) in flow.succ.iter().enumerate() {
+            for &s in succs {
+                if s < n && s != i + 1 {
+                    cfg_targets.insert(s);
+                }
+            }
+        }
+
+        let ranges: Vec<(usize, usize)> = match plan {
+            Some(pl) => match pl.kernels.get(&k.name) {
+                Some(kp) => {
+                    let mut v = Vec::new();
+                    for &(s, e) in &kp.windows {
+                        if s >= e || e as usize > n {
+                            bail!("sched [list2]: invalid window [{s},{e}) for {}", k.name);
+                        }
+                        v.push((s as usize, e as usize));
+                    }
+                    v
+                }
+                None => Vec::new(),
+            },
+            None => {
+                if n >= 2 {
+                    vec![(0, n)]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+
+        if !ranges.is_empty() {
+            // Fail-closed on frozen [CC] control words / scoreboard waits: `--mode list2`
+            // unpins Scoreboard and cannot re-derive [CC] barriers/stalls in place.
+            if let Some((idx, ins)) = k.instructions.iter().enumerate().find(|(_, ins)| {
+                ins.hand_sched
+                    || ins.ctrl.wait_mask != 0
+                    || ins.ctrl.write_bar != 7
+                    || ins.ctrl.read_bar != 7
+            }) {
+                bail!(
+                    "sched [list2]: kernel {} carries frozen [CC] control words / scoreboard \
+                     barriers (first at idx {}: {}); --mode list2 requires unfrozen SASS because \
+                     it unpins Scoreboard and cannot re-derive [CC] control words (strip [CC] \
+                     prefixes or use `cubit asm` with CUBIT_SCHED_TIER2=1)",
+                    k.name,
+                    idx,
+                    ins.opcode_full
+                );
+            }
+        }
+
+        let mut perm: Vec<u32> = (0..n as u32).collect();
+        let mut win_reports = Vec::new();
+        let mut credits_defaulted = 0usize;
+        for ins in &k.instructions {
+            let _ = cost.credit_of(ins, &mut credits_defaulted);
+        }
+
+        let mut total_edges = 0usize;
+        let mut anchors_count = 0usize;
+        let mut peak_r_all = 0usize;
+        let mut peak_ur_all = 0usize;
+
+        for (ws, we) in ranges {
+            // Split [ws, we) into maximal movable basic-block runs.
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut cur_s: Option<usize> = None;
+            let mut pin_reasons: BTreeMap<String, usize> = BTreeMap::new();
+            let mut movers = 0usize;
+            let mut pinned = 0usize;
+
+            for i in ws..we {
+                let is_split = lone_label_starts.contains(&i) || cfg_targets.contains(&i);
+                if is_split {
+                    if let Some(s) = cur_s.take() {
+                        if i - s >= 2 {
+                            runs.push((s, i));
+                        }
+                    }
+                }
+                let ins = &k.instructions[i];
+                if inline_labeled.contains(&i) {
+                    pinned += 1;
+                    *pin_reasons.entry("label".to_string()).or_default() += 1;
+                    if let Some(s) = cur_s.take() {
+                        if i - s >= 2 {
+                            runs.push((s, i));
+                        }
+                    }
+                } else if blind_set.contains(&i) || tier2_is_anchor(ins, table) {
+                    pinned += 1;
+                    anchors_count += 1;
+                    *pin_reasons
+                        .entry(if blind_set.contains(&i) { "blind" } else { "anchor" }.to_string())
+                        .or_default() += 1;
+                    if let Some(s) = cur_s.take() {
+                        if i - s >= 2 {
+                            runs.push((s, i));
+                        }
+                    }
+                } else {
+                    movers += 1;
+                    if cur_s.is_none() {
+                        cur_s = Some(i);
+                    }
+                }
+            }
+            if let Some(s) = cur_s {
+                if we - s >= 2 {
+                    runs.push((s, we));
+                }
+            }
+
+            let mut win_peak_r = 0usize;
+            let mut win_peak_ur = 0usize;
+            for &(s, e) in &runs {
+                let orig_order: Vec<usize> = (0..(e - s)).collect();
+                let (pr, pur) = block_pressure(
+                    &orig_order,
+                    &xfers[s..e],
+                    &live_out_r[e - 1],
+                    &live_out_ur[e - 1],
+                );
+                win_peak_r = win_peak_r.max(pr);
+                win_peak_ur = win_peak_ur.max(pur);
+            }
+
+            let mut win_before = 0.0f64;
+            let mut win_after = 0.0f64;
+            let mut win_moved = 0usize;
+
+            for &(s, e) in &runs {
+                let m = e - s;
+                let block = &k.instructions[s..e];
+                let b_xfers = &xfers[s..e];
+                let lo_r = &live_out_r[e - 1];
+                let lo_ur = &live_out_ur[e - 1];
+                let dag = build_tier2_block_dag(block, b_xfers, dep_table, hints);
+                total_edges += dag.edges.len();
+
+                let orig_order: Vec<usize> = (0..m).collect();
+                let (orig_span, orig_t) = simulate_tier2_times(&orig_order, block, &dag, dep_table);
+                let (orig_pr, orig_pur) = block_pressure(&orig_order, b_xfers, lo_r, lo_ur);
+
+                let block_cap_r = (orig_pr + 4).min(win_peak_r.max(orig_pr));
+                let block_cap_ur = (orig_pur + 2).min(win_peak_ur.max(orig_pur));
+                let cap = Tier2PressureCap {
+                    live_out_r: lo_r,
+                    live_out_ur: lo_ur,
+                    cap_r: block_cap_r,
+                    cap_ur: block_cap_ur,
+                };
+                let new_order =
+                    schedule_tier2_block(block, b_xfers, &dag, dep_table, hints, &cap);
+                verify_tier2_perm(&dag, &new_order)?;
+                let (new_span, new_t) = simulate_tier2_times(&new_order, block, &dag, dep_table);
+                let (new_pr, new_pur) = block_pressure(&new_order, b_xfers, lo_r, lo_ur);
+
+                let orig_pads = count_tier2_pad_hazards(&orig_order, block, &dag);
+                let new_pads = count_tier2_pad_hazards(&new_order, block, &dag);
+                let orig_last_mma = orig_order
+                    .iter()
+                    .rposition(|&v| tier2_is_warp_mma(&block[v]));
+                let new_last_mma = new_order
+                    .iter()
+                    .rposition(|&v| tier2_is_warp_mma(&block[v]));
+                let mma_tail_ok = match (orig_last_mma, new_last_mma) {
+                    (Some(o), Some(nw)) => nw <= o || (m - 1 - nw) >= 2,
+                    _ => true,
+                };
+
+                win_before += orig_span as f64;
+                if new_span < orig_span
+                    && new_pr <= block_cap_r
+                    && new_pur <= block_cap_ur
+                    && new_pads <= orig_pads
+                    && mma_tail_ok
+                    && tier2_load_hoist_ok(block, &dag, orig_span, &orig_t, new_span, &new_t)
+                {
+                    let moved_here = new_order
+                        .iter()
+                        .enumerate()
+                        .filter(|&(p, &o)| p != o)
+                        .count();
+                    win_after += new_span as f64;
+                    win_moved += moved_here;
+                    peak_r_all = peak_r_all.max(new_pr);
+                    peak_ur_all = peak_ur_all.max(new_pur);
+                    if moved_here > 0 {
+                        let emit_order: Vec<u32> =
+                            new_order.iter().map(|&o| (s + o) as u32).collect();
+                        for (off, &oi) in emit_order.iter().enumerate() {
+                            perm[s + off] = oi;
+                            cleared_reuse.insert((kidx, s + off));
+                        }
+                        edits.push(WindowEmit {
+                            kernel_idx: kidx,
+                            start: s as u32,
+                            new_order: emit_order,
+                        });
+                    }
+                } else {
+                    win_after += orig_span as f64;
+                    peak_r_all = peak_r_all.max(orig_pr);
+                    peak_ur_all = peak_ur_all.max(orig_pur);
+                }
+            }
+
+            win_reports.push(WindowSchedReport {
+                start: ws as u32,
+                end: we as u32,
+                movers,
+                pinned,
+                pin_reasons,
+                segments: runs.len(),
+                cost_before: win_before,
+                cost_after: win_after,
+                moved: win_moved,
+                replay: false,
+            });
+        }
+
+        let moved = perm
+            .iter()
+            .enumerate()
+            .filter(|&(p, &o)| o != p as u32)
+            .count();
+        perms.insert(kidx, perm);
+
+        let n_hand_sched = k.instructions.iter().filter(|i| i.hand_sched).count();
+        let n_sb = k
+            .instructions
+            .iter()
+            .filter(|i| i.ctrl.wait_mask != 0 || i.ctrl.write_bar != 7 || i.ctrl.read_bar != 7)
+            .count();
+        reports.push(KernelSchedReport {
+            name: k.name.clone(),
+            n_ins: n,
+            anchors: anchors_count,
+            hand_sched: n_hand_sched,
+            scoreboard_bound: n_sb,
+            edges_total: total_edges,
+            edges_by_class: BTreeMap::new(),
+            live_peak_r: peak_r_all,
+            live_peak_ur: peak_ur_all,
+            moved,
+            class_fallback: 0,
+            unknown_ops: Vec::new(),
+            unknown_classes: Vec::new(),
+            windows: win_reports,
+            credits_defaulted,
+            dep_latency_model: format!("tier2-{}", dep_table.arch),
+            dep_class_defaulted: 0,
+        });
+    }
+
+    let out_text = emit_permuted_splice_impl(text, &edits, true)
+        .context("sched [list2]: permuted splice emission failed")?;
+    verify_tier2_permute_proof(&file, &out_text, &perms, &cleared_reuse)?;
+    Ok(SchedRun {
+        file,
+        out_text,
+        report: SchedRunReport {
+            mode: "list2".to_string(),
+            kernels: reports,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tier2_soundness_tests {
+    use super::*;
+
+    fn parse_one(line: &str) -> Instruction {
+        let src = format!(".entry t\n    .param u64 io\n    {line} ;\n    EXIT ;\n.endentry\n");
+        let f = crate::sass_file::parse_sass_file_str_strict(&src).expect("parse");
+        f.kernels[0].instructions[0].clone()
+    }
+
+    fn sm120_table() -> IsaTable {
+        IsaTable::load(std::path::Path::new("tables/sm120.json.gz")).expect("sm120 table")
+    }
+
+    #[test]
+    fn f1_tier2_xfer_tracks_lop3_and_ulop3_slot1_defs_without_sync_classes() {
+        let lop3 = parse_one("LOP3.LUT P5, R4, R31, 0xff, RZ, 0xc0, !PT");
+        let x = tier2_xfer(&lop3);
+        assert!(x.rdefs.contains(&4), "LOP3 Pd, Rd must define R4: {x:?}");
+        assert!(x.pdefs.contains(&5), "LOP3 Pd, Rd must define P5: {x:?}");
+        assert!(x.ruses.contains(&31) && !x.ruses.contains(&4), "R4 is dest-only: {x:?}");
+
+        let ulop3 = parse_one("ULOP3.LUT UP4, UR4, UR31, 0xff, URZ, 0xc0, !UPT");
+        let ux = tier2_xfer(&ulop3);
+        assert!(ux.udefs.contains(&4), "ULOP3 UPd, URd must define UR4: {ux:?}");
+        assert!(ux.updefs.contains(&4), "ULOP3 UPd, URd must define UP4: {ux:?}");
+        assert!(ux.uuses.contains(&31) && !ux.uuses.contains(&4), "UR4 is dest-only: {ux:?}");
+    }
+
+    #[test]
+    fn f3_and_f4_tier2_anchors_ordering_qualifiers_unmodeled_ops_and_unknown_roles() {
+        let t = sm120_table();
+        let must_anchor = [
+            // F3: memory-ordering & scope qualifiers
+            "LDG.E.STRONG.GPU R16, desc[UR8][R2.64]",
+            "LDG.E.128.STRONG.GPU R16, desc[UR8][R2.64]",
+            "STG.E.STRONG.GPU desc[UR8][R2.64], R8",
+            "LDG.E.ACQUIRE.GPU R16, desc[UR8][R2.64]",
+            "STG.E.RELEASE.GPU desc[UR8][R2.64], R8",
+            "LDG.E.VOLATILE R16, desc[UR8][R2.64]",
+            "LDG.E.MMIO.GPU R16, desc[UR8][R2.64]",
+            "LD.E.STRONG.SYS R16, [R2.64]",
+            "ST.E.STRONG.CTA [R2.64], R8",
+            // F4: OMMA, LDSM.2, unmodeled memory/sync/async ops, and !rx.known || !px.known
+            "OMMA.SF.16864.F32.E0M3.E0M3.E8.4X R12, R32, R40, R12, R48, R50, UR6",
+            "LDSM.16.M88.2 R16, [R24]",
+            "LDSM.16.MT88.2 R16, [R24]",
+            "LDSM.8.MT1616.2 R16, [R24]",
+            "LDGMC.E.ADD.F32.RN.STRONG.SYS R4, [R2.64]",
+            "UMEMSETS [UR4], UR6, UR8",
+            "ACQSHMINIT UR4",
+            "UGETNEXTWORKID [UR4], [UR5]",
+            "UBLKPF.G [UR4], UR6",
+            "UBLKRED.G.S.ADD.S32 [UR4], [UR6], UR8",
+            "TCBAR [UR4]",
+            "TPCOMMIT",
+            "UTCMXQMMA UR4, UR6",
+            "UDLCQMMA UR4, UR6",
+            "FCHK P0, R5, 448",
+            "USEL UR7, UR7, URZ, UP0",
+            "UVIMNMX.S32 UR7, UR4, UR7, UPT",
+        ];
+        for s in must_anchor {
+            let ins = parse_one(s);
+            assert!(tier2_is_anchor(&ins, &t), "expected `{s}` to be anchored in Tier-2");
+        }
+
+        // Exact multi-register spans on OMMA.SF and LDSM.16.M88.2 in tier2_xfer
+        let omma = parse_one("OMMA.SF.16864.F32.E0M3.E0M3.E8.4X R12, R32, R40, R12, R48, R50, UR6");
+        let ox = tier2_xfer(&omma);
+        for r in [12u8, 13, 14, 15] {
+            assert!(ox.rdefs.contains(&r), "OMMA D missing R{r}: {ox:?}");
+            assert!(ox.ruses.contains(&r), "OMMA C missing R{r}: {ox:?}");
+        }
+        for r in [32u8, 33, 34, 35, 40, 41, 48, 50] {
+            assert!(ox.ruses.contains(&r), "OMMA src missing R{r}: {ox:?}");
+        }
+        assert!(ox.uuses.contains(&6), "OMMA UR missing UR6: {ox:?}");
+
+        let ldsm2 = parse_one("LDSM.16.M88.2 R16, [R24]");
+        let lx = tier2_xfer(&ldsm2);
+        assert!(lx.rdefs.contains(&16) && lx.rdefs.contains(&17), "LDSM.2 missing pair: {lx:?}");
+        assert!(lx.ruses.contains(&24), "LDSM.2 missing addr: {lx:?}");
+
+        // Explicitly modeled SM120 prod ops remain movable
+        for s in [
+            "FFMA R4, R4, R6, R4",
+            "LDS.128 R16, [R24]",
+            "LDSM.16.M88.4 R16, [R24]",
+            "LDG.E.128 R16, desc[UR8][R2.64]",
+            "QMMA.SF.16832.F32.E4M3.E2M1.E8 R12, R32, R40, R12, R48, R50, UR6",
+            "IADD.64 R28, R28, UR4",
+            "ULEA UR4, UR5, UR4, 0x18",
+            "USHF.L.U32 UR5, UR5, 0x14, URZ",
+        ] {
+            let ins = parse_one(s);
+            assert!(!tier2_is_anchor(&ins, &t), "expected `{s}` to remain movable in Tier-2");
+        }
+    }
+
+    #[test]
+    fn f5_tier2_xfer_and_anchors_cover_f64_ur_fcvt_ldsm_stsm_and_bonus_ops() {
+        let t = sm120_table();
+
+        // F5a: 64-bit UR pair reads on DFMA/DADD/DMUL/DSETP/F2F/F2I/I2F
+        for s in [
+            "DFMA R4, R6, UR4, R4",
+            "DFMA R4, R6, R6, UR4",
+            "DADD R4, R6, UR4",
+            "DMUL R4, R6, UR4",
+            "DSETP.LT.AND P0, PT, R6, UR4, PT",
+            "F2F.F32.F64 R4, UR4",
+            "F2I.F64.TRUNC R4, UR4",
+            "F2I.S64.F64.TRUNC R4, UR4",
+            "I2F.RM.F64.S64 R4, UR4",
+            "I2F.S64 R4, UR4",
+        ] {
+            let ins = parse_one(s);
+            let x = tier2_xfer(&ins);
+            assert!(
+                x.uuses.contains(&4) && x.uuses.contains(&5),
+                "F5a `{s}` must read UR4:UR5: {x:?}"
+            );
+        }
+
+        // F5b: 64-bit dest & src spans on F2I/I2F/F2F regardless of modifier order
+        for (s, expect_r5_def, expect_r7_use) in [
+            ("F2I.S64.TRUNC R4, R6", true, false),
+            ("F2I.U64.TRUNC R4, R6", true, false),
+            ("F2I.S64.F64.TRUNC R4, R6", true, true),
+            ("F2I.F64.TRUNC R4, R6", false, true),
+            ("I2F.RM.F64.S64 R4, R6", true, true),
+            ("I2F.RM.F64 R4, R6", true, false),
+            ("I2F.S64 R4, R6", false, true),
+            ("F2F.F64.F32 R4, R6", true, false),
+            ("F2F.F32.F64 R4, R6", false, true),
+            ("F2F.F64.F32 R4, UR4", true, false),
+        ] {
+            let ins = parse_one(s);
+            let x = tier2_xfer(&ins);
+            assert_eq!(
+                x.rdefs.contains(&5),
+                expect_r5_def,
+                "F5b `{s}` R5 def mismatch: {x:?}"
+            );
+            assert_eq!(
+                x.ruses.contains(&7),
+                expect_r7_use,
+                "F5b `{s}` R7 use mismatch: {x:?}"
+            );
+        }
+
+        // F5c: exact LDSM/STSM multi-reg widths & anchoring outside .16.{M88,MT88} x1/.4
+        for (s, expected_regs, is_store, should_anchor) in [
+            ("LDSM.16.M88 R16, [R24]", 1u8, false, false),
+            ("LDSM.16.M88.4 R16, [R24]", 4, false, false),
+            ("LDSM.16.MT88.4 R16, [R24]", 4, false, false),
+            ("LDSM.16.M88.2 R16, [R24]", 2, false, true),
+            ("LDSM.8.MT1616 R16, [R24]", 2, false, true),
+            ("LDSM.8.MT1616.2 R56, [R141+UR18+0x2500]", 4, false, true),
+            ("LDSM.16.M816 R16, [R24]", 2, false, true),
+            ("LDSM.16.M832 R16, [R24]", 4, false, true),
+            ("LDSM.16.MT1616 R16, [R24]", 4, false, true),
+            ("LDSM.U4x16P64TO8.M816.2 R66, [R72+0xa000]", 2, false, true),
+            ("STSM.16.M88.4 [R24], R16", 4, true, false),
+            ("STSM.16.MT168 [R24], R16", 2, true, true),
+            ("STSM.16.MT168.2 [R24], R16", 4, true, true),
+            ("STSM.8.MT168.4 [R24], R68", 4, true, true),
+        ] {
+            let ins = parse_one(s);
+            assert_eq!(
+                tier2_is_anchor(&ins, &t),
+                should_anchor,
+                "F5c anchor mismatch for `{s}`"
+            );
+            let x = tier2_xfer(&ins);
+            let base = if is_store {
+                ins.operands
+                    .iter()
+                    .find_map(|o| match o {
+                        crate::ir::Operand::Reg { num, .. } => Some(*num),
+                        _ => None,
+                    })
+                    .unwrap()
+            } else {
+                match ins.operands[0] {
+                    crate::ir::Operand::Reg { num, .. } => num,
+                    _ => unreachable!(),
+                }
+            };
+            let set = if is_store { &x.ruses } else { &x.rdefs };
+            for k in 0..expected_regs {
+                assert!(
+                    set.contains(&(base + k)),
+                    "F5c `{s}` missing R{} (expected {expected_regs} regs from R{base}): {x:?}",
+                    base + k
+                );
+            }
+        }
+
+        // Bonus audit anchors: IMNMX, sparse HMMA/IMMA, DSETP
+        for s in [
+            "IMNMX.S64 P0, PT, R4, R6, R8, PT, PT",
+            "HMMA.SP.16816.F32 R12, R32, R40, R12, R48, 0x0",
+            "IMMA.SP.16832.S8.S8 R12, R32, R40, R12, R48, 0x0",
+            "DSETP.LT.AND P0, PT, R6, UR4, PT",
+        ] {
+            let ins = parse_one(s);
+            assert!(tier2_is_anchor(&ins, &t), "bonus `{s}` must be anchored");
+        }
+    }
 }

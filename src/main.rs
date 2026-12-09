@@ -164,19 +164,23 @@ enum Commands {
     /// violation, or a schedule that costs more than the input stops the run
     /// with no output.
     Sched {
-        /// Scheduling mode: "identity" or "list" (windowed list scheduling;
-        /// requires --plan and --cost).
+        /// Scheduling mode: "identity", "list" (windowed list scheduling;
+        /// requires --plan and --cost), or "list2" (opt-in SM120 Tier-2
+        /// intra-block list scheduling; --plan and --cost optional).
         #[arg(long, default_value = "identity")]
         mode: String,
+        /// Target architecture hint for --mode list2 (e.g. "sm_120").
+        #[arg(long)]
+        arch: Option<String>,
         /// ISA table for ctrl-class lookup (same role as `cubit asm -t`).
         #[arg(short, long, default_value = "tables/sm120.json")]
         table: PathBuf,
-        /// Window plan JSON (only with --mode list):
+        /// Window plan JSON (required with --mode list; optional with --mode list2):
         /// {"kernels":{"<name>":{"windows":[[s,e),...]}}}
         #[arg(long)]
         plan: Option<PathBuf>,
-        /// Cost model JSON (only with --mode list): a bare cost model, or a
-        /// table carrying a cost_model section, e.g. tables/sm103a.json.
+        /// Cost model JSON (required with --mode list; optional with --mode list2,
+        /// defaults to bundled SM120 cost model).
         #[arg(long)]
         cost: Option<PathBuf>,
         /// Input .sass file (directive format).
@@ -402,6 +406,7 @@ fn main() -> Result<()> {
         } => cmd_ra(&mode, plan.as_deref(), &input, output.as_deref(), report.as_deref(), target.as_deref(), no_share),
         Commands::Sched {
             mode,
+            arch,
             table,
             plan,
             cost,
@@ -410,6 +415,7 @@ fn main() -> Result<()> {
             report,
         } => cmd_sched(
             &mode,
+            arch.as_deref(),
             &table,
             plan.as_deref(),
             cost.as_deref(),
@@ -574,8 +580,10 @@ fn cmd_render(input: &Path, output: Option<&Path>, verify: bool) -> Result<()> {
 /// summary); without -o, run is validation-only and the report (or the
 /// error) is the result. In identity mode the output text is byte-verbatim
 /// input and the report carries the dependency-graph census.
+#[allow(clippy::too_many_arguments)]
 fn cmd_sched(
     mode: &str,
+    arch: Option<&str>,
     table: &Path,
     plan: Option<&Path>,
     cost: Option<&Path>,
@@ -591,7 +599,7 @@ fn cmd_sched(
     let run = match mode_name {
         "identity" => {
             if plan.is_some() || cost.is_some() {
-                anyhow::bail!("sched: --plan/--cost belong to --mode list (identity takes none)");
+                anyhow::bail!("sched: --plan/--cost belong to --mode list / list2 (identity takes none)");
             }
             cubit::sched::run_file_cost(
                 &text,
@@ -611,6 +619,50 @@ fn cmd_sched(
                 .with_context(|| format!("sched: plan {} is not valid M4.6 JSON", plan_path.display()))?;
             let cm = cubit::sched::CostModel::load(cost_path)?;
             cubit::sched::run_file_cost(&text, cubit::sched::SchedMode::List(plan), &t, Some(&cm))
+        }
+        "list2" => {
+            if let Some(a) = arch {
+                let want_sm: u32 = a
+                    .trim_start_matches("sm_")
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(0);
+                if want_sm != 0 && want_sm != t.target_sm() {
+                    anyhow::bail!(
+                        "sched [list2]: --arch {a} does not match ISA table SM{}",
+                        t.target_sm()
+                    );
+                }
+            }
+            let plan_opt: Option<cubit::sched::SchedPlan> = match plan {
+                Some(p) => {
+                    let pt = std::fs::read_to_string(p)
+                        .with_context(|| format!("cannot read {}", p.display()))?;
+                    Some(
+                        serde_json::from_str(&pt)
+                            .with_context(|| format!("sched [list2]: invalid plan {}", p.display()))?,
+                    )
+                }
+                None => None,
+            };
+            let (cm, hints) = match cost {
+                Some(cp) => (
+                    cubit::sched::CostModel::load(cp)?,
+                    cubit::sched::Tier2CostHints::load(cp),
+                ),
+                None => (
+                    cubit::sched::CostModel::from_str_json(cubit::sched::SM120_COST_MODEL)?,
+                    cubit::sched::Tier2CostHints::sm120(),
+                ),
+            };
+            let dt = if t.target_sm() == 103 {
+                cubit::dep_stall::DepLatTable::from_json(cubit::dep_stall::SM103A_TABLE)?
+            } else {
+                cubit::dep_stall::DepLatTable::from_json(cubit::dep_stall::SM120_TABLE)?
+            };
+            cubit::sched::run_file_list2(&text, plan_opt.as_ref(), &t, &dt, &cm, &hints)
         }
         other => anyhow::bail!("sched: mode {other:?} not handled"),
     }
@@ -4638,6 +4690,48 @@ fn cmd_asm_directive_format(
         // allocator (and bails when a dependency cannot be reached), so schedule() may leave the
         // fixed latencies to it. No other caller of schedule() gets that from the environment.
         cubit::scheduling_pass::DEP_LEGALISER_FOLLOWS.store(true, std::sync::atomic::Ordering::Relaxed);
+        // CUBIT_SCHED_TIER2=1 / CUBIT_SCHED2_REORDER=1 (strictly opt-in, default off):
+        // SM120 Tier-2 v2 load-hoisting intra-block list scheduling on unfrozen basic blocks
+        // before barrier allocation and dependency-latency legalisation (KNOWN_ISSUES A105).
+        let tier2_reorder = cubit::sched::tier2_request()?;
+        if tier2_reorder && !fully_frozen {
+            let t2_dep = match cubit::dep_stall::DepLatTable::from_env()? {
+                Some(dt) => dt,
+                None if table.target_sm() == 103 => {
+                    cubit::dep_stall::DepLatTable::from_json(cubit::dep_stall::SM103A_TABLE)?
+                }
+                None => cubit::dep_stall::DepLatTable::from_json(cubit::dep_stall::SM120_TABLE)?,
+            };
+            let hints = cubit::sched::Tier2CostHints::sm120();
+            let pinned_addrs = rename_check
+                .as_ref()
+                .map(|(bytes, _)| cubit::elf_builder::positional_eiattr_offsets(bytes, &def.name))
+                .unwrap_or_default();
+            let t2 = cubit::sched::reorder_unfrozen_blocks(
+                &mut insns_with_ctrl,
+                &def.labels,
+                &pinned_addrs,
+                table,
+                &t2_dep,
+                &hints,
+            )?;
+            println!(
+                "  {}: tier2 reorder: {}/{} block(s) reordered, {} insn(s) moved, span {} -> {} ({:+} cyc), peak R {} -> {}, UR {} -> {} ({} spills)",
+                def.name,
+                t2.blocks_reordered,
+                t2.blocks_considered,
+                t2.moved,
+                t2.span_before,
+                t2.span_after,
+                t2.span_after as i64 - t2.span_before as i64,
+                t2.peak_r_before,
+                t2.peak_r_after,
+                t2.peak_ur_before,
+                t2.peak_ur_after,
+                t2.spills
+            );
+        }
+
         // CUBIT_SYNC_CLASSES=1 (opt-in): the control classes of the synchronisation words
         // (`src/sync_class.rs`). Under it a branch carries its wait itself, so no drain
         // instruction is inserted in front of a back-edge: a kernel of nvcc keeps its layout
