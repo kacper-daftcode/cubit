@@ -1751,12 +1751,32 @@ fn bsync_settle_override() -> Option<u8> {
     std::env::var("CUBIT_BSYNC_SETTLE").ok().and_then(|v| v.parse::<u8>().ok())
 }
 
+fn is_half_ipc_sm103a(op: &str) -> bool {
+    matches!(
+        op,
+        "FMUL2"
+            | "FFMA2"
+            | "FADD2"
+            | "FMNMX3"
+            | "LEA"
+            | "UIADD3"
+            | "ULEA"
+            | "ULOP3"
+            | "UPRMT"
+            | "UIMAD"
+            | "USEL"
+            | "UISETP"
+            | "USHF"
+    )
+}
+
 /// Raise stalls along the linear fall-through segment `[def, c)` until the distance from
 /// `def` reaches `need`: the instruction right before `c` first, then backwards down to the
-/// producer itself. When `sm103_opt` is true (`sm_103a`), prefer avoiding multi-predecessor CFG
-/// join nodes (`pred[j].len() > 1`) and immediately preceding `STTM`/`LDTM` slots (`P0-1`) on
-/// the first pass so shared stalls land on overlapping predecessor words instead of dumping
-/// onto join NOPs or tensor-memory stores/loads. Returns the cycles that could not be placed.
+/// producer itself. When `sm103_opt` is true (`sm_103a`), smooth `0.5`-IPC words (`FMUL2`/
+/// `FFMA2`/`FADD2`/`FMNMX3`/`LEA`/`uALU`) at `stall == 1` up to `2` when `deficit >= 2`, and
+/// prefer avoiding multi-predecessor CFG join nodes (`pred[j].len() > 1`) and immediately
+/// preceding `STTM`/`LDTM` slots (`P0-1`) before dumping remaining deficit onto `c - 1`.
+/// Returns the cycles that could not be placed.
 #[allow(clippy::too_many_arguments)]
 fn raise_linear(
     insns: &mut [Instruction],
@@ -1786,11 +1806,36 @@ fn raise_linear(
         }
         return deficit;
     }
+    // Pass 0 (sm_103a): when `deficit >= 2`, smooth `0.5`-IPC words (`FMUL2`/`FFMA2`/`FADD2`/
+    // `FMNMX3`/`LEA`/`uALU`) in `[def + 1, c)` from `stall == 1` to `2` (up to `deficit`) before
+    // dumping remaining cycles onto `c - 1`. Each smoothed word already occupies 2 HW issue cycles
+    // at `S01`, so absorbing 1 cycle of deficit into `1 -> 2` saves real cycles without perturbing
+    // `.reuse` or breaking `DEP_VERIFY`.
+    let skip_tmem = c > def + 1 && matches!(insns[c - 1].opcode.as_str(), "STTM" | "LDTM");
+    if deficit >= 2 {
+        let mut j = c;
+        while deficit > 0 && j > def + 1 {
+            j -= 1;
+            if pred[j].len() > 1
+                || (skip_tmem && j == c - 1)
+                || crate::sync_class::never_executes(&insns[j])
+                || insns[j].ctrl.stall != 1
+                || !is_half_ipc_sm103a(insns[j].opcode.as_str())
+                || room(&insns[j]) == 0
+            {
+                continue;
+            }
+            insns[j].ctrl.stall += 1;
+            binding[j] = true;
+            rep.raised += 1;
+            rep.added_cycles += 1;
+            deficit -= 1;
+        }
+    }
     // Pass 1 (sm_103a): non-join slots, skipping STTM/LDTM at c - 1 when def < c - 1 so shared
     // stalls land on overlapping words (e.g. ISETP in R2UR -> ISETP -> STTM -> BRA), and skipping
     // never-executed `@!UPT`/`@!PT` pads so S11/S12 stalls stay on the preceding producer rather
     // than dumping onto the pad and leaving unpaced S01 uALU pairs behind.
-    let skip_tmem = c > def + 1 && matches!(insns[c - 1].opcode.as_str(), "STTM" | "LDTM");
     let has_pad = (def..c).any(|k| crate::sync_class::never_executes(&insns[k]));
     let pad_room: u8 = if has_pad {
         (def..c)

@@ -4,6 +4,12 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-09 (`sm_103a` `K4-L` silicon-measured table expansion `872 -> 882` & `0.5`-IPC `FP2`/`FMNMX3` deficit smoothing, A106)
+
+- **Expand `tables/dep_latency_sm103a.json` (`872 -> 882` silicon-measured cells + `fp2` resource `spacing = 2`) and add `sm103_opt` `0.5`-IPC deficit smoothing in `src/dep_stall.rs::raise_linear()`** (`tables/dep_latency_sm103a.json`, `src/dep_stall.rs`, `tests/sm103a_cr14_k4l_fp2.rs`, `tests/dep_latency_sm103a.rs`, `docs/KNOWN_ISSUES.md` A106):
+  1. **Silicon-measured `sm_103a` table expansion (`872 -> 882` cells, `fp2` resource):** removes mis-roled `R2UR -> UTCBAR u1 = 13` and inserts `11` `K4-L`-measured cells (`R2UR -> UTCBAR u2 = 8`, `{UIADD3,ULOP3,ULEA,USHF} -> UTCBAR u2 = 4`, `UMOV -> UTCBAR {u0,u2} = 2`, `UISETP -> USEL p = 4`, `{SHF,IADD3,LOP3} -> SYNCS r1 = 4` matching `dep_stall::roles_of` `"r1"`) plus `{"name": "fp2", "members": ["FMUL2", "FFMA2", "FADD2", "FMNMX3"], "spacing": 2}`, keeping `k4l4_export` (`75/252`) and `tables/dep_latency_sm120.json` 100 % untouched.
+  2. **`0.5`-IPC deficit smoothing (`src/dep_stall.rs::raise_linear()`):** under `sm103_opt`, when `deficit >= 2`, smooths `0.5`-IPC words (`FMUL2`/`FFMA2`/`FADD2`/`FMNMX3`/`LEA`/`uALU`) at `stall == 1` in `[def + 1, c)` from `1 -> 2` (up to `deficit`) before dumping remainder onto `c - 1`, preserving `.reuse`, `DEP_VERIFY == [0,0,0,0]`, and zero changes on `sm_120`.
+
 ## Unreleased — 2026-12-09 (Hardened opt-in SM120 Tier-2 v2 load-hoisting intra-block list scheduler & `cost_sm120.json`, A105)
 
 - **Add strictly opt-in SM120 Tier-2 v2 load-hoisting intra-block list scheduler (`CUBIT_SCHED_TIER2=1` / `CUBIT_SCHED2_REORDER=1` / `cubit sched --arch sm_120 --mode list2`) and `tables/cost_sm120.json`** (`tables/cost_sm120.json`, `src/sched.rs`, `src/elf_builder.rs`, `src/dep_stall.rs`, `src/main.rs`, `tests/sm120_sched_tier2.rs`, `docs/KNOWN_ISSUES.md` A105):
