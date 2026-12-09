@@ -317,7 +317,46 @@ impl Cfg {
         stop_at: &[usize],
         early: Option<(usize, &[bool])>,
     ) -> (Vec<usize>, Vec<usize>) {
+        self.first_overwriters_ex(writes, i, opk, stop_at, early, false)
+    }
+
+    /// Extended variant of [`first_overwriters`]: when `skip_immutable` is true and `early` is
+    /// `Some`, checks whether any reachable instruction after `i` (before `stop_at` or cycling
+    /// back to `i`) writes any register in `opk` (e.g. stack pointer `R1` written only in the
+    /// prologue); if none does, returns `(vec![], vec![i])` instead of letting `rb_early`
+    /// fabricate phantom `:R` barriers and waits.
+    pub(crate) fn first_overwriters_ex(
+        &self,
+        writes: &[Vec<u16>],
+        i: usize,
+        opk: &[u16],
+        stop_at: &[usize],
+        early: Option<(usize, &[bool])>,
+        skip_immutable: bool,
+    ) -> (Vec<usize>, Vec<usize>) {
         let n = self.succ.len();
+        if skip_immutable && early.is_some() {
+            let mut seen = vec![false; n];
+            let mut stk: Vec<usize> = self.succ[i].clone();
+            let mut has_overwriter = false;
+            while let Some(j) = stk.pop() {
+                if j == i || seen[j] {
+                    continue;
+                }
+                seen[j] = true;
+                if writes[j].iter().any(|w| opk.contains(w)) {
+                    has_overwriter = true;
+                    break;
+                }
+                if stop_at.contains(&j) {
+                    continue;
+                }
+                stk.extend(self.succ[j].iter().copied());
+            }
+            if !has_overwriter {
+                return (Vec::new(), vec![i]);
+            }
+        }
         let mut waiters: Vec<usize> = Vec::new();
         let mut live_on = vec![false; n];
         live_on[i] = true;
@@ -360,7 +399,8 @@ impl Cfg {
     /// store's loop/region, drain once at an unguarded waitable pre-header `j != i` before
     /// stepping into a foreign inner loop `[ltop[s]..=lback[s]]` that either overwrites `opk`
     /// or would trigger `rb_early` inside that loop (preventing outer/consumer store `:R` edges
-    /// from spraying spurious `B0` waits inside an inner producer K-loop).
+    /// from spraying spurious `B0` waits inside an inner producer K-loop). Triggers only when `s`
+    /// is an actual inner-loop header (`s == ltop[s]`) and `j` is not a `BRA.DIV` cold exit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn first_overwriters_with_loop_stop(
         &self,
@@ -374,8 +414,31 @@ impl Cfg {
         guarded: &[bool],
         hand_sched: &[bool],
         can_wait: &[bool],
+        is_bra_div: &[bool],
     ) -> (Vec<usize>, Vec<usize>) {
         let n = self.succ.len();
+        if early.is_some() {
+            let mut seen = vec![false; n];
+            let mut stk: Vec<usize> = self.succ[i].clone();
+            let mut has_overwriter = false;
+            while let Some(j) = stk.pop() {
+                if j == i || seen[j] {
+                    continue;
+                }
+                seen[j] = true;
+                if writes[j].iter().any(|w| opk.contains(w)) {
+                    has_overwriter = true;
+                    break;
+                }
+                if stop_at.contains(&j) {
+                    continue;
+                }
+                stk.extend(self.succ[j].iter().copied());
+            }
+            if !has_overwriter {
+                return (Vec::new(), vec![i]);
+            }
+        }
         let mut waiters: Vec<usize> = Vec::new();
         let mut live_on = vec![false; n];
         live_on[i] = true;
@@ -404,10 +467,10 @@ impl Cfg {
                     continue;
                 }
             }
-            if !guarded[j] && can_wait[j] && !hand_sched[j] {
+            if !guarded[j] && can_wait[j] && !hand_sched[j] && !is_bra_div[j] {
                 let enters_foreign_loop = self.succ[j].iter().any(|&s| {
                     let lt = ltop[s];
-                    if lt == usize::MAX || lt == ltop[j] {
+                    if lt == usize::MAX || lt == ltop[j] || s != lt {
                         return false;
                     }
                     let lb = lback[s];

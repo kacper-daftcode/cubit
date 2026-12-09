@@ -1104,6 +1104,7 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
         if (is_wide_64_op && (pos > 0 || matches!(op, "ISETP" | "UISETP")))
             || matches!(op, "BRX" | "JMX" | "RET")
             || Some(pos) == wide_addend_pos
+            || (pos > 0 && crate::sync_class::fp32x2_operand_is_pair(cons, pos))
         {
             w = w.max(2);
         } else if matches!(op, "QMMA" | "HMMA" | "IMMA" | "DMMA" | "OMMA") {
@@ -1140,6 +1141,7 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
         if (is_wide_64_op && (pos > 0 || matches!(op, "ISETP" | "UISETP")))
             || Some(pos) == wide_addend_pos
             || matches!(op, "DFMA" | "DADD" | "DMUL" | "DSETP" | "D2I" | "I2D")
+            || (pos > 0 && crate::sync_class::fp32x2_operand_is_pair(cons, pos))
         {
             w = w.max(2);
         }

@@ -1049,8 +1049,64 @@ pub fn wide_address_uses(insn: &Instruction) -> Vec<(bool, u16)> {
 /// in 15 681 sites of the two censuses; a `BRX` / `RET` target 4). The law of `wide_address_uses`
 /// for an operand instead of an address base; its silicon run is the address form's (this form
 /// has no single-distance control of its own).
+/// True when operand `op_idx` (0 = destination, >= 1 = source) of a Blackwell packed FP32x2
+/// instruction (`FADD2`, `FMUL2`, `FFMA2`) operates on a 64-bit register pair `Rn:Rn+1` rather
+/// than a 32-bit scalar `.F32` broadcast operand (`R3.F32`).
+pub fn fp32x2_operand_is_pair(insn: &Instruction, op_idx: usize) -> bool {
+    if !matches!(insn.opcode.as_str(), "FADD2" | "FMUL2" | "FFMA2") {
+        return false;
+    }
+    if op_idx == 0 {
+        return true;
+    }
+    let text = insn.raw_text.split(';').next().unwrap_or(&insn.raw_text);
+    let text = text.split("//").next().unwrap_or(text);
+    let text = text.split("!rsd[").next().unwrap_or(text).trim();
+    let opf = insn.opcode_full.as_str();
+    let bytes = text.as_bytes();
+    let rest = text
+        .match_indices(opf)
+        .find_map(|(pos, _)| {
+            let left_ok = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+            let end = pos + opf.len();
+            let right_ok = end == bytes.len() || bytes[end].is_ascii_whitespace();
+            (left_ok && right_ok).then_some(&text[end..])
+        });
+    let Some(rest) = rest else {
+        return true;
+    };
+    let Some(tok) = rest.split(',').nth(op_idx).map(str::trim) else {
+        return true;
+    };
+    let has_f32 = tok.split('.').any(|p| p == "F32");
+    let has_f32x2 = tok.split('.').any(|p| p == "F32x2");
+    has_f32x2 || !has_f32
+}
+
 pub fn wide_operand_uses(insn: &Instruction) -> Vec<(bool, u16)> {
     let op = insn.opcode.as_str();
+    if matches!(op, "FADD2" | "FMUL2" | "FFMA2") {
+        let mut out: Vec<(bool, u16)> = Vec::new();
+        for (op_idx, o) in insn.operands.iter().enumerate().skip(1) {
+            if !fp32x2_operand_is_pair(insn, op_idx) {
+                continue;
+            }
+            match o {
+                Operand::Reg { num, .. } => {
+                    if *num < 254 && !out.contains(&(false, *num as u16 + 1)) {
+                        out.push((false, *num as u16 + 1));
+                    }
+                }
+                Operand::UReg { num, is_zero, .. } => {
+                    if !*is_zero && *num < 254 && !out.contains(&(true, *num as u16 + 1)) {
+                        out.push((true, *num as u16 + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
     let wide = |full: &str| full.split('.').any(|m| m == "64" || m == "U64" || m == "S64");
     // (64-bit operands, the destination is operand 0)
     let (is_wide, skip_dest) = match op {
