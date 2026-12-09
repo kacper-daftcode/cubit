@@ -419,8 +419,40 @@ pub fn wait_policy() -> bool {
 /// set); the shapes a served kernel has beyond it -- several bare loads under one cover, a bare
 /// `LDS.U16`, the second and third clause, the two sentences of the sharing as this kernel has
 /// them -- are the vendor's practice, not a measurement. The switch is for exploration.
+/// Scope of `CUBIT_LOAD_COVER` (opt-in, honoured only together with [`wait_policy`]):
+/// - `Plain` (`CUBIT_LOAD_COVER=1`): original unguarded `LDS` / `LDS.64` / `LDS.U16` cover.
+/// - `AllSmem` (`CUBIT_LOAD_COVER=all`): extends Clause 1 write-barrier cover to ALL unguarded
+///   `LDS.*` (`LDS`, `LDS.U8`, `LDS.U16`, `LDS.64`, `LDS.128`) and `LDSM.*` on the same in-order
+///   per-warp SMEM load pipe (`SM120_BEAT_VENDOR_SPEC.md` Rule 1, KNOWN_ISSUES A104).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadCoverMode {
+    Plain,
+    AllSmem,
+}
+
+/// Validate `CUBIT_LOAD_COVER`: unset / `""` / `"0"` -> `None`, `"1"` -> `Plain`,
+/// `"all"` -> `AllSmem` (active only with [`wait_policy`]); anything else is refused by name.
+pub fn load_cover_request() -> Result<Option<LoadCoverMode>, String> {
+    let on = |m: LoadCoverMode| Ok(wait_policy().then_some(m));
+    match std::env::var("CUBIT_LOAD_COVER") {
+        Err(_) => Ok(None),
+        Ok(v) if v.is_empty() || v == "0" => Ok(None),
+        Ok(v) if v == "1" => on(LoadCoverMode::Plain),
+        Ok(v) if v == "all" => on(LoadCoverMode::AllSmem),
+        Ok(v) => Err(format!(
+            "CUBIT_LOAD_COVER={v}: expected `1`, `all`, or `0` (`1`: plain LDS/LDS.64/LDS.U16 load cover; `all`: unified LDS.* + LDSM.* Clause-1 SMEM pipe load cover under CUBIT_WAIT_POLICY=1); unset = off"
+        )),
+    }
+}
+
 pub fn load_cover() -> bool {
-    std::env::var("CUBIT_LOAD_COVER").ok().as_deref() == Some("1") && wait_policy()
+    load_cover_request().ok().flatten().is_some()
+}
+
+/// True when `CUBIT_LOAD_COVER=all` (unified `LDS.*` + `LDSM.*` Clause-1 write-barrier cover)
+/// is active under [`wait_policy`].
+pub fn load_cover_all() -> bool {
+    matches!(load_cover_request().ok().flatten(), Some(LoadCoverMode::AllSmem))
 }
 
 /// `CUBIT_LOAD_TOP=1` (opt-in, default off; honoured only together with [`wait_policy`]): the
@@ -572,6 +604,18 @@ fn unswitched() -> bool {
 pub(crate) fn plain_shared_load(insn: &Instruction) -> bool {
     matches!(insn.opcode_full.as_str(), "LDS" | "LDS.64" | "LDS.U16")
         && insn.guard.as_ref().is_none_or(|g| g.pred >= 7)
+        && !insn.hand_sched
+}
+
+/// Extended SMEM pipe load-cover (`CUBIT_LOAD_COVER=all`, `SM120_BEAT_VENDOR_SPEC.md` Rule 1):
+/// covers all unguarded `LDS.*` (`LDS`, `LDS.U8`, `LDS.U16`, `LDS.64`, `LDS.128`) and `LDSM.*`
+/// on the same in-order per-warp SMEM load pipe.
+/// Safety invariant: an `LDS` covers older `LDS`/`LDSM`; an `LDSM` covers older `LDSM`
+/// (strictly within one straight-line basic block with exact `ldsm_stsm_width` liveness).
+pub(crate) fn smem_pipe_load(insn: &Instruction) -> bool {
+    matches!(insn.opcode.as_str(), "LDS" | "LDSM")
+        && insn.guard.as_ref().is_none_or(|g| g.pred >= 7)
+        && !crate::sync_class::never_executes(insn)
         && !insn.hand_sched
 }
 
@@ -789,12 +833,53 @@ fn sm10x_mode_a_default(table: Option<&IsaTable>) -> bool {
         && !unswitched()
 }
 
+/// True when the opt-in SM120 Beat-Vendor preset (`CUBIT_SM120_PRESET=1|beat`) is active on
+/// `sm_120` with `CUBIT_SYNC_CLASSES=1` and `CUBIT_WAIT_POLICY=1`. Strictly `false` on `sm_10x`
+/// and when unset/0.
+pub fn sm120_preset_active(table: Option<&IsaTable>) -> bool {
+    table.is_some_and(|t| t.target_sm() == 120)
+        && crate::sync_class::enabled()
+        && wait_policy()
+        && !unswitched()
+        && crate::sb_dealias::preset_request().ok().unwrap_or(false)
+}
+
+/// Effective `CUBIT_SB_SM120=v5` colourer state (strictly opt-in, default off).
+fn effective_sm120_v5() -> bool {
+    !unswitched() && crate::sb_dealias::sm120_color_request().ok().unwrap_or(false)
+}
+
+/// Effective `CUBIT_SB_DEALIAS=1` state: honours explicit `CUBIT_SB_DEALIAS` (`"0"` disables);
+/// defaults ON under `CUBIT_SM120_PRESET=1` on `sm_120`, OFF otherwise.
+fn effective_sb_dealias(table: Option<&IsaTable>) -> bool {
+    if unswitched() {
+        return false;
+    }
+    if std::env::var("CUBIT_SB_DEALIAS").is_ok() {
+        crate::sb_dealias::request().ok().unwrap_or(false)
+    } else {
+        sm120_preset_active(table)
+    }
+}
+
+/// Effective `CUBIT_LOAD_COVER` mode: honours explicit `CUBIT_LOAD_COVER` (`"0"` disables);
+/// defaults to `AllSmem` under `CUBIT_SM120_PRESET=1` on `sm_120`.
+fn effective_load_cover_mode(table: Option<&IsaTable>) -> Option<LoadCoverMode> {
+    if std::env::var("CUBIT_LOAD_COVER").is_ok() {
+        load_cover_request().ok().flatten()
+    } else if sm120_preset_active(table) {
+        Some(LoadCoverMode::AllSmem)
+    } else {
+        None
+    }
+}
+
 /// Effective `SbKind`: honours explicit `CUBIT_SB_KIND` (including `"0"` -> `None`); defaults to
-/// `SbKind::Wide` on `sm_10x` Mode A, `None` on SM120.
+/// `SbKind::Wide` on `sm_10x` Mode A and under `CUBIT_SM120_PRESET=1` on `sm_120`, `None` otherwise.
 fn effective_sb_kind(table: Option<&IsaTable>) -> Option<SbKind> {
     if std::env::var("CUBIT_SB_KIND").is_ok() {
         sb_kind_request().ok().flatten()
-    } else if sm10x_mode_a_default(table) {
+    } else if sm10x_mode_a_default(table) || sm120_preset_active(table) {
         Some(SbKind::Wide)
     } else {
         None
@@ -802,25 +887,32 @@ fn effective_sb_kind(table: Option<&IsaTable>) -> Option<SbKind> {
 }
 
 /// Effective `sb_apart`: honours explicit `CUBIT_SB_APART` (`"0"` disables); defaults ON on
-/// `sm_10x` Mode A, OFF on SM120.
+/// `sm_10x` Mode A and under `CUBIT_SM120_PRESET=1` on `sm_120`, OFF otherwise.
 fn effective_sb_apart(table: Option<&IsaTable>) -> bool {
     if std::env::var("CUBIT_SB_APART").is_ok() {
         sb_apart()
     } else {
-        sm10x_mode_a_default(table)
+        sm10x_mode_a_default(table) || sm120_preset_active(table)
     }
 }
 
 /// Effective `wait_drained` mode: honours explicit `CUBIT_WAIT_DRAINED` (`"0"` disables); defaults
-/// to `Drained::Paths` on `sm_10x` Mode A, `None` on SM120.
+/// to `Drained::Paths` on `sm_10x` Mode A, `CUBIT_SB_SM120=v5`, and `CUBIT_SM120_PRESET=1` on
+/// `sm_120`, `None` otherwise.
 fn effective_wait_drained(table: Option<&IsaTable>) -> Option<crate::wait_drained::Drained> {
     if std::env::var("CUBIT_WAIT_DRAINED").is_ok() {
         crate::wait_drained::request().ok().flatten()
-    } else if sm10x_mode_a_default(table) {
+    } else if sm10x_mode_a_default(table) || effective_sm120_v5() || sm120_preset_active(table) {
         Some(crate::wait_drained::Drained::Paths)
     } else {
         None
     }
+}
+
+/// Public query for whether `wait_drained` is active on `table` (used by `cubit asm` to preload
+/// `.nv.constant2` jump-table sections for `BRX` verification).
+pub fn effective_wait_drained_mode(table: Option<&IsaTable>) -> Option<crate::wait_drained::Drained> {
+    effective_wait_drained(table)
 }
 
 /// `P0-4e` (`no_early_wait_alias`): default ON on `sm_10x` Mode A (disable with
@@ -3618,14 +3710,63 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
     // owner to None so we never invent floors for unmeasured classes.
     let mut pred_owner: [Option<(usize, usize)>; 7] = [None; 7];
     let mut seen_flag: std::collections::HashSet<(u32, u8)> = std::collections::HashSet::new();
+    // Intra-BB in-order SMEM pipe load-cover tracking (`CUBIT_LOAD_COVER=1|all`):
+    // an unguarded younger `LDS` whose `:W` is drained covers older unguarded `LDS`/`LDSM`;
+    // an unguarded younger `LDSM` whose `:W` is drained covers older unguarded `LDSM` only.
+    let mut smem_armed: [Vec<(usize, bool)>; NUM_BARRIERS] = std::array::from_fn(|_| Vec::new());
+    let mut smem_drained_lds: Option<usize> = None;
+    let mut smem_drained_ldsm: Option<usize> = None;
+    let mut insn_step: Vec<Option<(usize, usize)>> = vec![None; insns.len()];
+    let mut cur_bb: usize = 0;
+    let mut branch_targets = vec![false; insns.len()];
+    for x in insns {
+        for o in &x.operands {
+            if let Operand::BranchTarget(a) = o {
+                if let Some(ti) = insns.iter().position(|y| y.addr == *a) {
+                    branch_targets[ti] = true;
+                }
+            }
+        }
+    }
 
-    for &i in &seq {
+    for (step, &i) in seq.iter().enumerate() {
         let insn = &insns[i];
         let my_clock = clock;
         clock += insn.ctrl.stall as usize;
+        let insn_never = crate::sync_class::never_executes(insn);
+        let insn_unguarded = insn.guard.as_ref().is_none_or(|g| g.pred >= 7) && !insn_never;
+        if branch_targets[i] || (step > 0 && i != seq[step - 1] + 1) {
+            cur_bb += 1;
+            for slot in &mut smem_armed {
+                slot.clear();
+            }
+            smem_drained_lds = None;
+            smem_drained_ldsm = None;
+        }
+        let mut local_drained_lds = smem_drained_lds;
+        let mut local_drained_ldsm = smem_drained_ldsm;
         // 1) apply wait_mask: those barriers' producers are now satisfied.
         for b in 0..NUM_BARRIERS {
-            if insn.ctrl.wait_mask & (1 << b) != 0 { armed[b].clear(); }
+            if insn.ctrl.wait_mask & (1 << b) != 0 {
+                armed[b].clear();
+                if insn_unguarded {
+                    for (q_step, is_lds) in smem_armed[b].drain(..) {
+                        smem_drained_ldsm = Some(smem_drained_ldsm.map_or(q_step, |cur| cur.max(q_step)));
+                        if is_lds {
+                            smem_drained_lds = Some(smem_drained_lds.map_or(q_step, |cur| cur.max(q_step)));
+                        }
+                    }
+                    local_drained_ldsm = smem_drained_ldsm;
+                    local_drained_lds = smem_drained_lds;
+                } else if !insn_never {
+                    for &(q_step, is_lds) in &smem_armed[b] {
+                        local_drained_ldsm = Some(local_drained_ldsm.map_or(q_step, |cur| cur.max(q_step)));
+                        if is_lds {
+                            local_drained_lds = Some(local_drained_lds.map_or(q_step, |cur| cur.max(q_step)));
+                        }
+                    }
+                }
+            }
         }
         // DEPBAR is the instruction-level scoreboard drain: it carries NO
         // ctrl wait_mask bit (its barrier operand lives in the payload), so
@@ -3643,6 +3784,23 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
             if let Some(Operand::Imm32(v)) = insn.operands.first() {
                 if (*v as usize) < NUM_BARRIERS && *v >= 0 {
                     armed[*v as usize].clear();
+                    if insn_unguarded {
+                        for (q_step, is_lds) in smem_armed[*v as usize].drain(..) {
+                            smem_drained_ldsm = Some(smem_drained_ldsm.map_or(q_step, |cur| cur.max(q_step)));
+                            if is_lds {
+                                smem_drained_lds = Some(smem_drained_lds.map_or(q_step, |cur| cur.max(q_step)));
+                            }
+                        }
+                        local_drained_ldsm = smem_drained_ldsm;
+                        local_drained_lds = smem_drained_lds;
+                    } else if !insn_never {
+                        for &(q_step, is_lds) in &smem_armed[*v as usize] {
+                            local_drained_ldsm = Some(local_drained_ldsm.map_or(q_step, |cur| cur.max(q_step)));
+                            if is_lds {
+                                local_drained_lds = Some(local_drained_lds.map_or(q_step, |cur| cur.max(q_step)));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3670,11 +3828,22 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
                         }
                     }
                     None => {
-                        // Barrier-less producer: no scoreboard cover exists at all. Only
-                        // long-latency classes can outlive the issue gap; fixed-latency
-                        // ALU producers are covered by stalls and never reach this.
+                        // Barrier-less producer: no scoreboard cover exists at all, EXCEPT
+                        // intra-BB in-order SMEM pipe load-cover (older unguarded LDS/LDSM
+                        // covered by a younger drained unguarded LDS, or older unguarded LDSM
+                        // covered by a younger drained unguarded LDSM).
                         let pop = insns[pidx].opcode.as_str();
-                        if is_long_latency(pop) && my_clock.saturating_sub(pclock) < NOBAR_FLOOR {
+                        let smem_covered = insns[pidx].guard.as_ref().is_none_or(|g| g.pred >= 7)
+                            && !crate::sync_class::never_executes(&insns[pidx])
+                            && insn_step[pidx].is_some_and(|(p_bb, ps)| {
+                                p_bb == cur_bb
+                                    && match pop {
+                                        "LDSM" => local_drained_ldsm.is_some_and(|ds| ds > ps),
+                                        "LDS" => local_drained_lds.is_some_and(|ds| ds > ps),
+                                        _ => false,
+                                    }
+                            });
+                        if !smem_covered && is_long_latency(pop) && my_clock.saturating_sub(pclock) < NOBAR_FLOOR {
                             let key = (insn.addr, is_u, reg);
                             if seen.insert(key) {
                                 out.push(HazardReport { frozen, msg: format!("RAW @0x{:04x} {:38} reads {}{} <- 0x{:04x} {} (NO barrier, gap {}cy < {}cy floor)",
@@ -3778,6 +3947,18 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
                 }
             }
             armed[b as usize].push(i);
+            if insn_unguarded && matches!(insn.opcode.as_str(), "LDS" | "LDSM") {
+                smem_armed[b as usize].push((step, insn.opcode == "LDS"));
+            }
+        }
+        insn_step[i] = Some((cur_bb, step));
+        if is_control_flow(insn.opcode.as_str()) {
+            cur_bb += 1;
+            for slot in &mut smem_armed {
+                slot.clear();
+            }
+            smem_drained_lds = None;
+            smem_drained_ldsm = None;
         }
     }
     (out, unwaited)
@@ -5484,7 +5665,11 @@ pub fn reallocate_barriers(insns: &mut [Instruction], table: Option<&IsaTable>) 
         None
     };
     let before = before.as_deref();
-    let clause = effective_sb_kind(table);
+    let clause = if effective_sm120_v5() {
+        None
+    } else {
+        effective_sb_kind(table)
+    };
     if !const_alone() {
         match clause {
             None => {
@@ -5713,7 +5898,11 @@ fn reallocate_barriers_in(
     // the `SYNCS.ARRIVE` words (use, word).
     let policy = wait_policy() && cfg.is_some();
     // CUBIT_LOAD_COVER: the uses a younger shared load stands for -- neither coloured nor written
-    let cover = load_cover() && cfg.is_some();
+    let cover_mode = effective_load_cover_mode(table);
+    let cover = cover_mode.is_some() && cfg.is_some();
+    let cover_all = matches!(cover_mode, Some(LoadCoverMode::AllSmem)) && cfg.is_some();
+    let sb_dealias_on = effective_sb_dealias(table) && cfg.is_some();
+    let sm120_v5 = !trial && effective_sm120_v5() && cfg.is_some();
     let sm10x_mode_a = sm10x_mode_a_default(table);
     let same_guard = |a: &Instruction, b: &Instruction| -> bool {
         match (&a.guard, &b.guard) {
@@ -6159,7 +6348,18 @@ fn reallocate_barriers_in(
     // ---- WAR: read-barriers on memory ops whose late operands are overwritten ----
     // CUBIT_SB_SHARE policy: early release of far WAR uses (see war_overwriter::early).
     let sb_share_policy = sb_share_enabled();
-    let rb_early_dist: usize = std::env::var("CUBIT_RB_EARLY").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+    let default_rb_early: usize = if sb_dealias_on
+        && effective_sb_kind(table) == Some(SbKind::Wide)
+        && effective_wait_drained(table).is_some()
+    {
+        256
+    } else {
+        64
+    };
+    let rb_early_dist: usize = std::env::var("CUBIT_RB_EARLY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default_rb_early);
     let rb_early: Option<(usize, &[bool])> = if sb_share_policy { Some((rb_early_dist, &can_wait)) } else { None };
     // Late-latched operand set of memory op `idx` (address regs of loads, data+address
     // of stores, fragment regs of cooperative MMA). Shared by the auto WAR pass and the
@@ -6515,44 +6715,137 @@ fn reallocate_barriers_in(
         // one straight line of the text from a to b: every word falls through to the next and
         // no other word enters between
         let straight = |a: usize, b: usize| (a..b).all(|k| c.succ[k].len() == 1 && c.succ[k][0] == k + 1 && c.pred[k + 1].len() == 1);
-        for u in 0..uses.len() {
-            if pin_of[u].is_some() || covered.contains(&u) || not_written.contains(&u) || uses[u].setters.is_empty() {
-                continue;
-            }
-            // (a batch of loads off one line is one use: its youngest load decides)
-            let (first, l) = (*uses[u].setters.iter().min().unwrap(), *uses[u].setters.iter().max().unwrap());
-            if !uses[u].setters.iter().all(|&s| plain_shared_load(&insns[s])) || uses[u].waiters.is_empty() || uses[u].waiters.iter().any(|&t| t <= l) {
-                continue;
-            }
-            let far = *uses[u].waiters.iter().max().unwrap();
-            if !straight(first, far) {
-                continue;
-            }
-            let stands_for = |v: usize| -> bool {
-                if v == u || pin_of[v].is_some() || uses[v].is_rb != uses[u].is_rb || not_written.contains(&v) {
-                    return false;
+        if cover_all {
+            // `CUBIT_LOAD_COVER=all` (`SM120_BEAT_VENDOR_SPEC.md` Rule 1):
+            //  - Clause 1 (`!is_rb`) walks in reverse setter order so younger kept covers resolve
+            //    first, covering ALL unguarded `LDS.*` + `LDSM.*` on the same in-order SMEM pipe
+            //    (`LDS` covers older `LDS`/`LDSM`; `LDSM` covers older `LDSM` ONLY).
+            //  - Clause 3 (`is_rb`) retains the exact `plain_shared_load` rule.
+            let mut wb_order: Vec<usize> = (0..uses.len())
+                .filter(|&u| !uses[u].is_rb && !uses[u].setters.is_empty())
+                .collect();
+            wb_order.sort_by_key(|&u| std::cmp::Reverse(*uses[u].setters.iter().max().unwrap()));
+            for u in wb_order {
+                if pin_of[u].is_some() || covered.contains(&u) || not_written.contains(&u) {
+                    continue;
                 }
-                if uses[u].is_rb {
-                    // the read barrier of a younger load off the same base, waited by the same words
-                    uses[v].setters.len() == 1
+                let (first, l) = (*uses[u].setters.iter().min().unwrap(), *uses[u].setters.iter().max().unwrap());
+                if !uses[u].setters.iter().all(|&s| smem_pipe_load(&insns[s]))
+                    || uses[u].waiters.is_empty()
+                    || uses[u].waiters.iter().any(|&t| t <= l)
+                {
+                    continue;
+                }
+                let far = *uses[u].waiters.iter().max().unwrap();
+                if !straight(first, far) {
+                    continue;
+                }
+                let older_is_ldsm = uses[u].setters.iter().all(|&s| insns[s].opcode == "LDSM");
+                let hit = (0..uses.len()).any(|v| {
+                    if v == u
+                        || pin_of[v].is_some()
+                        || uses[v].is_rb
+                        || covered.contains(&v)
+                        || not_written.contains(&v)
+                        || uses[v].setters.is_empty()
+                        || !uses[v].setters.iter().all(|&s| smem_pipe_load(&insns[s]))
+                    {
+                        return false;
+                    }
+                    let younger_is_lds = uses[v].setters.iter().all(|&s| insns[s].opcode == "LDS");
+                    let younger_is_ldsm = uses[v].setters.iter().all(|&s| insns[s].opcode == "LDSM");
+                    let pipe_ok = younger_is_lds || (older_is_ldsm && younger_is_ldsm);
+                    if !pipe_ok {
+                        return false;
+                    }
+                    let v_min_s = *uses[v].setters.iter().min().unwrap();
+                    let v_max_s = *uses[v].setters.iter().max().unwrap();
+                    if v_min_s <= l {
+                        return false;
+                    }
+                    uses[u].waiters.iter().all(|&t| {
+                        uses[v].waiters.iter().any(|&w| {
+                            w > v_max_s
+                                && w <= t
+                                && can_wait[w]
+                                && (!guarded[w] || w == t)
+                                && !crate::sync_class::never_executes(&insns[w])
+                        })
+                    })
+                });
+                if hit {
+                    covered.push(u);
+                }
+            }
+            for u in 0..uses.len() {
+                if !uses[u].is_rb || pin_of[u].is_some() || covered.contains(&u) || not_written.contains(&u) || uses[u].setters.is_empty() {
+                    continue;
+                }
+                let (first, l) = (*uses[u].setters.iter().min().unwrap(), *uses[u].setters.iter().max().unwrap());
+                if !uses[u].setters.iter().all(|&s| plain_shared_load(&insns[s])) || uses[u].waiters.is_empty() || uses[u].waiters.iter().any(|&t| t <= l) {
+                    continue;
+                }
+                let far = *uses[u].waiters.iter().max().unwrap();
+                if !straight(first, far) {
+                    continue;
+                }
+                let hit = (0..uses.len()).any(|v| {
+                    v != u
+                        && pin_of[v].is_none()
+                        && uses[v].is_rb
+                        && !not_written.contains(&v)
+                        && uses[v].setters.len() == 1
                         && uses[v].setters[0] > l
                         && plain_shared_load(&insns[uses[v].setters[0]])
                         && !covered.contains(&v)
                         && uses[v].waiters == uses[u].waiters
                         && uses[v].waiters.iter().all(|&w| can_wait[w])
                         && late_operands(l).iter().all(|r| late_operands(uses[v].setters[0]).contains(r))
-                } else {
-                    // a younger load whose wait stands at or in front of every first reader
-                    uses[u].waiters.iter().all(|&t| {
-                        uses[v].waiters.iter().any(|&w| {
-                            w <= t && can_wait[w] && uses[v].setters.iter().any(|&s| s > l && s < w && plain_shared_load(&insns[s]))
-                        })
-                    })
+                });
+                if hit {
+                    covered.push(u);
                 }
-            };
-            let hit = (0..uses.len()).any(stands_for);
-            if hit {
-                covered.push(u);
+            }
+        } else {
+            for u in 0..uses.len() {
+                if pin_of[u].is_some() || covered.contains(&u) || not_written.contains(&u) || uses[u].setters.is_empty() {
+                    continue;
+                }
+                // (a batch of loads off one line is one use: its youngest load decides)
+                let (first, l) = (*uses[u].setters.iter().min().unwrap(), *uses[u].setters.iter().max().unwrap());
+                if !uses[u].setters.iter().all(|&s| plain_shared_load(&insns[s])) || uses[u].waiters.is_empty() || uses[u].waiters.iter().any(|&t| t <= l) {
+                    continue;
+                }
+                let far = *uses[u].waiters.iter().max().unwrap();
+                if !straight(first, far) {
+                    continue;
+                }
+                let stands_for = |v: usize| -> bool {
+                    if v == u || pin_of[v].is_some() || uses[v].is_rb != uses[u].is_rb || not_written.contains(&v) {
+                        return false;
+                    }
+                    if uses[u].is_rb {
+                        // the read barrier of a younger load off the same base, waited by the same words
+                        uses[v].setters.len() == 1
+                            && uses[v].setters[0] > l
+                            && plain_shared_load(&insns[uses[v].setters[0]])
+                            && !covered.contains(&v)
+                            && uses[v].waiters == uses[u].waiters
+                            && uses[v].waiters.iter().all(|&w| can_wait[w])
+                            && late_operands(l).iter().all(|r| late_operands(uses[v].setters[0]).contains(r))
+                    } else {
+                        // a younger load whose wait stands at or in front of every first reader
+                        uses[u].waiters.iter().all(|&t| {
+                            uses[v].waiters.iter().any(|&w| {
+                                w <= t && can_wait[w] && uses[v].setters.iter().any(|&s| s > l && s < w && plain_shared_load(&insns[s]))
+                            })
+                        })
+                    }
+                };
+                let hit = (0..uses.len()).any(stands_for);
+                if hit {
+                    covered.push(u);
+                }
             }
         }
     }
@@ -6578,6 +6871,62 @@ fn reallocate_barriers_in(
     // `occ[i]` = bitmask of scoreboards live at instruction i. A use takes a barrier
     // free across ALL of its occupied indices (its 1-2 segments). Loop-carried uses
     // (2 segments) are coloured first since they are the most constrained.
+    let mut occ = vec![0u8; n];
+    let mut assigned: Vec<u8> = vec![7; uses.len()];
+    let mut inject_wait = vec![0u8; n];
+    let mut over_uses: Vec<(bool, usize, Flight)> = Vec::new();
+    let mut coloured: Vec<((bool, usize), u8, Flight)> = Vec::new();
+    let mut by_kind: Vec<(bool, usize)> = Vec::new();
+    if let (true, Some(c)) = (sm120_v5, &cfg) {
+        // `CUBIT_SB_SM120=v5` (`SM120_BEAT_VENDOR_SPEC.md` Rule 3):
+        //  1. Prune CFG-dominated dead prologue-waiters before colouring.
+        //  2. Early-release stale in-loop `STS`/`STG` `:R` before 5-way `SMEM_W` windows.
+        //  3. Colour by latency class with 1-SB `DRAM_W` SB5 coalescing & FIFO LRU rotation.
+        let mut d_uses: Vec<crate::sb_dealias::DealiasUse> = uses
+            .iter()
+            .map(|x| crate::sb_dealias::DealiasUse {
+                setters: x.setters.clone(),
+                waiters: x.waiters.clone(),
+                is_rb: x.is_rb,
+                segs: x.segs.clone(),
+            })
+            .collect();
+        crate::sb_dealias::prune_dead_prologue_waiters(
+            insns,
+            c,
+            &ltop,
+            &can_wait,
+            &guarded,
+            &mut d_uses,
+            &pin_of,
+            &covered,
+            &not_written,
+        );
+        crate::sb_dealias::early_release_sts_rb(
+            insns,
+            c,
+            &ltop,
+            &can_wait,
+            &guarded,
+            &mut d_uses,
+            &pin_of,
+            &covered,
+            &not_written,
+        );
+        for (dst, src) in uses.iter_mut().zip(d_uses.iter()) {
+            dst.waiters = src.waiters.clone();
+            dst.segs = src.segs.clone();
+        }
+        assigned = crate::sb_dealias::color_sm120_v5(
+            insns,
+            &ltop,
+            &d_uses,
+            &pin_of,
+            &covered,
+            &not_written,
+            sb0_reserved,
+        );
+    } else {
     let mut order: Vec<usize> = (0..uses.len()).filter(|u| !covered.contains(u)).collect();
     order.sort_by_key(|&u| (uses[u].segs.len() == 1, uses[u].segs[0].0));
     // CUBIT_SB_LONG_KEEP=1 (with CUBIT_SB_SHARE=1; default off): a prefetch keeps its scoreboard
@@ -6619,9 +6968,6 @@ fn reallocate_barriers_in(
             order.sort_by_key(|&u| (span_of(u) <= 64, uses[u].segs[0].0, !uses[u].is_rb));
         }
     }
-    let mut occ = vec![0u8; n];
-    let mut assigned: Vec<u8> = vec![7; uses.len()];
-    let mut inject_wait = vec![0u8; n];
     let idxset = |segs: &[(usize, usize)]| -> Vec<usize> {
         let mut v = Vec::new();
         for &(a, b) in segs { let b = b.min(n - 1); for i in a..=b { v.push(i); } }
@@ -6648,16 +6994,13 @@ fn reallocate_barriers_in(
     let sb_long: usize = std::env::var("CUBIT_SB_LONG").ok().and_then(|s| s.parse().ok()).unwrap_or(256);
     // CUBIT_DUMP_COLOUR (a look, stderr): one `COL` line a use, in the order of the colouring
     let dump_colour = !quiet && std::env::var("CUBIT_DUMP_COLOUR").is_ok();
-    let mut over_uses: Vec<(bool, usize, Flight)> = Vec::new();
     // CUBIT_SB_KIND (see `SbKind`): the clause's value, the occupancy by kind it reads, the forms
     // of the global loads, and what the trial is told of this run
     let kind_mode: Option<SbKind> = kind_back.and_then(|_| effective_sb_kind(table));
     let no_early_alias = sb_no_early_alias(table);
     let has_tcgen05 = sm10x_mode_a && insns.iter().any(is_tcgen05_async_rb);
-    let mut kocc: Option<KindOcc> = kind_mode.map(|_| KindOcc::new(n));
+    let mut kocc: Option<KindOcc> = (kind_mode.is_some() || sb_dealias_on).then(|| KindOcc::new(n));
     let mut g_forms: Vec<String> = Vec::new();
-    let mut coloured: Vec<((bool, usize), u8, Flight)> = Vec::new();
-    let mut by_kind: Vec<(bool, usize)> = Vec::new();
     for &u in &order {
         let sidx = idxset(&uses[u].segs);
         if let Some(b) = pin_of[u] {
@@ -7431,20 +7774,51 @@ fn reallocate_barriers_in(
         }
         if chosen.is_none() && sb_share {
             // share: the scoreboard already busiest over our segment (clustering), or under P0-4e
-            // the scoreboard with minimum early-wait cut first.
-            let mut best = first_colour;
-            let mut best_cost = (true, usize::MAX, usize::MAX);
-            for b in first_colour..NUM_BARRIERS as u8 {
-                // CUBIT_SB_LONG_KEEP: a short use never shares with a long one
-                if sb_long_keep && !is_long && sidx.iter().any(|&i| occ_long[i] & (1 << b) != 0) { continue; }
-                // CUBIT_SB_KIND: never the scoreboard of the other barrier of the use's own word
-                if own_other & (1 << b) != 0 { continue; }
-                let free = sidx.iter().filter(|&&i| occ[i] & (1 << b) == 0).count();
-                let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
-                let key = (cut > 0, cut, free);
-                if key < best_cost { best_cost = key; best = b; }
+            // the scoreboard with minimum early-wait cut first, or under `CUBIT_SB_DEALIAS=1`
+            // latency-class-aware overflow guarding (`SM120_BEAT_VENDOR_SPEC.md` Rule 2A).
+            if sb_dealias_on {
+                let is_dram_wb = !uses[u].is_rb && gform != 0;
+                let mut best: Option<((u64, bool, usize, usize), u8)> = None;
+                for b in first_colour..NUM_BARRIERS as u8 {
+                    if sb_long_keep && !is_long && sidx.iter().any(|&i| occ_long[i] & (1 << b) != 0) { continue; }
+                    if own_other & (1 << b) != 0 { continue; }
+                    let tier_pen = if let Some(k) = kocc.as_ref() {
+                        let has_glob = sidx.iter().any(|&i| k.global[i] & (1 << b) != 0);
+                        let has_rb = sidx.iter().any(|&i| k.rb[i] & (1 << b) != 0);
+                        let has_wb = sidx.iter().any(|&i| k.wb[i] & (1 << b) != 0);
+                        crate::sb_dealias::overflow_tier_penalty(
+                            uses[u].is_rb,
+                            is_dram_wb,
+                            has_glob,
+                            has_rb,
+                            has_wb,
+                        )
+                    } else {
+                        0
+                    };
+                    let free = sidx.iter().filter(|&&i| occ[i] & (1 << b) == 0).count();
+                    let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
+                    let key = (tier_pen, cut > 0, cut, free);
+                    if best.is_none_or(|(bk, _)| key < bk) {
+                        best = Some((key, b));
+                    }
+                }
+                chosen = Some(best.map(|(_, b)| b).unwrap_or(first_colour));
+            } else {
+                let mut best = first_colour;
+                let mut best_cost = (true, usize::MAX, usize::MAX);
+                for b in first_colour..NUM_BARRIERS as u8 {
+                    // CUBIT_SB_LONG_KEEP: a short use never shares with a long one
+                    if sb_long_keep && !is_long && sidx.iter().any(|&i| occ_long[i] & (1 << b) != 0) { continue; }
+                    // CUBIT_SB_KIND: never the scoreboard of the other barrier of the use's own word
+                    if own_other & (1 << b) != 0 { continue; }
+                    let free = sidx.iter().filter(|&&i| occ[i] & (1 << b) == 0).count();
+                    let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
+                    let key = (cut > 0, cut, free);
+                    if key < best_cost { best_cost = key; best = b; }
+                }
+                chosen = Some(best);
             }
-            chosen = Some(best);
         }
         let b = match chosen {
             Some(b) => b,
@@ -7540,6 +7914,7 @@ fn reallocate_barriers_in(
             }
         }
     }
+    } // end `if sm120_v5 { ... } else { ... }`
 
     // ---- CUBIT_LOAD_TOP: the uses that wait at the tops of their loops take the scoreboard on
     // which no word waits for another use while their loads are in flight (see `load_top`) ----
@@ -7587,6 +7962,47 @@ fn reallocate_barriers_in(
         for (u, b) in crate::sb_apart::moves(&view, &at_tops, &under_a_guard, &waits, if sb0_reserved { 1 } else { 0 }) {
             assigned[u] = b;
         }
+    }
+
+    // ---- CUBIT_SB_DEALIAS: 2-pass multi-class P0-4e + consistent LDG-burst :R anchor ----
+    // Runs right after `sb_apart::moves()` and BEFORE emit & `wait_drained::apply()` so every
+    // relocated use updates setters and waiters atomically before CFG wait elision (`A104`).
+    if let (true, false, Some(c)) = (sb_dealias_on, trial, &cfg) {
+        let d_uses: Vec<crate::sb_dealias::DealiasUse> = uses
+            .iter()
+            .map(|x| crate::sb_dealias::DealiasUse {
+                setters: x.setters.clone(),
+                waiters: x.waiters.clone(),
+                is_rb: x.is_rb,
+                segs: x.segs.clone(),
+            })
+            .collect();
+        let at_tops: Vec<usize> = topped.iter().map(|t| t.0).collect();
+        let waits: Vec<u8> = (0..n).map(|j| insns[j].ctrl.wait_mask | inject_wait[j]).collect();
+        crate::sb_dealias::dealias_uses(
+            insns,
+            &d_uses,
+            &mut assigned,
+            &pin_of,
+            &covered,
+            &not_written,
+            &at_tops,
+            &waits,
+            sb0_reserved,
+        );
+        crate::sb_dealias::unify_ldg_burst_rb(
+            insns,
+            c,
+            &d_uses,
+            &mut assigned,
+            &pin_of,
+            &covered,
+            &not_written,
+            &guarded,
+            &at_tops,
+            &waits,
+            sb0_reserved,
+        );
     }
 
     // CUBIT_LOAD_COVER, the sharing: (the word, the overwriter behind it, the use) where the wait

@@ -44,19 +44,24 @@ pub enum Mode {
     /// `CUBIT_TENSOR_YIELD=hmma`: warp tensor words (stall 1..=11, not immediately before a
     /// barrier/branch transition) take `Y=1` while non-tensor fixed-latency ALU words take `Y=0`.
     Hmma,
+    /// `CUBIT_TENSOR_YIELD=auto`: SM120 occupancy & loop-size-aware structural policy
+    /// (short tensor loops `<= 512` words -> `Hmma`; low-occupancy long tensor loops
+    /// `max_regs >= 148 && loop_words > 512` -> `Holds`; higher-occupancy long loops -> baseline).
+    Auto,
 }
 
 /// `CUBIT_TENSOR_YIELD` as written: `Ok(None)` when unset, empty or `0`, and when
 /// `CUBIT_SYNC_CLASSES=1` is not set (the clause is honoured only with it); `Ok(Some(Mode))` for
-/// `holds` or `hmma`; the message of the refusal for any other value.
+/// `holds`, `hmma`, or `auto`; the message of the refusal for any other value.
 pub fn mode() -> Result<Option<Mode>, String> {
     match std::env::var("CUBIT_TENSOR_YIELD") {
         Err(_) => Ok(None),
         Ok(v) if v.is_empty() || v == "0" => Ok(None),
         Ok(v) if v == "holds" => Ok(crate::sync_class::enabled().then_some(Mode::Holds)),
         Ok(v) if v == "hmma" => Ok(crate::sync_class::enabled().then_some(Mode::Hmma)),
+        Ok(v) if v == "auto" => Ok(crate::sync_class::enabled().then_some(Mode::Auto)),
         Ok(v) => Err(format!(
-            "CUBIT_TENSOR_YIELD={v}: expected `holds` or `hmma` (`holds`: in a tensor loop a datapath word that holds at a stall of 3 ..= 11 takes the yield flag; `hmma`: warp tensor words at stall 1 ..= 11 not preceding a barrier/branch take Y=1 while non-tensor ALU words take Y=0); unset = the flags as the scheduler writes them"
+            "CUBIT_TENSOR_YIELD={v}: expected `holds`, `hmma`, or `auto` (`holds`: in a tensor loop a datapath word that holds at a stall of 3 ..= 11 takes the yield flag; `hmma`: warp tensor words at stall 1 ..= 11 not preceding a barrier/branch take Y=1 while non-tensor ALU words take Y=0; `auto`: SM120 occupancy & loop-size-aware selection); unset = the flags as the scheduler writes them"
         )),
     }
 }
@@ -331,6 +336,58 @@ pub fn apply_hmma(insns: &mut [Instruction], keep: &[bool]) -> (usize, usize) {
         }
     }
     (tensor_set, alu_cleared)
+}
+
+/// Highest non-RZ general register number referenced in `insns`, plus 1 (0 if no GPRs).
+fn max_gpr_count(insns: &[Instruction]) -> usize {
+    let mut hi: Option<u8> = None;
+    for w in insns {
+        for o in &w.operands {
+            let r = match o {
+                Operand::Reg { num, .. } if *num < 255 => Some(*num),
+                Operand::Addr { base_reg: Some(b), .. }
+                | Operand::ConstMem { base_reg: Some(b), .. }
+                | Operand::Desc { base_reg: Some(b), .. }
+                    if *b < 255 =>
+                {
+                    Some(*b)
+                }
+                _ => None,
+            };
+            if let Some(n) = r {
+                hi = Some(hi.map_or(n, |cur| cur.max(n)));
+            }
+        }
+    }
+    hi.map_or(0, |n| n as usize + 1)
+}
+
+/// `CUBIT_TENSOR_YIELD=auto`: SM120 occupancy & loop-size-aware yield policy
+/// (zero per-kernel hardcoding):
+///
+/// 1. Low-occupancy tensor loops (`max_regs >= 148`, `tloop_words > 0`): apply [`apply`] (`Holds`)
+///    first so high-register persistent GEMMs with compact inner loops keep ALU yields.
+/// 2. Higher-occupancy short tensor loops (`max_regs < 148`, `0 < tloop_words <= 512`): apply
+///    [`apply_hmma`] (`Hmma`).
+/// 3. Higher-occupancy long tensor loops (`max_regs < 148`, `tloop_words > 512`): keep baseline yields.
+///
+/// Returns `(selected_mode, set_count, cleared_count)`.
+pub fn apply_auto(insns: &mut [Instruction], keep: &[bool]) -> (Option<Mode>, usize, usize) {
+    if !insns.iter().any(|w| sp::is_warp_mma(w.opcode.as_str())) {
+        return (None, 0, 0);
+    }
+    let inside = sp::tensor_loop_words(insns);
+    let tloop_words = inside.iter().filter(|&&x| x).count();
+    let max_regs = max_gpr_count(insns);
+    if max_regs >= 148 && tloop_words > 0 {
+        let set = apply(insns, keep);
+        (Some(Mode::Holds), set, 0)
+    } else if tloop_words > 0 && tloop_words <= 512 {
+        let (t_set, a_clr) = apply_hmma(insns, keep);
+        (Some(Mode::Hmma), t_set, a_clr)
+    } else {
+        (None, 0, 0)
+    }
 }
 
 #[cfg(test)]

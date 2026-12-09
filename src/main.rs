@@ -4752,6 +4752,20 @@ fn cmd_asm_directive_format(
         if let Err(e) = cubit::scheduling_pass::sb_near_request() {
             anyhow::bail!(e);
         }
+        // CUBIT_LOAD_COVER=1 | all (opt-in, with CUBIT_WAIT_POLICY=1): SMEM pipe load cover (`A57`, `A104`).
+        if let Err(e) = cubit::scheduling_pass::load_cover_request() {
+            anyhow::bail!(e);
+        }
+        // CUBIT_SB_DEALIAS=1, CUBIT_SB_SM120=v5, CUBIT_SM120_PRESET=1|beat (opt-in SM120 Beat-Vendor rules, `A104`).
+        if let Err(e) = cubit::sb_dealias::request() {
+            anyhow::bail!(e);
+        }
+        if let Err(e) = cubit::sb_dealias::sm120_color_request() {
+            anyhow::bail!(e);
+        }
+        if let Err(e) = cubit::sb_dealias::preset_request() {
+            anyhow::bail!(e);
+        }
         // CUBIT_FLAG_RULE=<1 | kinds | none> (opt-in, with CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>):
         // one pass behind every stall-moving pass that writes the yield flag bit alone from the written
         // stall counts (`flag_rule`). Refused without the table path and beside the other opt-in flag
@@ -5649,7 +5663,7 @@ fn cmd_asm_directive_format(
             // reference) holds it under the kernel's name, which is what the output keeps. Read
             // under the switch alone; without a template every dispatch is one whose table cannot
             // be read, and the rule keeps the waits of what crosses it.
-            if matches!(cubit::wait_drained::request(), Ok(Some(_))) {
+            if cubit::scheduling_pass::effective_wait_drained_mode(Some(table)).is_some() {
                 let constants = rename_check
                     .as_ref()
                     .and_then(|(bytes, _)| cubit::elf::CubinFile::from_bytes(bytes.clone()).ok())
@@ -6004,14 +6018,24 @@ fn cmd_asm_directive_format(
             }
         }
 
-        // CUBIT_TENSOR_YIELD=holds | hmma:
+        // CUBIT_TENSOR_YIELD=holds | hmma | auto:
         // - `holds`: in the text range of a tensor loop a datapath word that holds (a stall of
         //   3 ..= 11 without the flag) takes the yield flag (`tensor_yield::apply`).
         // - `hmma`: SM120 warp-specialized mode — warp tensor words at stall 1 ..= 11 (not
         //   immediately preceding a barrier/branch) take Y=1 while non-tensor ALU words clear Y=0
         //   (`tensor_yield::apply_hmma`).
+        // - `auto`: SM120 occupancy & loop-size-aware selection (`tensor_yield::apply_auto`).
         // Behind CUBIT_YIELD_HOLD, in front of the OPEX law.
-        if let Some(ty_mode) = cubit::tensor_yield::mode().map_err(anyhow::Error::msg)? {
+        let preset_auto_ty = std::env::var("CUBIT_TENSOR_YIELD").is_err()
+            && flag_rule.is_none()
+            && cubit::scheduling_pass::yield_hold().is_none()
+            && cubit::scheduling_pass::sm120_preset_active(Some(table));
+        let eff_ty_mode = match cubit::tensor_yield::mode().map_err(anyhow::Error::msg)? {
+            Some(m) => Some(m),
+            None if preset_auto_ty => Some(cubit::tensor_yield::Mode::Auto),
+            None => None,
+        };
+        if let Some(ty_mode) = eff_ty_mode {
             if !fully_frozen {
                 // the place of an exception to the clause: the words that keep their flag as it stands
                 let keep: Vec<bool> = Vec::new();
@@ -6029,6 +6053,18 @@ fn cmd_asm_directive_format(
                                 "  {}: tensor yield (hmma): {} tensor word(s) take Y=1, {} ALU word(s) clear Y=0",
                                 def.name, t_set, a_clr
                             );
+                        }
+                    }
+                    cubit::tensor_yield::Mode::Auto => {
+                        let (sel, set, clr) = cubit::tensor_yield::apply_auto(&mut insns_with_ctrl, &keep);
+                        match sel {
+                            Some(cubit::tensor_yield::Mode::Holds) if set > 0 => {
+                                println!("  {}: tensor yield (auto->holds): {} hold(s) of the tensor loops take the yield flag (stall 3 ..= 11)", def.name, set);
+                            }
+                            Some(cubit::tensor_yield::Mode::Hmma) if set > 0 || clr > 0 => {
+                                println!("  {}: tensor yield (auto->hmma): {} tensor word(s) take Y=1, {} ALU word(s) clear Y=0", def.name, set, clr);
+                            }
+                            _ => {}
                         }
                     }
                 }
