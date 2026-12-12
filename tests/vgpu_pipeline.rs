@@ -8,7 +8,8 @@ use cubit::sass_file::parse_sass_file_str_strict;
 use cubit::table::IsaTable;
 use cubit::vgpu_pipeline::{
     assemble_and_legalize, check_strict_roundtrip, decode_cubin_kernels,
-    decode_cubin_kernels_with_config, liveness_sm103a, natural_loops_cfg, patch_cubin_text,
+    decode_cubin_kernels_only_with_index, decode_cubin_kernels_with_config,
+    decode_cubin_kernels_with_index, liveness_sm103a, natural_loops_cfg, patch_cubin_text,
     PipelineConfig, SfiError, TextPatchSpec, SFI_REJECTED_UNSUPPORTED_OP,
 };
 use object::read::elf::{ElfFile, FileHeader, ProgramHeader as _, SectionHeader as _};
@@ -1414,4 +1415,87 @@ fn audit_bug8_eiattr_strict_parse_and_cfg_nop_bridge_self_loop() {
          BRA L_dead ;\n",
     );
     assert!(natural_loops_cfg(&dead_bridge).is_empty(), "dead NOP+BRA behind EXIT must stay excluded");
+}
+
+#[test]
+fn vgpu_pipeline_decode_only_is_unverified_and_fails_closed() {
+    let table = load_sm103a();
+    let idx = table.decode_index();
+    let cfg = PipelineConfig::sm103a_default();
+
+    const NOP: u128 = 0x000fc000_00000000_00000000_00007918;
+    const EXIT: u128 = 0x000fea00_03800000_00000000_0000794d;
+    const IMNMX_BUG059: u128 = 0x020fec00_03800200_0003ffff_dada7817;
+
+    let build = |name: &str, words: &[u128]| -> Vec<u8> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build_cubin_for_arch(
+            &[KernelEntry {
+                name: name.into(),
+                code,
+                meta: KernelMeta {
+                    name: name.into(),
+                    regcount: 16,
+                    exit_offsets: vec![((words.len() - 1) * 16) as u32],
+                    ..Default::default()
+                },
+                mercury_stub: None,
+                opcodes: None,
+            }],
+            table.ef_flags,
+        )
+        .unwrap()
+    };
+
+    // (a) Valid cubin decoded with decode_cubin_kernels_only_with_index:
+    // roundtrip_verified MUST be false, strict_exact_words MUST be 0,
+    // and enforce_fail_closed(&cfg) MUST reject with RejectedUnsupportedOp.
+    let valid_cubin = build("decode_only_valid", &[NOP, EXIT]);
+    let dec_only = decode_cubin_kernels_only_with_index(&valid_cubin, &table, &idx)
+        .expect("decode_cubin_kernels_only_with_index");
+    assert_eq!(dec_only.len(), 1);
+    let k_only = &dec_only[0];
+    assert!(!k_only.roundtrip_verified);
+    assert_eq!(k_only.strict_exact_words, 0);
+    assert_eq!(k_only.total_words, 8);
+    assert!(k_only.raw_words.is_empty());
+
+    let err = k_only
+        .enforce_fail_closed(&cfg)
+        .expect_err("decode-only kernel must fail closed under fail_closed_on_raw=true");
+    assert!(
+        matches!(err, SfiError::RejectedUnsupportedOp { ref reason, .. } if reason.contains("round-trip verification was skipped")),
+        "expected RejectedUnsupportedOp mentioning skipped round-trip verification, got {err:?}"
+    );
+    assert!(err.to_string().contains(SFI_REJECTED_UNSUPPORTED_OP));
+
+    // When fail_closed_on_raw == false, enforce_fail_closed is a no-op.
+    let mut cfg_open = cfg.clone();
+    cfg_open.fail_closed_on_raw = false;
+    assert!(k_only.enforce_fail_closed(&cfg_open).is_ok());
+
+    // Explicit round-trip verification via decode_cubin_kernels_with_index sets roundtrip_verified=true
+    // and populates strict_exact_words so enforce_fail_closed passes.
+    let dec_rt = decode_cubin_kernels_with_index(&valid_cubin, &table, &idx)
+        .expect("decode_cubin_kernels_with_index");
+    assert!(dec_rt[0].roundtrip_verified);
+    assert_eq!(dec_rt[0].strict_exact_words, dec_rt[0].total_words);
+    assert!(dec_rt[0].enforce_fail_closed(&cfg).is_ok());
+    assert!(check_strict_roundtrip(k_only, &table).passed);
+
+    // (b) Silicon-illegal BUG-059 IMNMX decoded with decode_cubin_kernels_only_with_index
+    // MUST NOT bypass enforce_fail_closed!
+    let imnmx_cubin = build("decode_only_imnmx", &[IMNMX_BUG059, EXIT]);
+    let imnmx_only = decode_cubin_kernels_only_with_index(&imnmx_cubin, &table, &idx)
+        .expect("decode-only IMNMX");
+    assert!(!imnmx_only[0].roundtrip_verified);
+    assert_eq!(imnmx_only[0].strict_exact_words, 0);
+    let err_imnmx = imnmx_only[0]
+        .enforce_fail_closed(&cfg)
+        .expect_err("decode-only BUG-059 IMNMX must fail closed");
+    assert!(
+        matches!(err_imnmx, SfiError::RejectedUnsupportedOp { .. }),
+        "expected RejectedUnsupportedOp for decode-only IMNMX, got {err_imnmx:?}"
+    );
+    assert!(err_imnmx.to_string().contains(SFI_REJECTED_UNSUPPORTED_OP));
 }

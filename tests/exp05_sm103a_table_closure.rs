@@ -258,13 +258,21 @@ fn vgpu_pipeline_index_reuse_and_fail_closed_negative_controls() {
     let valid_cubin = make_cubin(&valid_words);
     let dec_only = decode_cubin_kernels_only_with_index(&valid_cubin, t, &idx).unwrap();
     assert_eq!(dec_only.len(), 1);
-    assert_eq!(dec_only[0].strict_exact_words, valid_words.len());
+    assert!(!dec_only[0].roundtrip_verified);
+    assert_eq!(dec_only[0].strict_exact_words, 0);
+    assert_eq!(dec_only[0].total_words, valid_words.len());
     assert!(dec_only[0].raw_words.is_empty());
+    assert!(matches!(
+        dec_only[0].enforce_fail_closed(&cfg),
+        Err(SfiError::RejectedUnsupportedOp { .. })
+    ));
 
     let dec_rt = decode_cubin_kernels_with_index(&valid_cubin, t, &idx).unwrap();
+    assert!(dec_rt[0].roundtrip_verified);
     assert_eq!(dec_rt[0].strict_exact_words, valid_words.len());
     assert!(dec_rt[0].raw_words.is_empty());
     assert!(dec_rt[0].rsd_words.is_empty());
+    assert!(dec_rt[0].enforce_fail_closed(&cfg).is_ok());
     assert_eq!(
         format_control_code(&dec_only[0].insns[0].ctrl),
         format_control_code(&dec_rt[0].insns[0].ctrl)

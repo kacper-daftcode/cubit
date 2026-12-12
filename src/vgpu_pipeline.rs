@@ -210,20 +210,35 @@ pub struct DecodedKernel {
     pub rsd_words: Vec<(u32, u128)>,
     /// Count of words that decoded cleanly without `__raw__`, `!rsd[...]`, or `?`/`&` glyphs
     /// and re-encoded bit-exact to the original 128-bit word.
+    /// Remains `0` when `roundtrip_verified` is `false`.
     pub strict_exact_words: usize,
     /// Total 128-bit instruction words in this `.text.*` section.
     pub total_words: usize,
+    /// Whether per-word 128-bit re-encode round-trip verification was performed during decode
+    /// (`true` for [`decode_cubin_kernels`] / [`decode_cubin_kernels_with_index`], `false` for
+    /// [`decode_cubin_kernels_only_with_index`]).
+    pub roundtrip_verified: bool,
     /// Detailed records of every non-strict-exact word in this kernel.
     pub non_exact_words: Vec<NonExactWord>,
 }
 
 impl DecodedKernel {
-    /// Enforce the fail-closed gate under `cfg`: rejects any `__raw__` word, `!rsd[...]`
-    /// residue word, or unsupported opcode with `SfiError::RejectedUnsupportedOp`
-    /// (`SFI_REJECTED_UNSUPPORTED_OP`).
+    /// Enforce the fail-closed gate under `cfg`: rejects decode-only kernels where round-trip
+    /// verification was skipped, as well as any `__raw__` word, `!rsd[...]` residue word, or
+    /// unsupported opcode with `SfiError::RejectedUnsupportedOp` (`SFI_REJECTED_UNSUPPORTED_OP`).
     pub fn enforce_fail_closed(&self, cfg: &PipelineConfig) -> Result<(), SfiError> {
         if !cfg.fail_closed_on_raw {
             return Ok(());
+        }
+        if !self.roundtrip_verified {
+            return Err(SfiError::RejectedUnsupportedOp {
+                offset: 0,
+                opcode: "__unverified__".to_string(),
+                reason: format!(
+                    "roundtrip_unverified: round-trip verification was skipped for kernel `{}`; cannot enforce fail-closed errata/!rsd checks without strict re-encode verification",
+                    self.kernel_name
+                ),
+            });
         }
         if let Some(&(offset, word)) = self.raw_words.first() {
             let detail = self
@@ -440,8 +455,10 @@ pub fn decode_cubin_kernels_with_index(
 ///
 /// Decodes every 128-bit word into structured [`Instruction`] IR preserving `ControlCode`,
 /// `hand_sched`, and `__raw__` / forbidden-glyph tracking without running per-word re-encode
-/// verification. Call [`check_strict_roundtrip`] or [`decode_cubin_kernels_with_index`] when
-/// full 128-bit re-encode round-trip proof is required.
+/// verification. Sets `roundtrip_verified = false` and keeps `strict_exact_words = 0`; calling
+/// [`DecodedKernel::enforce_fail_closed`] under `fail_closed_on_raw = true` rejects decode-only
+/// kernels until full 128-bit re-encode proof is run via [`check_strict_roundtrip`] or
+/// [`decode_cubin_kernels_with_index`].
 pub fn decode_cubin_kernels_only_with_index(
     cubin_bytes: &[u8],
     table: &IsaTable,
@@ -571,8 +588,6 @@ fn decode_cubin_kernels_impl(
                             reencoded_hex: None,
                             xor_hex: None,
                         });
-                    } else {
-                        strict_exact_words += 1;
                     }
                     insns.push(insn);
                     continue;
@@ -685,6 +700,7 @@ fn decode_cubin_kernels_impl(
                 rsd_words,
                 strict_exact_words,
                 total_words,
+                roundtrip_verified: verify_roundtrip,
                 non_exact_words,
             });
         }
