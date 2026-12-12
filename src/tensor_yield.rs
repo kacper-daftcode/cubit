@@ -54,13 +54,13 @@ pub enum Mode {
 /// `CUBIT_SYNC_CLASSES=1` is not set (the clause is honoured only with it); `Ok(Some(Mode))` for
 /// `holds`, `hmma`, or `auto`; the message of the refusal for any other value.
 pub fn mode() -> Result<Option<Mode>, String> {
-    match std::env::var("CUBIT_TENSOR_YIELD") {
-        Err(_) => Ok(None),
-        Ok(v) if v.is_empty() || v == "0" => Ok(None),
-        Ok(v) if v == "holds" => Ok(crate::sync_class::enabled().then_some(Mode::Holds)),
-        Ok(v) if v == "hmma" => Ok(crate::sync_class::enabled().then_some(Mode::Hmma)),
-        Ok(v) if v == "auto" => Ok(crate::sync_class::enabled().then_some(Mode::Auto)),
-        Ok(v) => Err(format!(
+    match crate::sched_config::env_var("CUBIT_TENSOR_YIELD") {
+        None => Ok(None),
+        Some(v) if v.is_empty() || v == "0" => Ok(None),
+        Some(v) if v == "holds" => Ok(crate::sync_class::enabled().then_some(Mode::Holds)),
+        Some(v) if v == "hmma" => Ok(crate::sync_class::enabled().then_some(Mode::Hmma)),
+        Some(v) if v == "auto" => Ok(crate::sync_class::enabled().then_some(Mode::Auto)),
+        Some(v) => Err(format!(
             "CUBIT_TENSOR_YIELD={v}: expected `holds`, `hmma`, or `auto` (`holds`: in a tensor loop a datapath word that holds at a stall of 3 ..= 11 takes the yield flag; `hmma`: warp tensor words at stall 1 ..= 11 not preceding a barrier/branch take Y=1 while non-tensor ALU words take Y=0; `auto`: SM120 occupancy & loop-size-aware selection); unset = the flags as the scheduler writes them"
         )),
     }

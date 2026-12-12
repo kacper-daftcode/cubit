@@ -51,11 +51,11 @@ pub(crate) struct DealiasUse {
 /// Validate `CUBIT_SB_DEALIAS` (opt-in): unset / `""` / `"0"` -> `false`, `"1"` -> `true` (when
 /// `CUBIT_WAIT_POLICY=1` is active), anything else -> refusal by name.
 pub fn request() -> Result<bool, String> {
-    match std::env::var("CUBIT_SB_DEALIAS") {
-        Err(_) => Ok(false),
-        Ok(v) if v.is_empty() || v == "0" => Ok(false),
-        Ok(v) if v == "1" => Ok(sp::wait_policy()),
-        Ok(v) => Err(format!(
+    match crate::sched_config::env_var("CUBIT_SB_DEALIAS") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(sp::wait_policy()),
+        Some(v) => Err(format!(
             "CUBIT_SB_DEALIAS={v}: expected `1` or `0` (`1`: latency-class overflow guard, 2-pass multi-class P0-4e de-aliaser, and LDG-burst consistent :R anchor under CUBIT_WAIT_POLICY=1); unset = off"
         )),
     }
@@ -64,11 +64,11 @@ pub fn request() -> Result<bool, String> {
 /// Validate `CUBIT_SB_SM120` (opt-in): unset / `""` / `"0"` -> `false`, `"v5"` or `"1"` -> `true`
 /// (when `CUBIT_WAIT_POLICY=1` is active), anything else -> refusal by name.
 pub fn sm120_color_request() -> Result<bool, String> {
-    match std::env::var("CUBIT_SB_SM120") {
-        Err(_) => Ok(false),
-        Ok(v) if v.is_empty() || v == "0" => Ok(false),
-        Ok(v) if v == "v5" || v == "1" => Ok(sp::wait_policy()),
-        Ok(v) => Err(format!(
+    match crate::sched_config::env_var("CUBIT_SB_SM120") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "v5" || v == "1" => Ok(sp::wait_policy()),
+        Some(v) => Err(format!(
             "CUBIT_SB_SM120={v}: expected `v5`, `1`, or `0` (`v5`: SM120 latency-class priority colourer with CFG-proven prologue-waiter pruning, 1-SB DRAM_W coalescing, 5-way SMEM_W early-RB release, and FIFO LRU rotation under CUBIT_WAIT_POLICY=1); unset = off"
         )),
     }
@@ -78,11 +78,11 @@ pub fn sm120_color_request() -> Result<bool, String> {
 /// `true` (active only on `sm_120` together with `CUBIT_SYNC_CLASSES=1` and `CUBIT_WAIT_POLICY=1`),
 /// anything else -> refusal by name.
 pub fn preset_request() -> Result<bool, String> {
-    match std::env::var("CUBIT_SM120_PRESET") {
-        Err(_) => Ok(false),
-        Ok(v) if v.is_empty() || v == "0" => Ok(false),
-        Ok(v) if v == "1" || v == "beat" => Ok(true),
-        Ok(v) => Err(format!(
+    match crate::sched_config::env_var("CUBIT_SM120_PRESET") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "1" || v == "beat" => Ok(true),
+        Some(v) => Err(format!(
             "CUBIT_SM120_PRESET={v}: expected `1`, `beat`, or `0` (`1`: SM120 Beat-Vendor barrier + auto-yield preset on sm_120 when CUBIT_SYNC_CLASSES=1 CUBIT_WAIT_POLICY=1); unset = off"
         )),
     }

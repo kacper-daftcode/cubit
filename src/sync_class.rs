@@ -90,7 +90,7 @@ use crate::ir::{Instruction, Operand};
 
 /// `CUBIT_SYNC_CLASSES=1`.
 pub fn enabled() -> bool {
-    std::env::var("CUBIT_SYNC_CLASSES").ok().as_deref() == Some("1")
+    crate::sched_config::env_var("CUBIT_SYNC_CLASSES").as_deref() == Some("1")
 }
 
 /// Ordering tokens: pseudo-registers of the barrier allocator (never a real register key —
@@ -605,7 +605,7 @@ pub const TRANSFER_STALL: u8 = 5;
 /// Practice, not a law: a wait on every `LDGSTS` (27), `SYNCS.ARRIVE` (4) and re-check (5) of the
 /// served `fc1` gives identical bits on silicon. `CUBIT_SYNC_WAIT_ALL=1` lets them wait.
 pub fn never_waits(insn: &Instruction) -> bool {
-    if std::env::var("CUBIT_SYNC_WAIT_ALL").ok().as_deref() == Some("1") {
+    if crate::sched_config::env_var("CUBIT_SYNC_WAIT_ALL").as_deref() == Some("1") {
         return false;
     }
     if never_executes(insn) {

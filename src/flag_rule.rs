@@ -251,9 +251,9 @@ pub fn parse_value(raw: &str) -> Result<Option<StripKinds>, String> {
 
 /// `CUBIT_FLAG_RULE` as read from the environment: `Ok(None)` when unset, empty or `0`.
 pub fn request() -> Result<Option<StripKinds>, String> {
-    match std::env::var("CUBIT_FLAG_RULE") {
-        Err(_) => Ok(None),
-        Ok(v) => parse_value(&v),
+    match crate::sched_config::env_var("CUBIT_FLAG_RULE") {
+        None => Ok(None),
+        Some(v) => parse_value(&v),
     }
 }
 

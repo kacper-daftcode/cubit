@@ -75,7 +75,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 
 /// `CUBIT_VERIFY_FLOW=1`.
 pub fn enabled() -> bool {
-    std::env::var("CUBIT_VERIFY_FLOW").ok().as_deref() == Some("1")
+    crate::sched_config::env_var("CUBIT_VERIFY_FLOW").as_deref() == Some("1")
 }
 
 /// One finding of the view.

@@ -107,12 +107,12 @@ impl Drained {
 /// `head` and `paths`; the message of the refusal for anything else.
 pub fn request() -> Result<Option<Drained>, String> {
     let on = |v: Drained| Ok(sp::wait_policy().then_some(v));
-    match std::env::var("CUBIT_WAIT_DRAINED") {
-        Err(_) => Ok(None),
-        Ok(v) if v.is_empty() || v == "0" => Ok(None),
-        Ok(v) if v == "head" => on(Drained::Head),
-        Ok(v) if v == "paths" => on(Drained::Paths),
-        Ok(v) => Err(format!(
+    match crate::sched_config::env_var("CUBIT_WAIT_DRAINED") {
+        None => Ok(None),
+        Some(v) if v.is_empty() || v == "0" => Ok(None),
+        Some(v) if v == "head" => on(Drained::Head),
+        Some(v) if v == "paths" => on(Drained::Paths),
+        Some(v) => Err(format!(
             "CUBIT_WAIT_DRAINED={v}: the values are `head` (no wait for a barrier of the round before behind the first wait of its own round) and `paths` (a wait on the first word of every path that needs it); unset = every wait as the allocator writes it"
         )),
     }

@@ -176,7 +176,7 @@ impl His {
 
 /// `CUBIT_CELL_ROWS` as written: the path of the file; `None` when unset, empty or `0`.
 pub fn request() -> Option<String> {
-    std::env::var("CUBIT_CELL_ROWS").ok().filter(|v| !v.is_empty() && v != "0")
+    crate::sched_config::env_var("CUBIT_CELL_ROWS").filter(|v| !v.is_empty() && v != "0")
 }
 
 /// A word as a row names it: the opcode with its modifiers and the kinds of its sources -- every operand but
@@ -459,7 +459,7 @@ pub fn load(mut base: DepLatTable, path: &str) -> anyhow::Result<DepLatTable> {
             .or_insert_with(|| base.pair_cells(&r.producer, &r.consumer).into_iter().map(|(role, l, _)| (role, l)).collect());
     }
     let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    let his = match std::env::var("CUBIT_CELL_ROWS_HIS").ok().filter(|v| !v.is_empty() && v != "0") {
+    let his = match crate::sched_config::env_var("CUBIT_CELL_ROWS_HIS").filter(|v| !v.is_empty() && v != "0") {
         Some(p) => Some(His::read(&p)?),
         None => None,
     };

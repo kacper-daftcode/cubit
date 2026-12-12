@@ -45,6 +45,18 @@ info   = cubit.decode(lo, hi, addr=0)            # key, mod_group, fields ...
 code, n = cubit.asm("    EXIT ;\n", addr=0)      # raw bytes, instruction count
 insns  = cubit.decode_kernel("kernel.cubin", "my_kernel")
 cubit.select_table("sm103a")                     # switch architecture table per process
+
+# In-memory v2 pipeline API (GIL-released, thread-safe SchedConfig dicts)
+arch    = cubit.cubin_arch(cubin_bytes)          # "sm_120" | "sm_103a" | "sm_100a" | "sm_121a"
+frozen  = cubit.disassemble_frozen(cubin_bytes)  # {kernel_name: frozen_sass_text}
+rebuilt, meta = cubit.asm_template(
+    sass_text, cubin_bytes,
+    config={"sync_classes": True, "sched2": True, "sched2_lat": "sm120", "sched2_lower": True},
+)
+seed_leg = cubit.legality_report(frozen["my_kernel"], flow=True)
+cand_leg = cubit.legality_report(sass_text, config={"sync_classes": True}, flow=True)
+diff     = cubit.legality_diff(seed_leg[0], cand_leg[0])  # diff["ok"] == True iff 0 new/tighter hazards
+cfg      = cubit.cfg_analyze(frozen["my_kernel"])         # basic blocks + natural loops
 ```
 
 See [`docs/PYTHON_API_ARCH_SELECT.md`](docs/PYTHON_API_ARCH_SELECT.md).
@@ -195,6 +207,7 @@ docs/              Detailed engineering documentation (indexed below)
 ## Related Projects
 
 - **[blackwell-isa](https://github.com/kacper-daftcode/blackwell-isa)** — Machine-readable Blackwell ISA databases and online HTML references vendored by `cubit`.
+- **[sasskit](https://github.com/kacper-daftcode/sasskit)** — Post-compilation Blackwell SASS auditor, deterministic rewriter, certified tuner, and `.nvlop` factory built on `cubit`'s PyO3 v2 API.
 - **[blackwellsmatter.com](https://blackwellsmatter.com)** — Blackwell bare-metal engineering deep-dives and benchmarks powered by `cubit`.
 
 ## License

@@ -2271,7 +2271,7 @@ impl Tier2CostHints {
 /// fails closed.
 pub fn tier2_request() -> Result<bool> {
     let parse = |name: &str| -> Result<bool> {
-        match std::env::var(name).ok().as_deref() {
+        match crate::sched_config::env_var(name).as_deref() {
             None | Some("") | Some("0") => Ok(false),
             Some("1") => Ok(true),
             Some(v) => bail!("{name}: expected 1 or 0, got `{v}`"),

@@ -91,7 +91,7 @@ pub(crate) fn meet(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
 /// below the copy group's, `t` a scoreboard of the loads at the tops, `=` its own).
 pub(crate) fn moves(uses: &[UseView], topped: &[usize], guarded: &[usize], waits: &[u8], lowest: u8) -> Vec<(usize, u8)> {
     const NB: usize = sp::NUM_BARRIERS;
-    let dump = std::env::var("CUBIT_DUMP_USES").is_ok();
+    let dump = crate::sched_config::env_var("CUBIT_DUMP_USES").is_some();
     let mut colour: Vec<u8> = uses.iter().map(|x| x.colour).collect();
     // (the scoreboards of the loads that wait at the tops of their loops: no use moves onto one)
     let loads: Vec<u8> = topped.iter().map(|&t| uses[t].colour).filter(|&b| (b as usize) < NB).collect();
@@ -170,7 +170,7 @@ pub(crate) fn moves(uses: &[UseView], topped: &[usize], guarded: &[usize], waits
 /// scoreboard. `CUBIT_DUMP_USES` prints one `KEPT` line each.
 pub(crate) fn kept(uses: &[UseView], old: &[u8], ordered: &[bool]) -> Vec<(usize, u8, usize)> {
     const NB: usize = sp::NUM_BARRIERS;
-    let dump = std::env::var("CUBIT_DUMP_USES").is_ok();
+    let dump = crate::sched_config::env_var("CUBIT_DUMP_USES").is_some();
     let mut out: Vec<(usize, u8, usize)> = Vec::new();
     for (u, me) in uses.iter().enumerate() {
         let (a, b) = (old[u], me.colour);

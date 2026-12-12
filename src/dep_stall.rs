@@ -461,11 +461,47 @@ impl DepLatTable {
     /// Validate `CUBIT_DEP_UNIFORM_FORMS` (opt-in): unset / `""` / `"0"` -> `false`, `"1"` ->
     /// `true`; any other value is refused.
     pub fn uniform_forms_request() -> anyhow::Result<bool> {
-        match std::env::var("CUBIT_DEP_UNIFORM_FORMS").ok().as_deref() {
+        match crate::sched_config::env_var("CUBIT_DEP_UNIFORM_FORMS").as_deref() {
             None | Some("") | Some("0") => Ok(false),
             Some("1") => Ok(true),
             Some(v) => anyhow::bail!("CUBIT_DEP_UNIFORM_FORMS: expected 1 or 0, got `{v}`"),
         }
+    }
+
+    /// Load a dependency-latency table by canonical spec (`"sm120"`, `"sm103a"`,
+    /// `"sm120-silicon"`, or a JSON file path) and verify architecture match against `target_sm`.
+    pub fn from_spec(spec: &str, target_sm: u32) -> anyhow::Result<Self> {
+        let mut t = if spec == "sm120" {
+            Self::from_json(SM120_TABLE)?
+        } else if spec == "sm103a" {
+            Self::from_json(SM103A_TABLE)?
+        } else if spec == crate::dep_edition::SM120_SILICON_NAME {
+            crate::dep_edition::load_bundled()?
+        } else {
+            let text = std::fs::read_to_string(spec)
+                .map_err(|e| anyhow::anyhow!("dep_table: cannot read {spec}: {e}"))?;
+            Self::from_json(&text)?
+        };
+        if target_sm != 0 && !t.arch_matches(target_sm) {
+            anyhow::bail!(
+                "dep_table: the dependency-latency table is for {} but the ISA table is SM{target_sm} -- latencies are measured per architecture",
+                t.arch
+            );
+        }
+        t.uniform_forms |= Self::uniform_forms_request()?;
+        Ok(t)
+    }
+
+    /// Auto-resolve the bundled dependency-latency table for a target SM architecture
+    /// (`103 | 100` -> `sm_103a`, otherwise `sm_120`), applying `CUBIT_DEP_UNIFORM_FORMS`.
+    pub fn default_for_sm(target_sm: u32) -> anyhow::Result<Self> {
+        let mut t = if matches!(target_sm, 100 | 103) {
+            Self::from_json(SM103A_TABLE)?
+        } else {
+            Self::from_json(SM120_TABLE)?
+        };
+        t.uniform_forms |= Self::uniform_forms_request()?;
+        Ok(t)
     }
 
     /// `CUBIT_SCHED2_LAT`: unset / empty / `0` = off; `sm120` = the bundled sm_120 table;
@@ -473,8 +509,8 @@ impl DepLatTable {
     /// table under its 'silicon' edition (`dep_edition`: opt-in by this name only); anything else =
     /// the path of a table file. `CUBIT_SCHED2_MARGIN` adds to every latency.
     pub fn from_env() -> anyhow::Result<Option<Self>> {
-        let v = match std::env::var("CUBIT_SCHED2_LAT") {
-            Ok(v) if !v.is_empty() && v != "0" => v,
+        let v = match crate::sched_config::env_var("CUBIT_SCHED2_LAT") {
+            Some(v) if !v.is_empty() && v != "0" => v,
             _ => return Ok(None),
         };
         let mut t = if v == "sm120" || v == "1" {
@@ -488,7 +524,9 @@ impl DepLatTable {
                 .map_err(|e| anyhow::anyhow!("CUBIT_SCHED2_LAT: cannot read {v}: {e}"))?;
             Self::from_json(&text)?
         };
-        t.margin = std::env::var("CUBIT_SCHED2_MARGIN").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        t.margin = crate::sched_config::env_var("CUBIT_SCHED2_MARGIN")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         t.uniform_forms = Self::uniform_forms_request()?;
         Ok(Some(t))
     }
@@ -502,8 +540,8 @@ impl DepLatTable {
     /// architecture.
     pub fn for_checks(scheduler: Option<&Self>, target_sm: u32) -> anyhow::Result<Self> {
         let uf = Self::uniform_forms_request()?;
-        let mut t = match std::env::var("CUBIT_DEP_TABLE") {
-            Ok(v) if !v.is_empty() && v != "0" => {
+        let mut t = match crate::sched_config::env_var("CUBIT_DEP_TABLE") {
+            Some(v) if !v.is_empty() && v != "0" => {
                 let t = if v == "sm120" {
                     Self::from_json(SM120_TABLE)?
                 } else if v == "sm103a" {
@@ -1750,7 +1788,7 @@ fn room(insn: &Instruction) -> u8 {
 /// Raise the stalls in front of consumer `c` on the linear path so that the distance from
 /// Optional `CUBIT_BSYNC_SETTLE=<n>` override for `BSYNC` register settle distance.
 fn bsync_settle_override() -> Option<u8> {
-    std::env::var("CUBIT_BSYNC_SETTLE").ok().and_then(|v| v.parse::<u8>().ok())
+    crate::sched_config::env_var("CUBIT_BSYNC_SETTLE").and_then(|v| v.parse::<u8>().ok())
 }
 
 fn is_half_ipc_sm103a(op: &str) -> bool {
@@ -1986,7 +2024,9 @@ pub fn blind_spots(insns: &[Instruction]) -> Vec<(usize, &'static str)> {
 /// pads and the MMA discipline that `cubit asm` builds around it. Returns `None` when
 /// `CUBIT_SCHED2` is off (the default path is untouched).
 pub fn apply_library_path(insns: &mut [Instruction]) -> Option<Report> {
-    if std::env::var("CUBIT_SCHED2").is_err() || std::env::var("CUBIT_SCHED2_NOARM").is_ok() {
+    if crate::sched_config::env_var("CUBIT_SCHED2").is_none()
+        || crate::sched_config::env_var("CUBIT_SCHED2_NOARM").is_some()
+    {
         return None;
     }
     Some(apply(insns, &DepLatTable::barriers_only(2)))

@@ -4,6 +4,12 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-12 (Thread-safe `SchedConfig` & in-memory PyO3 v2 pipeline API)
+
+- **Add explicit thread-local `SchedConfig` (`src/sched_config.rs`), shared in-memory pipeline (`src/pipeline.rs`), `Cfg::analyze()`, `elf::cubin_arch()`, and 7 GIL-released PyO3 v2 API functions (`src/python.rs`)** (`src/sched_config.rs`, `src/pipeline.rs`, `src/cfg_flow.rs`, `src/elf.rs`, `src/encoder.rs`, `src/main.rs`, `src/python.rs`, `tests/test_python_v2_api.py`):
+  1. **`SchedConfig` (`src/sched_config.rs`):** typed struct covering all 38 opt-in `CUBIT_*` scheduler, barrier, yield, and verifier knobs with `#[serde(deny_unknown_fields)]`, `from_env()`, fail-closed `from_json_value()`, and nestable thread-local `with_config()` / `env_var()` scoping so concurrent Python/Rust threads can evaluate distinct scheduling configs with zero env races while preserving 100 % byte-for-byte CLI invariance when unset.
+  2. **In-memory PyO3 v2 API (`src/python.rs`, `src/pipeline.rs`):** adds `cubin_arch`, `disassemble_frozen`, `asm_template`, `asm_standalone`, `legality_report`, `legality_diff`, and `cfg_analyze` (dominator/backedge natural loops + basic blocks), sharing one Rust implementation with `src/main.rs` and releasing the Python GIL across assembly, disassembly, and verification.
+
 ## Unreleased — 2026-12-09 (`.F32x2` pair-width & immutable-`R1` `rb_early` soundness fixes + `sm_103a` Gap A/B/C barrier & FIFO allocation, A107)
 
 - **Fix `.F32x2` 64-bit pair width and immutable-register `rb_early` phantom barriers, and implement `sm_103a` Mode A Gap A/B/C barrier & FIFO allocation improvements with 100 % SM120 baseline invariance** (`src/sync_class.rs`, `src/dep_stall.rs`, `src/cfg_flow.rs`, `src/scheduling_pass.rs`, `tests/sm103a_cr14_headroom_soundness.rs`, `tests/sm103a_cr12_perf_p04e_and_phase1_zero_raw.rs`, `docs/KNOWN_ISSUES.md` A107):

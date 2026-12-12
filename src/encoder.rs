@@ -4552,7 +4552,29 @@ enum FitLintMode {
     Allow,
 }
 
+thread_local! {
+    static FIT_LINT_PROBE_ALLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run an internal disassembler fidelity probe (`!rsd[...]` generation) under
+/// `FitLintMode::Allow` on the current thread without mutating global env vars
+/// or poisoning the cached process-wide fit-lint policy.
+pub(crate) fn with_fit_lint_probe_allow<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FIT_LINT_PROBE_ALLOW.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FIT_LINT_PROBE_ALLOW.with(|c| c.replace(true));
+    let _guard = Reset(prev);
+    f()
+}
+
 fn fit_lint_mode() -> FitLintMode {
+    if FIT_LINT_PROBE_ALLOW.with(|c| c.get()) {
+        return FitLintMode::Allow;
+    }
     use std::sync::OnceLock;
     static MODE: OnceLock<FitLintMode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("CUBIT_FIT_LINT").as_deref() {
