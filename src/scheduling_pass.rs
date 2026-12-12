@@ -26,6 +26,53 @@ use crate::table::IsaTable;
 /// latencies itself, as under plain `CUBIT_SCHED2`.
 pub static DEP_LEGALISER_FOLLOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Explicit, thread-safe configuration for [`schedule_with_config`] and
+/// [`reallocate_barriers_with_config`]. Avoids reading process-global
+/// environment variables or `DEP_LEGALISER_FOLLOWS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleConfig {
+    pub sched2: bool,
+    pub dep_lat: bool,
+    pub sync_classes: bool,
+    pub mem_war_stall: bool,
+    pub mem_table: bool,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            sched2: true,
+            dep_lat: true,
+            sync_classes: true,
+            mem_war_stall: true,
+            mem_table: false,
+        }
+    }
+}
+
+thread_local! {
+    static SCHED_CONFIG_OVERRIDE: std::cell::Cell<Option<ScheduleConfig>> = const { std::cell::Cell::new(None) };
+}
+
+fn sched_config_override() -> Option<ScheduleConfig> {
+    SCHED_CONFIG_OVERRIDE.with(|c| c.get())
+}
+
+/// Run `f` with a thread-local [`ScheduleConfig`] override (also applying
+/// [`crate::sync_class::with_sync_classes`]), without touching any
+/// process-global environment variables or atomics.
+pub fn with_schedule_config<R>(cfg: ScheduleConfig, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<ScheduleConfig>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SCHED_CONFIG_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SCHED_CONFIG_OVERRIDE.with(|c| c.replace(Some(cfg)));
+    let _guard = Guard(prev);
+    crate::sync_class::with_sync_classes(cfg.sync_classes, f)
+}
+
 /// `CUBIT_SCHED2_MEMSTALL=table` (opt-in; `cubit asm` with `CUBIT_SCHED2=1` and a table in
 /// `CUBIT_SCHED2_LAT`): the stall behind a memory word is the dependency table's.
 ///
@@ -70,6 +117,9 @@ pub static DEP_LEGALISER_FOLLOWS: std::sync::atomic::AtomicBool = std::sync::ato
 /// `cubit asm` refuses the variable without the table, and any value but `table`
 /// ([`mem_stall_request`]). Unset: nothing changes.
 pub fn mem_stall_from_table() -> bool {
+    if let Some(cfg) = sched_config_override() {
+        return cfg.mem_table && cfg.sched2 && cfg.dep_lat;
+    }
     matches!(mem_stall_request(), Ok(true))
         && std::env::var("CUBIT_SCHED2").is_ok()
         && std::env::var("CUBIT_SCHED2_LAT").is_ok_and(|v| !v.is_empty() && v != "0")
@@ -322,6 +372,9 @@ pub(crate) fn mma_src_gprs(insn: &Instruction) -> Vec<u8> {
 /// NEEDS 38 switch: the MMA-source read-barrier rule is on unless `CUBIT_MMA_SRC_RB=0`
 /// (or [`wait_policy`], which contains that switch).
 pub fn mma_src_rb_enabled() -> bool {
+    if sched_config_override().is_some() {
+        return true;
+    }
     std::env::var("CUBIT_MMA_SRC_RB").ok().as_deref() != Some("0") && !wait_policy()
 }
 
@@ -365,6 +418,9 @@ pub fn mma_src_rb_enabled() -> bool {
 ///   guard. It waits both barriers ([`crate::cfg_flow::Cfg::stacked_guarded_readers`]); the wait
 ///   is added behind the colouring.
 pub fn wait_policy() -> bool {
+    if sched_config_override().is_some() {
+        return false;
+    }
     std::env::var("CUBIT_WAIT_POLICY").ok().as_deref() == Some("1") && crate::sync_class::enabled()
 }
 
@@ -415,6 +471,9 @@ pub fn wait_policy() -> bool {
 /// `LDS.U16`, the second and third clause, the two sentences of the sharing as this kernel has
 /// them -- are the vendor's practice, not a measurement. The switch is for exploration.
 pub fn load_cover() -> bool {
+    if sched_config_override().is_some() {
+        return false;
+    }
     std::env::var("CUBIT_LOAD_COVER").ok().as_deref() == Some("1") && wait_policy()
 }
 
@@ -452,6 +511,9 @@ pub fn load_cover() -> bool {
 /// write barrier is last-only") says the opposite for global loads of different address streams.
 /// A build under the switch is a candidate only after its own text is read on both card models.
 pub fn load_top() -> bool {
+    if sched_config_override().is_some() {
+        return false;
+    }
     std::env::var("CUBIT_LOAD_TOP").ok().as_deref() == Some("1") && wait_policy() && !unswitched()
 }
 
@@ -483,6 +545,9 @@ pub fn load_top() -> bool {
 /// use joins another use in flight or takes the scoreboard of a load that waits at a top, and
 /// nothing moves for a use the author numbered or one with a setter under a guard.
 pub fn sb_apart() -> bool {
+    if sched_config_override().is_some() {
+        return false;
+    }
     std::env::var("CUBIT_SB_APART").ok().as_deref() == Some("1") && wait_policy() && !unswitched()
 }
 
@@ -529,6 +594,9 @@ pub enum SbNearMode {
 /// Validate `CUBIT_SB_NEAR` (opt-in): unset / `""` / `"0"` -> `None`, `"1"` -> `CopyLoops`,
 /// `"all"` -> `AllLoops`; any other value is refused.
 pub fn sb_near_request() -> Result<Option<SbNearMode>, String> {
+    if sched_config_override().is_some() {
+        return Ok(None);
+    }
     match std::env::var("CUBIT_SB_NEAR").ok().as_deref() {
         None | Some("") | Some("0") => Ok(None),
         Some("1") => Ok(Some(SbNearMode::CopyLoops)),
@@ -654,6 +722,9 @@ pub(crate) fn batch_form(insn: &Instruction) -> bool {
 
 /// `CUBIT_SB_SHARE=1`, or [`wait_policy`], which contains it.
 fn sb_share_enabled() -> bool {
+    if sched_config_override().is_some() {
+        return false;
+    }
     std::env::var("CUBIT_SB_SHARE").ok().as_deref() == Some("1") || wait_policy()
 }
 
@@ -694,6 +765,9 @@ fn sb_share_enabled() -> bool {
 /// `CUBIT_DUMP_COLOUR=1` prints the colouring use by use (`COL` lines on stderr: the scoreboards busy over the use's
 /// flight, ` over` = none was free, ` const[<batch>]` = a load of a batch taken apart, ` joined[..]` = it went back).
 pub fn const_alone() -> bool {
+    if sched_config_override().is_some() {
+        return false;
+    }
     std::env::var("CUBIT_CONST_ALONE").ok().as_deref() == Some("1")
 }
 
@@ -763,6 +837,9 @@ impl SbKind {
 /// `CUBIT_WAIT_POLICY=1` is not honoured; the value for `narrow` and `wide`; the message of the
 /// refusal for anything else.
 pub fn sb_kind_request() -> Result<Option<SbKind>, String> {
+    if sched_config_override().is_some() {
+        return Ok(None);
+    }
     let on = |v: SbKind| Ok(wait_policy().then_some(v));
     match std::env::var("CUBIT_SB_KIND") {
         Err(_) => Ok(None),
@@ -874,6 +951,9 @@ impl KindOcc {
 /// reader makes the next reader wait too (V's `sparse_mla_prefill_v41`: 2 extra waits since BUG-485;
 /// the production MoE set: see `T/REPORT.md` part 11). An A/B switch for the owner's decision.
 pub fn guarded_reader_settles() -> bool {
+    if sched_config_override().is_some() {
+        return false;
+    }
     std::env::var("CUBIT_GUARDED_READER_SETTLES").ok().as_deref() == Some("1") || wait_policy()
 }
 
@@ -904,6 +984,9 @@ pub(crate) fn store_addr_gprs(insn: &Instruction) -> Vec<u8> {
 /// pair. `CUBIT_WAW_WAIT=1` turns the pass on there too, `CUBIT_WAW_WAIT=0` off under the
 /// switch (the allocator as it was until 2026-11-11, for an A/B measurement).
 pub fn waw_wait_enabled() -> bool {
+    if let Some(cfg) = sched_config_override() {
+        return cfg.sync_classes;
+    }
     match std::env::var("CUBIT_WAW_WAIT").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
@@ -1458,8 +1541,12 @@ fn sched2_raw_deficit(insns: &[Instruction], st: &SchedulerState, cons: usize, r
     // STALE fragment → wrong result (and a racing address → OOB). The C accumulator read
     // is loop-carried (far → deficit 0), so a flat floor on all MMA reads is safe.
     let cons_is_mma = is_warp_mma(insns[cons].opcode.as_str());
-    let mma_in_lat = std::env::var("CUBIT_MMA_INPUT_LAT").ok()
-        .and_then(|s| s.parse().ok()).unwrap_or(7usize);
+    let mma_in_lat = if sched_config_override().is_some() {
+        7usize
+    } else {
+        std::env::var("CUBIT_MMA_INPUT_LAT").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(7usize)
+    };
     let mut need: usize = 0;
     for (is_u, reg) in src_regs(&insns[cons]) {
         if reg >= PRED_KEY {
@@ -1505,6 +1592,9 @@ fn sched2_next_insn_depends(insns: &[Instruction], i: usize) -> bool {
 /// explicit `CUBIT_MMA_PTXAS=1` enables it; explicit `CUBIT_MMA_PTXAS=0` disables it;
 /// otherwise `CUBIT_SYNC_CLASSES=1` enables it by default on SM120 only.
 pub fn mma_ptxas_enabled(table: Option<&IsaTable>) -> bool {
+    if let Some(cfg) = sched_config_override() {
+        return cfg.sync_classes && table.is_some_and(|t| t.target_sm() == 120);
+    }
     match std::env::var("CUBIT_MMA_PTXAS").ok().as_deref() {
         Some("1") => true,
         Some("0") => false,
@@ -1553,8 +1643,12 @@ fn sched2_branch_stall(insns: &[Instruction], i: usize, mma_ptxas: bool) -> Opti
             // the MMA -> consumer distances around the back-edge are the legaliser's (`dep_stall`),
             // so the branch keeps the plain settle stall.
             let dflt: u8 = if mma_ptxas { 5 } else { 11 };
-            let v: u8 = std::env::var("CUBIT_MMA_BACKEDGE").ok()
-                .and_then(|s| s.parse().ok()).unwrap_or(dflt);
+            let v: u8 = if sched_config_override().is_some() {
+                dflt
+            } else {
+                std::env::var("CUBIT_MMA_BACKEDGE").ok()
+                    .and_then(|s| s.parse().ok()).unwrap_or(dflt)
+            };
             return Some(v);
         }
         if dmma { return Some(8); }
@@ -1701,7 +1795,40 @@ struct SchedulerState {
 }
 
 impl SchedulerState {
+    fn from_config(cfg: ScheduleConfig) -> Self {
+        Self {
+            gpr_defs: std::array::from_fn(|_| None),
+            ureg_defs: std::array::from_fn(|_| None),
+            pred_defs: std::array::from_fn(|_| None),
+            barrier_age: [0; NUM_BARRIERS],
+            barrier_pending: 0,
+            next_barrier: 0,
+            clock: 0,
+            pending_drain: 0,
+            current_load_barrier: None,
+            current_batch_count: 0,
+            current_batch_kind: 0,
+            sched2: cfg.sched2,
+            stage3: cfg.sched2,
+            yield_lut: false,
+            no_yield: false,
+            yield_loads: false,
+            dep_lat: cfg.sched2 && cfg.dep_lat,
+            mem_war_stall: cfg.mem_war_stall && !(cfg.mem_table && cfg.sched2 && cfg.dep_lat),
+            mem_table: cfg.mem_table && cfg.sched2 && cfg.dep_lat,
+            recycle_drain: 8,
+            deficit_margin: 1,
+            strategy: BarrierAlloc::Lru,
+            reserve_rb: false,
+            reserve_war_rb: false,
+            rb_reserve_mask: 0,
+        }
+    }
+
     fn new() -> Self {
+        if let Some(cfg) = sched_config_override() {
+            return Self::from_config(cfg);
+        }
         Self {
             gpr_defs: std::array::from_fn(|_| None),
             ureg_defs: std::array::from_fn(|_| None),
@@ -2450,7 +2577,14 @@ fn compute_addr_feeding(insns: &[Instruction]) -> Vec<bool> {
 /// - IADD3+RZ: neither wait_mask nor write_bar are assigned
 ///
 /// Skips instructions that have user-specified control codes.
+/// Thread-safe entry point to [`schedule`] using an explicit [`ScheduleConfig`]
+/// instead of reading process-global environment variables or `DEP_LEGALISER_FOLLOWS`.
+pub fn schedule_with_config(insns: &mut [Instruction], table: Option<&IsaTable>, cfg: &ScheduleConfig) {
+    with_schedule_config(*cfg, || schedule(insns, table));
+}
+
 pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
+    let explicit_cfg = sched_config_override().is_some();
     let mut st = SchedulerState::new();
     DRAIN_WORDS.with(|d| d.borrow_mut().clear());
     // The pass also accepts explicit controls supplied directly through IR,
@@ -2464,7 +2598,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
     // batches (one barrier each) so a gather pointer never reads a stale address at high
     // occupancy. Disable-able via CUBIT_SCHED2_ADDRBATCH=1 for A/B.
     let addr_feeding: Vec<bool> = if st.sched2
-        && std::env::var("CUBIT_SCHED2_ADDRBATCH").ok().as_deref() != Some("1") {
+        && (explicit_cfg || std::env::var("CUBIT_SCHED2_ADDRBATCH").ok().as_deref() != Some("1")) {
         compute_addr_feeding(insns)
     } else {
         vec![false; insns.len()]
@@ -2494,7 +2628,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // global reservation (main.rs uses barrier 0, shared with loads — the drain
             // over-waits, which is safe). Reservation is opt-in for experiments only.
             let _ = store_reads_acc;
-            st.reserve_war_rb = std::env::var("CUBIT_WAR_RESERVE").ok().as_deref() == Some("1");
+            st.reserve_war_rb = !explicit_cfg && std::env::var("CUBIT_WAR_RESERVE").ok().as_deref() == Some("1");
         }
     }
 
@@ -2507,7 +2641,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
     // onto the full 6-barrier pool (ptxas discipline) via the liveness-aware assignment in
     // `assign_war_read_barriers`, so loads may use all 6 — reserving 2 here would starve the
     // PV-loop top (5 loads: 4×LDS.128 + LDC) and force a premature recycle → OOB at 2 CTAs/SM.
-    let load_war_rb_enabled = std::env::var("CUBIT_LOAD_WAR_RB").ok().as_deref() != Some("0");
+    let load_war_rb_enabled = explicit_cfg || std::env::var("CUBIT_LOAD_WAR_RB").ok().as_deref() != Some("0");
     if load_war_rb_enabled && !st.sched2 && detect_load_war(insns) {
         st.rb_reserve_mask |= 0b11; // barriers 0 and 1
     }
@@ -2755,7 +2889,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             if (!st.stage3 || st.mem_war_stall)
                 && !crate::sync_class::enabled()
                 && load_result_loop_carried(insns, i)
-                && std::env::var("CUBIT_FIX_LOAD").as_deref() != Ok("0") {
+                && (explicit_cfg || std::env::var("CUBIT_FIX_LOAD").as_deref() != Ok("0")) {
                 insns[i].ctrl.stall = insns[i].ctrl.stall.max(LOAD_LOOPCARRY_STALL);
             }
         }
@@ -2787,7 +2921,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // NOMEMSTALL to study the pure ptxas-style schedule.
             if (!st.stage3 || st.mem_war_stall)
                 && store_precedes_backedge(insns, i)
-                && std::env::var("CUBIT_FIX_STORE").as_deref() != Ok("0") {
+                && (explicit_cfg || std::env::var("CUBIT_FIX_STORE").as_deref() != Ok("0")) {
                 insns[i].ctrl.stall = insns[i].ctrl.stall.max(STORE_LATCH);
             }
         }
@@ -2860,7 +2994,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // iteration and desynchronises the timing-based cooperative-MMA writeback,
             // corrupting the fused PV result. (Root-caused by stall minimisation vs ptxas.)
             if pred_feeds_branch(insns, i)
-                && std::env::var("CUBIT_FIX_PRED").as_deref() != Ok("0") {
+                && (explicit_cfg || std::env::var("CUBIT_FIX_PRED").as_deref() != Ok("0")) {
                 insns[i].ctrl.stall = LATENCY_PRED_BRANCH;
             }
         }
@@ -2918,7 +3052,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             let kind = load_kind_sched2(op);
             // Experiment knob: CUBIT_SCHED2_NOGBATCH disables batching of global/variable
             // loads (kind 1), giving each its own barrier (A/B for the last-only question).
-            let no_gbatch = kind == 1 && std::env::var("CUBIT_SCHED2_NOGBATCH").is_ok();
+            let no_gbatch = kind == 1 && !explicit_cfg && std::env::var("CUBIT_SCHED2_NOGBATCH").is_ok();
             // Address-feeding loads never join a batch (own barrier — see compute_addr_feeding).
             // Such a load also doesn't anchor a batch the next load could join.
             let solo = addr_feeding[i];
@@ -2976,8 +3110,12 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // barrier among independently-consumed loads; it uses one barrier per in-flight
             // load (max 6) and recycles via drains. Default to that (batch=1). The env knob
             // is retained for experiments only; >1 is UNSAFE on SM120 at multi-CTA occupancy.
-            let max_batch: u8 = std::env::var("CUBIT_MAX_BATCH").ok()
-                .and_then(|s| s.parse().ok()).unwrap_or(1);
+            let max_batch: u8 = if explicit_cfg {
+                1
+            } else {
+                std::env::var("CUBIT_MAX_BATCH").ok()
+                    .and_then(|s| s.parse().ok()).unwrap_or(1)
+            };
             // Recycle drain: Finding 1 — a barrier-drain (wait_mask set) needs a stall for the
             // displaced producer to retire at high occupancy (>1 CTA/SM); without it a recycled
             // wbar slot's previous load isn't retired -> stale read at 2 CTAs/SM. The wait_mask
@@ -2986,8 +3124,12 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // WITHOUT over-stalling single-warp cooperative-MMA kernels — a drain of 12 sits in
             // the pre-MMA load window and desynchronises the timing-based cooperative writeback
             // (corrupts pv_cache: O = half/zero). Tunable for experiments.
-            let recycle_drain: u8 = std::env::var("CUBIT_RECYCLE_DRAIN").ok()
-                .and_then(|s| s.parse().ok()).unwrap_or(8);
+            let recycle_drain: u8 = if explicit_cfg {
+                8
+            } else {
+                std::env::var("CUBIT_RECYCLE_DRAIN").ok()
+                    .and_then(|s| s.parse().ok()).unwrap_or(8)
+            };
             let needs_new = st.current_load_barrier.is_none() || st.current_batch_count >= max_batch;
             let b = if needs_new {
                 let b = st.alloc_barrier();
@@ -4084,6 +4226,9 @@ type Known = [i8; 7];
 /// predicate knowledge, 2 = no RAW-waiter stop, 4 = loop-carried overwriter always,
 /// 8 = loop-carried consumer scan always.
 fn bug478_legacy(bit: u8) -> bool {
+    if sched_config_override().is_some() {
+        return false;
+    }
     std::env::var("CUBIT_BUG478_LEGACY").ok().and_then(|v| v.parse::<u8>().ok()).is_some_and(|m| m & bit != 0)
 }
 const KNOWN_NONE: Known = [-1; 7];
@@ -5215,6 +5360,12 @@ struct ColourReport {
 /// The runs of words a use is pending on, first word to last.
 type Flight = Vec<(usize, usize)>;
 
+/// Thread-safe entry point to [`reallocate_barriers`] using an explicit [`ScheduleConfig`]
+/// instead of reading process-global environment variables.
+pub fn reallocate_barriers_with_config(insns: &mut [Instruction], table: Option<&IsaTable>, cfg: &ScheduleConfig) {
+    with_schedule_config(*cfg, || reallocate_barriers(insns, table));
+}
+
 pub fn reallocate_barriers(insns: &mut [Instruction], table: Option<&IsaTable>) {
     // CUBIT_LOAD_TOP, the mirror clause (`load_top::mirror`): what the same recipe writes without
     // the switch -- the whole allocation asked a second time, on a copy and in silence, with
@@ -5344,7 +5495,8 @@ fn reallocate_barriers_in(
     let n = insns.len();
     if n == 0 { return ColourReport::default(); }
     // (the run that asks what the recipe writes without the switches prints nothing either)
-    let quiet = trial || unswitched();
+    let explicit_cfg = sched_config_override().is_some();
+    let quiet = trial || unswitched() || explicit_cfg;
     // Preserve mode: a fully hand-scheduled kernel owns its schedule verbatim
     // (still run the read-only scoreboard verifier on it when requested).
     if insns.iter().all(|x| x.hand_sched) {
@@ -5580,7 +5732,7 @@ fn reallocate_barriers_in(
         }
         // EXPERIMENT (CUBIT_MMA_WB): also scoreboard the MMA so its loop-carried accumulator
         // writeback is deterministic (consumers wait it) instead of distance/phasing-based.
-        let mma_wb = std::env::var("CUBIT_MMA_WB").is_ok();
+        let mma_wb = !explicit_cfg && std::env::var("CUBIT_MMA_WB").is_ok();
         let is_prod = (insn_needs_write_bar(&insns[i], table, true) || (mma_wb && is_warp_mma(op)))
             && can_wb[i] && !insns[i].hand_sched;
         if !is_prod { i += 1; continue; }
@@ -5621,7 +5773,7 @@ fn reallocate_barriers_in(
         // Non-memory producers (no address operand) stay class-batchable (in-order on
         // their pipe). CUBIT_SHARED_BATCH=1 restores the old unsafe shared batching (A/B).
         let shared_batch_unsafe =
-            std::env::var("CUBIT_SHARED_BATCH").ok().as_deref() == Some("1");
+            !explicit_cfg && std::env::var("CUBIT_SHARED_BATCH").ok().as_deref() == Some("1");
         // (a synchronisation word's result / token is never batched: its own scoreboard)
         let is_sync_word = |k: usize| sync_on && crate::sync_class::classify(&insns[k]).is_some();
         let batchable = !is_variable_latency_sched2(op) && op != "REDUX" && op != "SHFL" && !is_sync_word(i);
@@ -5777,7 +5929,11 @@ fn reallocate_barriers_in(
     // ---- WAR: read-barriers on memory ops whose late operands are overwritten ----
     // CUBIT_SB_SHARE policy: early release of far WAR uses (see war_overwriter::early).
     let sb_share_policy = sb_share_enabled();
-    let rb_early_dist: usize = std::env::var("CUBIT_RB_EARLY").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+    let rb_early_dist: usize = if explicit_cfg {
+        64
+    } else {
+        std::env::var("CUBIT_RB_EARLY").ok().and_then(|s| s.parse().ok()).unwrap_or(64)
+    };
     let rb_early: Option<(usize, &[bool])> = if sb_share_policy { Some((rb_early_dist, &can_wait)) } else { None };
     // Late-latched operand set of memory op `idx` (address regs of loads, data+address
     // of stores, fragment regs of cooperative MMA). Shared by the auto WAR pass and the
@@ -5929,7 +6085,7 @@ fn reallocate_barriers_in(
     // load before the next control-flow instruction; merged into the load's WAR use when it has
     // one). Legality is unaffected either way (a wait is never a hazard); the switch exists to
     // measure the mechanism on silicon — the default flip is the owner's decision (NEEDS 31).
-    if std::env::var("CUBIT_RB_CHAIN").ok().as_deref() == Some("1") {
+    if !explicit_cfg && std::env::var("CUBIT_RB_CHAIN").ok().as_deref() == Some("1") {
         let is_global_load = |i: usize| -> bool {
             matches!(insns[i].opcode.as_str(), "LDG" | "LD") && !insns[i].hand_sched
         };
@@ -6164,9 +6320,13 @@ fn reallocate_barriers_in(
     // share the top scoreboard, long READ-barrier uses (store latches) the one below it; a
     // short use neither takes nor shares a scoreboard on which a long use is live anywhere
     // over its segment. Waits only move between scoreboards - protection is never dropped.
-    let sb_long_keep = sb_share_enabled()
+    let sb_long_keep = !explicit_cfg && sb_share_enabled()
         && std::env::var("CUBIT_SB_LONG_KEEP").ok().as_deref() == Some("1");
-    let sb_long_thr: usize = std::env::var("CUBIT_SB_LONG").ok().and_then(|s| s.parse().ok()).unwrap_or(256);
+    let sb_long_thr: usize = if explicit_cfg {
+        256
+    } else {
+        std::env::var("CUBIT_SB_LONG").ok().and_then(|s| s.parse().ok()).unwrap_or(256)
+    };
     let use_span = |u: usize| -> usize { uses[u].segs.iter().map(|&(a, b)| b.saturating_sub(a)).sum() };
     if sb_long_keep {
         order.sort_by_key(|&u| (pin_of[u].is_some() || use_span(u) <= sb_long_thr, uses[u].segs.len() == 1, uses[u].segs[0].0));
@@ -6209,7 +6369,11 @@ fn reallocate_barriers_in(
     //    their own instead of overflowing onto the prefetch barrier and waiting for DRAM.
     // Default (unset) keeps the drain-on-overflow behaviour.
     let sb_share = sb_share_enabled();
-    let sb_long: usize = std::env::var("CUBIT_SB_LONG").ok().and_then(|s| s.parse().ok()).unwrap_or(256);
+    let sb_long: usize = if explicit_cfg {
+        256
+    } else {
+        std::env::var("CUBIT_SB_LONG").ok().and_then(|s| s.parse().ok()).unwrap_or(256)
+    };
     // CUBIT_DUMP_COLOUR (a look, stderr): one `COL` line a use, in the order of the colouring
     let dump_colour = !quiet && std::env::var("CUBIT_DUMP_COLOUR").is_ok();
     let mut over_uses: Vec<(bool, usize, Flight)> = Vec::new();
@@ -7585,7 +7749,10 @@ pub(crate) fn same_completion_class(older: &Instruction, younger: &Instruction) 
     if wof(older.opcode_full.as_str()) != wof(younger.opcode_full.as_str()) {
         return false;
     }
-    if load_kind_sched2(younger.opcode.as_str()) == 2 && std::env::var("CUBIT_SHARED_BATCH").ok().as_deref() == Some("1") {
+    if load_kind_sched2(younger.opcode.as_str()) == 2
+        && sched_config_override().is_none()
+        && std::env::var("CUBIT_SHARED_BATCH").ok().as_deref() == Some("1")
+    {
         return true;
     }
     match (load_addr_key(older), load_addr_key(younger)) {
