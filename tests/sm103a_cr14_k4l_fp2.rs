@@ -149,14 +149,14 @@ fn sm103a_k4l_table_expands_872_to_882_and_adds_fp2_resource() {
         );
     }
 
-    // Resource `fp2` with exact members and spacing=2.
+    // Global `fp2` resource was retired in CR15-1 (A109) while preserving Pass 0 deficit smoothing;
+    // `ualu` and `lea` stay spacing=2.
     let res = doc["resources"].as_array().expect("resources array");
-    let fp2 = res.iter().find(|r| r["name"] == "fp2").expect("missing fp2 resource");
-    assert_eq!(fp2["spacing"].as_u64(), Some(2));
-    assert_eq!(
-        fp2["members"],
-        serde_json::json!(["FMUL2", "FFMA2", "FADD2", "FMNMX3"])
-    );
+    assert!(!res.iter().any(|r| r["name"] == "fp2"), "CR15-1 removes global fp2 resource");
+    for keep in ["ualu", "lea"] {
+        let r = res.iter().find(|r| r["name"] == keep).expect("missing resource");
+        assert_eq!(r["spacing"].as_u64(), Some(2));
+    }
 
     // K4-L..K4-L4 source-cell provenance preserved untouched.
     assert_eq!(doc["provenance"]["k4l4_export"]["total_source_cells"].as_u64(), Some(75));

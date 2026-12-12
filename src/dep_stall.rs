@@ -1827,6 +1827,7 @@ fn raise_linear(
     rep: &mut Report,
     sm103_opt: bool,
     pred: &[Vec<usize>],
+    prefer_def_first: bool,
 ) -> u8 {
     let place = |j: usize, insns: &mut [Instruction], binding: &mut [bool], deficit: &mut u8, rep: &mut Report| {
         let add = room(&insns[j]).min(*deficit);
@@ -1845,6 +1846,13 @@ fn raise_linear(
             place(j, insns, binding, &mut deficit, rep);
         }
         return deficit;
+    }
+    if prefer_def_first && deficit > 0 {
+        // CR15-2 (sm_103a): place mem-pipe spacing (e.g. `LDL -> PRMT -> LDL`, `spacing = 4`)
+        // on the memory producer `def` first (`[mem S03:Y, mid S01:Y]`): `mem_like == true`
+        // keeps `Y` intact while avoiding clearing `Y` (`-:S03`) on non-RAW-bound ALU words
+        // between interleaved memory ops.
+        place(def, insns, binding, &mut deficit, rep);
     }
     // Pass 0 (sm_103a): when `deficit >= 2`, smooth `0.5`-IPC words (`FMUL2`/`FFMA2`/`FADD2`/
     // `FMNMX3`/`LEA`/`uALU`) in `[def + 1, c)` from `stall == 1` to `2` (up to `deficit`) before
@@ -2062,7 +2070,23 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
                     }
                 }
                 if (have as u8) < nd.need && have < CAP as u32 {
-                    let _ = raise_linear(insns, &mut binding, nd.def, c, nd.need - have as u8, &mut rep, sm103_opt, &flow.pred);
+                    let prefer_def_first = sm103_opt
+                        && c == nd.def + 2
+                        && nd.res.is_some_and(|ri| t.resources[ri].name == "mem")
+                        && flow.pred[nd.def].len() <= 1
+                        && !crate::sync_class::never_executes(&insns[nd.def])
+                        && !insns[nd.def].hand_sched;
+                    let _ = raise_linear(
+                        insns,
+                        &mut binding,
+                        nd.def,
+                        c,
+                        nd.need - have as u8,
+                        &mut rep,
+                        sm103_opt,
+                        &flow.pred,
+                        prefer_def_first,
+                    );
                 }
             }
             if flow.falls[c] {
@@ -2191,6 +2215,27 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
                             } else {
                                 break;
                             }
+                        }
+                    }
+                    // CR15-2 Phase 2 consistency: for `sm103_opt` `mem`-resource spacing at
+                    // `p == nd.def + 1` on a single-pred chain, place deficit on `nd.def` first.
+                    if sm103_opt
+                        && deficit > 0
+                        && nd.res.is_some_and(|ri| t.resources[ri].name == "mem")
+                        && p == nd.def + 1
+                        && flow.pred[p] == [nd.def]
+                        && flow.pred[nd.def].len() <= 1
+                        && !crate::sync_class::never_executes(&insns[nd.def])
+                        && !insns[nd.def].hand_sched
+                    {
+                        let add = room(&insns[nd.def]).min(deficit);
+                        if add > 0 {
+                            insns[nd.def].ctrl.stall += add;
+                            binding[nd.def] = true;
+                            rep.raised += 1;
+                            rep.added_cycles += add as usize;
+                            deficit -= add;
+                            touched = true;
                         }
                     }
                     // walk back from p along single-predecessor fall-through links
