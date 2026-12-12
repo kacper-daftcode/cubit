@@ -106,6 +106,9 @@ impl Drained {
 /// `CUBIT_WAIT_POLICY=1` is not honoured (the rule works on its flow graph); the value for
 /// `head` and `paths`; the message of the refusal for anything else.
 pub fn request() -> Result<Option<Drained>, String> {
+    if sp::is_env_free() {
+        return Ok(None);
+    }
     let on = |v: Drained| Ok(sp::wait_policy().then_some(v));
     match std::env::var("CUBIT_WAIT_DRAINED") {
         Err(_) => Ok(None),

@@ -88,8 +88,33 @@
 
 use crate::ir::{Instruction, Operand};
 
-/// `CUBIT_SYNC_CLASSES=1`.
+thread_local! {
+    static SYNC_CLASSES_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with `sync_class::enabled()` explicitly set to `val` on the current thread,
+/// without reading or mutating environment variables or global atomics.
+pub fn with_enabled<R>(val: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SYNC_CLASSES_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SYNC_CLASSES_OVERRIDE.with(|c| {
+        let old = c.get();
+        c.set(Some(val));
+        old
+    });
+    let _guard = Reset(prev);
+    f()
+}
+
+/// `CUBIT_SYNC_CLASSES=1` (or thread-local override via [`with_enabled`]).
 pub fn enabled() -> bool {
+    if let Some(v) = SYNC_CLASSES_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
     std::env::var("CUBIT_SYNC_CLASSES").ok().as_deref() == Some("1")
 }
 
@@ -535,7 +560,9 @@ pub const TRANSFER_STALL: u8 = 5;
 /// Practice, not a law: a wait on every `LDGSTS` (27), `SYNCS.ARRIVE` (4) and re-check (5) of the
 /// served `fc1` gives identical bits on silicon. `CUBIT_SYNC_WAIT_ALL=1` lets them wait.
 pub fn never_waits(insn: &Instruction) -> bool {
-    if std::env::var("CUBIT_SYNC_WAIT_ALL").ok().as_deref() == Some("1") {
+    if !crate::scheduling_pass::is_env_free()
+        && std::env::var("CUBIT_SYNC_WAIT_ALL").ok().as_deref() == Some("1")
+    {
         return false;
     }
     if never_executes(insn) {

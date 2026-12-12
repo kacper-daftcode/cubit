@@ -31,6 +31,33 @@ fn text(insns: &[Instruction], i: usize) -> String {
 
 /// The JSON object of one kernel (see the module documentation).
 pub fn report(kernel: &str, insns: &[Instruction], table: Option<&IsaTable>, dep_table: &DepLatTable) -> Value {
+    report_inner(kernel, insns, table, dep_table, crate::sb_flow::enabled())
+}
+
+/// Environment-free variant of [`report`] taking explicit `sync_classes` and `include_flow`
+/// toggles without reading `std::env::var` or shared atomics.
+pub fn report_with_config(
+    kernel: &str,
+    insns: &[Instruction],
+    table: Option<&IsaTable>,
+    dep_table: &DepLatTable,
+    sync_classes: bool,
+    include_flow: bool,
+) -> Value {
+    crate::sync_class::with_enabled(sync_classes, || {
+        crate::scheduling_pass::with_env_free(|| {
+            report_inner(kernel, insns, table, dep_table, include_flow)
+        })
+    })
+}
+
+fn report_inner(
+    kernel: &str,
+    insns: &[Instruction],
+    table: Option<&IsaTable>,
+    dep_table: &DepLatTable,
+    include_flow: bool,
+) -> Value {
     let (rep, sb) = sp::verify_scoreboard_findings(insns, table);
     let scoreboard: Vec<Value> = sb
         .iter()
@@ -104,7 +131,7 @@ pub fn report(kernel: &str, insns: &[Instruction], table: Option<&IsaTable>, dep
     }
     // the three kinds of the simulation on the flow graph (`sb_flow`, opt-in: `CUBIT_VERIFY_FLOW=1`);
     // without the variable the line is as before
-    if crate::sb_flow::enabled() {
+    if include_flow {
         let flow = crate::sb_flow::walk(insns, table, false);
         let findings: Vec<Value> = flow
             .findings
