@@ -1,13 +1,13 @@
 {
   "schema": 2,
   "repository": "https://github.com/kacper-daftcode/blackwell-isa",
-  "base_revision": "a7cd0d3b4339066aab1e37e87b6a939587a285fa",
+  "base_revision": "21f7530792b276a4f17a3a963f82a5b42aa08b4f",
   "tables": {
     "sm120.json": {
       "arch": "SM120",
-      "base_sha256": "75b5d782557d4a4836d64002f0a187f77ce315586f637fb9fb3beed376477f06",
-      "instruction_forms": 1012,
-      "encoding_variants": 38937,
+      "base_sha256": "d1f72c8b7fea974751808ee90c5bd209307ef7726463efc3432951fc5668ee72",
+      "instruction_forms": 1014,
+      "encoding_variants": 38939,
       "sched_only_entries": 597,
       "sections": [
         "operand_roles",
@@ -38,9 +38,9 @@
     },
     "sm121a.json": {
       "arch": "SM121A",
-      "base_sha256": "46f5cb50b3b58eccd49930e495f9052128fb45f5192318c82627fdb1c67aaa54",
-      "instruction_forms": 1626,
-      "encoding_variants": 49860,
+      "base_sha256": "9103d4854d2dbd33be7b81933e04c3e2aa267adc6a9da90f1b6dea6c235256ca",
+      "instruction_forms": 1628,
+      "encoding_variants": 49862,
       "sched_only_entries": 597,
       "sections": []
     }

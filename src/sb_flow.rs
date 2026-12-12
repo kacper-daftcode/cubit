@@ -424,6 +424,8 @@ fn late_operands(ins: &Instruction, table: Option<&IsaTable>) -> (Vec<u8>, bool)
             }
         }
         (v, matches!(op, "LDS" | "LDSM" | "LDL"))
+    } else if !sp::bar_sync_gpr_operands(ins).is_empty() {
+        (sp::bar_sync_gpr_operands(ins), true)
     } else {
         (Vec::new(), false)
     }

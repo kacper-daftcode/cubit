@@ -1449,6 +1449,25 @@ fn insn_can_set_wait_mask(insn: &Instruction, table: Option<&IsaTable>) -> bool 
     !(matches!(op, "IADD3" | "UIADD3") && iadd3_rc2_is_rz(insn))
 }
 
+/// GPR operand numbers (`< 255`, excluding `RZ`) of `BAR.SYNC*` instructions
+/// (e.g., `BAR.SYNC.DEFER_BLOCKING R32, 0x80`, `BAR.SYNC.DEFER_BLOCKING R4`,
+/// `BAR.SYNC.DEFER_BLOCKING 0x1, R5`, `BAR.SYNC.DEFER_BLOCKING R32, R32`).
+/// Returns empty for immediate-only forms (`BAR.SYNC.DEFER_BLOCKING 0x0`).
+pub(crate) fn bar_sync_gpr_operands(insn: &Instruction) -> Vec<u8> {
+    if insn.opcode != "BAR" || !insn.opcode_full.starts_with("BAR.SYNC") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for o in &insn.operands {
+        if let Operand::Reg { num, .. } = o {
+            if *num < 255 && !out.contains(num) {
+                out.push(*num);
+            }
+        }
+    }
+    out
+}
+
 /// Returns true when the scheduler may assign write_bar for this instruction.
 ///
 /// Hardware-verified: IADD3+RZ cannot set write_bar (hi[7:0]=0xFF forced).
@@ -1456,6 +1475,12 @@ fn insn_can_set_write_bar(insn: &Instruction, table: Option<&IsaTable>) -> bool 
     // CUBIT_SYNC_CLASSES: a synchronisation word carries its write / read barrier whatever
     // its table class says (`SYNCS.*` rows are `none`, `FENCE` has no class).
     if crate::sync_class::enabled() && crate::sync_class::classify(insn).is_some() {
+        return true;
+    }
+    // `BAR.SYNC*` with GPR barrier-ID / thread-count operands (`0x51d`/`0x91d`/`0x31d`)
+    // carries a `:R` read barrier protecting its late GPR read (matching vendor `12/12`);
+    // `insn_needs_write_bar` stays false so it never gets a `:W` write barrier.
+    if !bar_sync_gpr_operands(insn).is_empty() {
         return true;
     }
     if let Some(cc) = table.and_then(|t| t.ctrl_class(&insn.key)) {
@@ -2563,7 +2588,7 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     let ldtm_2dest = op == "LDTM"
         && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
         && matches!(insn.operands.get(1), Some(Operand::Reg { .. }));
-    let start = if is_store(op) || is_reduction(op) { 0 }
+    let start = if is_store(op) || is_reduction(op) || op == "BAR" { 0 }
         else if let Some(rd) = atom_rd_index(insn) { rd + 1 }
         else if shfl_pd_rd || r2ur_pd_urd || ufsetp_2up || ldtm_2dest
             || (insn.opcode_full.contains(".256")
@@ -2573,7 +2598,9 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     for (op_idx, operand) in insn.operands.iter().enumerate().skip(start) {
         match operand {
             Operand::Reg { num, .. } if *num < 255 => {
-                out.push((false, *num as u16));
+                if op != "BAR" || !out.contains(&(false, *num as u16)) {
+                    out.push((false, *num as u16));
+                }
                 // MMA instructions read multi-register operands:
                 // operand 1 (A): 4 regs, operand 2 (B): 2 regs, operand 3 (C/acc): 4 regs
                 if is_mma {
@@ -3264,7 +3291,11 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
         // non-memory S05). The floor is applied to every BAR form; the encoder re-injects
         // the scheduler's stall for barrier-class instructions (main.rs, static-ctrl
         // reinject), so this reaches the bytes in the default path as well.
-        if op == "BAR" {
+        if op == "BAR"
+            && !(dep_lat_active()
+                && insns[i].opcode_full == "BAR.SYNC.DEFER_BLOCKING"
+                && !bar_sync_gpr_operands(&insns[i]).is_empty())
+        {
             insns[i].ctrl.stall = insns[i].ctrl.stall.max(LATENCY_BAR_SYNC);
         }
 
@@ -6678,6 +6709,12 @@ fn reallocate_barriers_in(
                 }
             }
             v
+        } else if !bar_sync_gpr_operands(&insns[idx]).is_empty() {
+            // `BAR.SYNC*` with GPR operand(s) (`BAR.SYNC.DEFER_BLOCKING R32, 0x80`,
+            // `BAR.SYNC.DEFER_BLOCKING R0`, etc.) latches its barrier-ID / count GPR late;
+            // allocate a `:R` read barrier protecting it against subsequent overwriters
+            // while leaving immediate-only `BAR.SYNC.DEFER_BLOCKING 0x0` untouched.
+            bar_sync_gpr_operands(&insns[idx])
         } else if sync_on
             && op != "LDTM"
             && insn_needs_write_bar(&insns[idx], table, true)

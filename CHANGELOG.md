@@ -4,6 +4,12 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-10 (`blackwell-isa` `21f7530792b2` sync for `BAR.SYNC.DEFER_BLOCKING` `0x51d` + `BAR.SYNC*` GPR `late_operands` read-barrier awareness, A108)
+
+- **Sync `blackwell-isa` `21f7530792b2` (`BAR.SYNC.DEFER_BLOCKING_R_II` & `BAR.SYNC.DEFER_BLOCKING_R`, `0x51d`) on `sm120`/`sm121a` and add `BAR.SYNC*` GPR `src_regs`/`late_operands` read-barrier awareness** (`tables/sm120.json.gz`, `tables/sm121a.json.gz`, `tables/SOURCE.json`, `src/scheduling_pass.rs`, `src/sb_flow.rs`, `tests/sm120_bar_sync_defer_blocking_r_ii.rs`, `docs/KNOWN_ISSUES.md` A108):
+  1. **Vendored table sync (`tables/sm120.json.gz`, `tables/sm121a.json.gz`, `tables/SOURCE.json`):** vendors `BAR.SYNC.DEFER_BLOCKING_R_II` (`0x51d`, `claim_forbid` count `0`) and its elided zero-count twin `BAR.SYNC.DEFER_BLOCKING_R` (`sm120` `1012 -> 1014` forms / `38937 -> 38939` variants; `sm121a` `1626 -> 1628` forms / `49860 -> 49862` variants; `sm100a`/`sm103a` untouched; 4-target `779,944`-word record check `LOST = 0`, `new-row T = 0`, `NEW OTHER TEXT = 0`; all `12/12` production GEMV `0x51d` words round-trip bit-exact with `0 __raw__`).
+  2. **`BAR.SYNC*` GPR read-barrier awareness (`src/scheduling_pass.rs`, `src/sb_flow.rs`):** adds `bar_sync_gpr_operands()`, reads operand `0` for `"BAR"` in `src_regs_plain()`, enables `:R` encoding in `insn_can_set_write_bar()` when GPR operands are present (keeping `insn_needs_write_bar() == false`), includes `BAR.SYNC*` GPR operands in `late_operands()` and `sb_flow::late_operands()` so `reallocate_barriers()` allocates `:R` protecting the barrier-ID register against overwriters (matching vendor `12/12`), and leaves immediate-only `BAR.SYNC.DEFER_BLOCKING 0x0` untouched (`read_bar = None`, `sync_class::classify() = None`) with 100 % byte-identity across all existing `sm_120` baselines.
+
 ## Unreleased — 2026-12-12 (Thread-safe `SchedConfig` & in-memory PyO3 v2 pipeline API)
 
 - **Add explicit thread-local `SchedConfig` (`src/sched_config.rs`), shared in-memory pipeline (`src/pipeline.rs`), `Cfg::analyze()`, `elf::cubin_arch()`, and 7 GIL-released PyO3 v2 API functions (`src/python.rs`)** (`src/sched_config.rs`, `src/pipeline.rs`, `src/cfg_flow.rs`, `src/elf.rs`, `src/encoder.rs`, `src/main.rs`, `src/python.rs`, `tests/test_python_v2_api.py`):
