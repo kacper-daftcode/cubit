@@ -129,7 +129,40 @@ pub fn report(kernel: &str, insns: &[Instruction], table: Option<&IsaTable>, dep
             "findings": findings,
         });
     }
+    if dep_table.arch == "sm_103a" {
+        let hits = ffma2_reuse_without_yield(insns);
+        if !hits.is_empty() {
+            line["ffma2_reuse_without_yield"] = json!(hits
+                .into_iter()
+                .map(|i| json!({
+                    "at": i,
+                    "stall": insns[i].ctrl.stall,
+                    "text": text(insns, i),
+                    "note": "Y=0 disables .reuse on sm_103a FFMA2/FMUL2/FADD2 (+41.2% RF-port cycles)",
+                }))
+                .collect::<Vec<_>>());
+        }
+    }
     line
+}
+
+/// Indices of `FFMA2`/`FMUL2`/`FADD2` instructions that carry an operand `.reuse` flag while
+/// having `Y=0` (`!ctrl.yield_flag`), which disables `.reuse` on `sm_103a` hardware.
+pub fn ffma2_reuse_without_yield(insns: &[Instruction]) -> Vec<usize> {
+    insns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, insn)| {
+            if matches!(insn.opcode.as_str(), "FFMA2" | "FMUL2" | "FADD2")
+                && !insn.ctrl.yield_flag
+                && insn.raw_text.contains(".reuse")
+            {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// The `reuse` object of a kernel's line: the operand-reuse flags of its final words on every path

@@ -37,9 +37,21 @@ fn the_plain_and_the_b3_immediate_print_unsigned_and_reassemble() {
                 "{arch}: {text}"
             );
         }
-        // the byte selectors without a row stay refused (nvdisasm names them: a gap, not a wrong text)
-        for word in [0x0000000008001000ffffffff00007883_u128, 0x0000000008002000ffffffff00007883_u128] {
-            assert!(index.decode(word, 0, &table).is_err(), "{arch}: {word:032x}");
+        // isa8 (2026-12-12) also added the measured .B1 and .B2 byte selectors across all targets.
+        for (word, text) in [
+            (0x0000000008001000ffffffff00007883_u128, "UP2UR.B1 UR0, UPR, UR0, 0xffffffff"),
+            (0x0000000008002000ffffffff00007883_u128, "UP2UR.B2 UR0, UPR, UR0, 0xffffffff"),
+        ] {
+            let decoded = index.decode(word, 0, &table).unwrap_or_else(|e| panic!("{arch}: {word:032x}: {e}"));
+            assert_eq!(decoded.key, "UP2UR_UR_II_UR_II", "{arch}: {word:032x}");
+            assert_eq!(cubit::printer::to_sass_lossless(&decoded), text, "{arch}: {word:032x}");
+            let ctrl = cubit::scheduling::format_control_code(&cubit::scheduling::decode_sched_upper32((word >> 96) as u32));
+            let parsed = cubit::parse_cuasm_line(&format!("[{ctrl}] {text} ;"), 0).unwrap_or_else(|e| panic!("{arch}: parse {text}: {e}"));
+            assert_eq!(
+                cubit::encoder::encode_instruction(&parsed, &table).unwrap_or_else(|e| panic!("{arch}: encode {text}: {e}")),
+                word,
+                "{arch}: {text}"
+            );
         }
     }
 }

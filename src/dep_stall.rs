@@ -896,13 +896,17 @@ impl DepLatTable {
                 }
             }
             // SM120 silicon: 64-bit integer predicate compares (`ISETP.*.S64` / `ISETP.*.U64`)
-            // have a 6-cycle predicate-operand floor (S05 FAIL, S06 PASS), 1 cycle slower than
-            // the 32-bit `ISETP -> ISETP.p = 5` cell.
+            // carry a +1 cycle silicon floor over 32-bit `ISETP`: 6 cycles for predicate operands
+            // (`role == "p"`, S05 FAIL / S06 PASS) and 14 cycles for branch/instruction guards
+            // (`role == "g" || role == "gc"`, S13 FAIL / S14 PASS).
             if pc == "ISETP"
-                && role == "p"
                 && prod.modifiers.iter().any(|m| matches!(m.as_str(), ".S64" | ".U64"))
             {
-                l = l.max(self.defaults.pred_operand.max(6));
+                if role == "p" {
+                    l = l.max(self.defaults.pred_operand.max(6));
+                } else if role == "g" || role == "gc" {
+                    l = l.max(14);
+                }
             }
             // sm_103a silicon cliff (5 FAIL / 6 PASS; ptxas=7): `UIMAD.WIDE.U32 -> UMOV`
             // reading the upper result register `URd+1` requires >= 7 cycles.

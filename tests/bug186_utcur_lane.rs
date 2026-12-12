@@ -157,8 +157,11 @@ fn t186_6_table_lane_invariants() {
             assert_eq!(tok2[0]["shift"].as_u64(), Some(32), "{p}[{mg_name}]: tok2 not @32");
             let tok1: Vec<_> = fs.iter()
                 .filter(|f| f["token_idx"].as_u64() == Some(1)).collect();
-            assert_eq!(tok1.len(), 1, "{p}[{mg_name}]: tok1 field roster drift");
-            assert_eq!(tok1[0]["shift"].as_u64(), Some(24), "{p}[{mg_name}]: tok1 not @24");
+            // isa8 adds token-1 A-Collector operand modifiers opmod:A_KEEP@84 and opmod:A_REUSE@86.
+            assert_eq!(tok1.len(), 3, "{p}[{mg_name}]: tok1 field roster drift");
+            assert!(tok1.iter().any(|f| f["shift"].as_u64() == Some(24) && f["extraction"] == "gdesc_ur"), "{p}[{mg_name}]: tok1 gdesc_ur not @24");
+            assert!(tok1.iter().any(|f| f["shift"].as_u64() == Some(84) && f["extraction"] == "opmod:A_KEEP"), "{p}[{mg_name}]: tok1 missing opmod:A_KEEP@84");
+            assert!(tok1.iter().any(|f| f["shift"].as_u64() == Some(86) && f["extraction"] == "opmod:A_REUSE"), "{p}[{mg_name}]: tok1 missing opmod:A_REUSE@86");
         }
     }
 }

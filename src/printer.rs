@@ -1140,7 +1140,7 @@ fn format_opcode(base: &str, mod_group: &str, key: &str) -> String {
     // BF16 before E4M3 (the F16 twins happened to sort right).
     let unpack_merge = base == "F2FP" && mods.contains(&"UNPACK_B_MERGE_C");
     mods.sort_by_key(|m| {
-        if unpack_merge && matches!(*m, "E4M3" | "E5M2" | "E2M1" | "E0M3") {
+        if unpack_merge && matches!(*m, "E4M3" | "E5M2" | "E2M1" | "E0M3" | "E3M4" | "S2_6") {
             return 4;
         }
         mod_priority_for_key(base, key, m)
@@ -1442,8 +1442,15 @@ fn mod_priority_for(base: &str, m: &str) -> u8 {
     // 2026-11-05 (tools/probes/re_sm100_ldtm_sttm.py, 576 words, nvdisasm 13.1 -b SM100/SM103):
     // `LDTM.16dp32bit_t16_t31.x8.PACK16BIT`, `STTM.16dp256bit.x8.EXPAND16BIT` - the shape, then the
     // count, then PACK16BIT / EXPAND16BIT last (the sorted group key puts them before `xN`).
+    // 2026-12-12 (isa8): `LDTM.STAT[.16dp32bit_*].xN.{MAX,MIN,MAXABS,MINABS}.F32[.NAN]`.
     if matches!(base, "LDTM" | "STTM") {
         match m {
+            "STAT" => return 0,
+            s if s.contains("dp") && s.contains("bit") => return 1,
+            "x1" | "x2" | "x4" | "x8" | "x16" | "x32" | "x64" | "x128" => return 2,
+            "MAX" | "MIN" | "MAXABS" | "MINABS" => return 3,
+            "F32" | "S32" | "U32" => return 4,
+            "NAN" => return 6,
             "PACK16BIT" | "EXPAND16BIT" => return 9,
             _ => {}
         }
@@ -2115,7 +2122,9 @@ fn format_operand(
         // [Ra.64+URb(+off)], Rb` (width bit 63 set, rows `..._P_R_ARURI64_R`): the `.64` glyph is part
         // of the frame (bits 90/91 are not the width here), base 255 prints the degenerate `???255`
         // like the REDG twin (BUG-461), the offset is the signed 23-bit window of the U32 row.
-        "ARURI64" if ins_key.starts_with("ATOMG.E.") => format_plain_u32_ur(fields, raw, false, true, true, false, lossless),
+        "ARURI64" if ins_key.starts_with("ATOMG.E.") || ins_key == "ATOMG_P_R_ARURI64_R" => {
+            format_plain_u32_ur(fields, raw, false, true, true, false, lossless)
+        }
         // BUG-464: plain (nNA) EFL2.256 ARURI64 family (klucze graftu
         // LDG.E.EFL2.256_R_R_ARURI64{,_P,_II,_II_P} / STG.E.EFL2.256_ARURI64_R_R{,_II}).
         // Tekst vendora: '[R{n}.64+UR{m}(+-off)]' zawsze z '.64' (b75 frame),
@@ -3947,6 +3956,9 @@ fn format_utc_desc(tok: i32, fields: &[&DecodedField], tok4_fields: &[&DecodedFi
     let mut ur: Option<u64> = None;
     let mut off: u64 = 0;
     let mut dsel: Option<u64> = None;
+    let mut a_keep = false;
+    let mut a_reuse = false;
+    let mut extra_opmods: Vec<String> = Vec::new();
     for f in fields {
         let e = norm_ext(&f.extraction);
         match e.as_str() {
@@ -3956,7 +3968,17 @@ fn format_utc_desc(tok: i32, fields: &[&DecodedField], tok4_fields: &[&DecodedFi
             "desc_ur" => ur = Some(f.value),
             "dsel2" => dsel = Some(f.value),
             s if s.ends_with("_off") => off |= f.value,
-            _ => {}
+            _ => {
+                if let Some(name) = f.extraction.strip_prefix("opmod:") {
+                    if f.value != 0 {
+                        match name {
+                            "A_KEEP" => a_keep = true,
+                            "A_REUSE" => a_reuse = true,
+                            other => extra_opmods.push(other.to_string()),
+                        }
+                    }
+                }
+            }
         }
     }
     // Kind selection: tok1 may be mixed-kind (dsel2: gdesc=1, tmem=2);
@@ -4020,17 +4042,29 @@ fn format_utc_desc(tok: i32, fields: &[&DecodedField], tok4_fields: &[&DecodedFi
         Some(255) | None => "URZ".to_string(),
         Some(n) => format!("UR{n}"),
     };
+    let mut sfx = String::new();
+    // nvdisasm 13.3 prints `.A_REUSE.A_KEEP` when both A-Collector bits (86 & 84) are set.
+    if a_reuse {
+        sfx.push_str(".A_REUSE");
+    }
+    if a_keep {
+        sfx.push_str(".A_KEEP");
+    }
+    for m in extra_opmods {
+        sfx.push('.');
+        sfx.push_str(&m);
+    }
     if off != 0 {
         // BUG-190 (arb190a off-sweep): for tmem operands the vendor elides the
         // URZ base entirely when an offset is present: `tmem[0x800]`, never
         // `tmem[URZ+0x800]` (0 hits for tmem[URZ+0x in hexdb 32.2M). Scoped to
         // kind == "tmem"; gdesc/idesc carry no offset field in this family.
         if kind == "tmem" && ur == Some(255) {
-            return format!("{kind}[0x{off:x}]");
+            return format!("{kind}[0x{off:x}]{sfx}");
         }
-        format!("{kind}[{ur_s}+0x{off:x}]")
+        format!("{kind}[{ur_s}+0x{off:x}]{sfx}")
     } else {
-        format!("{kind}[{ur_s}]")
+        format!("{kind}[{ur_s}]{sfx}")
     }
 }
 

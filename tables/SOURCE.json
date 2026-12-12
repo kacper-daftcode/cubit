@@ -1,13 +1,13 @@
 {
   "schema": 2,
   "repository": "https://github.com/kacper-daftcode/blackwell-isa",
-  "base_revision": "21f7530792b276a4f17a3a963f82a5b42aa08b4f",
+  "base_revision": "052a5105c32eaeb803a09cb3d3b606ce215110c3",
   "tables": {
     "sm120.json": {
       "arch": "SM120",
-      "base_sha256": "d1f72c8b7fea974751808ee90c5bd209307ef7726463efc3432951fc5668ee72",
-      "instruction_forms": 1014,
-      "encoding_variants": 38939,
+      "base_sha256": "03d153d7eb279efc5cfbdf16649888f119e6bbcca71bd367a75f0a7277f96b59",
+      "instruction_forms": 1017,
+      "encoding_variants": 38967,
       "sched_only_entries": 597,
       "sections": [
         "operand_roles",
@@ -16,9 +16,9 @@
     },
     "sm103a.json": {
       "arch": "SM103a",
-      "base_sha256": "21364d066946ddbe81519c8570905cd9101b686eee7148d1f765f4f467b58bbb",
-      "instruction_forms": 562,
-      "encoding_variants": 38025,
+      "base_sha256": "06b751f6af7c439e79c02683f3258c9e80435cdc6bbb5da2d343414b7dd2fd0a",
+      "instruction_forms": 1030,
+      "encoding_variants": 38673,
       "sched_only_entries": 0,
       "sections": [
         "cost_model",
@@ -28,9 +28,9 @@
     },
     "sm100a.json": {
       "arch": "SM100a",
-      "base_sha256": "cc3864941a486cb734f01c5a68b18e2bdddf3dbc63a56dc45e5acd0e9e0c6c63",
-      "instruction_forms": 561,
-      "encoding_variants": 37999,
+      "base_sha256": "1d2e5c581b471534ec62d2f00436386c8edd13904ca0b33cb94043b1cd760fe4",
+      "instruction_forms": 1029,
+      "encoding_variants": 38513,
       "sched_only_entries": 0,
       "sections": [
         "operand_roles"
@@ -38,9 +38,9 @@
     },
     "sm121a.json": {
       "arch": "SM121A",
-      "base_sha256": "9103d4854d2dbd33be7b81933e04c3e2aa267adc6a9da90f1b6dea6c235256ca",
-      "instruction_forms": 1628,
-      "encoding_variants": 49862,
+      "base_sha256": "f15f9695c179781e000423e79085c5e40cb21ed4aca455a8bfebcb2343dff15b",
+      "instruction_forms": 1631,
+      "encoding_variants": 49890,
       "sched_only_entries": 597,
       "sections": []
     }

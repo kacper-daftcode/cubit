@@ -937,6 +937,159 @@ pub fn apply(insns: &mut [Instruction], c: &Cfg, written: &[Written], mode: Drai
         Drained::Paths => fixed_point(c, &rounds, &arm, &waits, &bits),
     };
     cands.retain(|&(w, _)| !ordered_event(&insns[w]));
+    // CR16-P0b (A111): never let an opposite-pipe wait elide a consumer's wait on a scoreboard
+    // whose setters actually fly together across the uniform UDP (`LDCU/ULDC/S2UR/CS2UR`) and
+    // vector LSU/CONST (`LDC/LDG/LD/LDGX/LDS/LDSM/LDL/LDTM/S2R/CS2R`) write pipes, while still
+    // allowing elision once a dominating same-pipe wait has drained the setter (or when the two
+    // pipes never overlap dynamically in flight on `sb`).
+    let is_uwb = |k: usize| matches!(insns[k].opcode.as_str(), "LDCU" | "ULDC" | "S2UR" | "CS2UR");
+    let is_vwb = |k: usize| matches!(
+        insns[k].opcode.as_str(),
+        "LDC" | "LDG" | "LD" | "LDGX" | "LDS" | "LDSM" | "LDL" | "LDTM" | "S2R" | "CS2R"
+    );
+    let mut sb_has_u = 0u8;
+    let mut sb_has_v = 0u8;
+    for &(s, sb, res) in &arm.who {
+        if res {
+            if is_uwb(s) {
+                sb_has_u |= 1 << sb;
+            }
+            if is_vwb(s) {
+                sb_has_v |= 1 << sb;
+            }
+        }
+    }
+    let mixed_sbs = sb_has_u & sb_has_v;
+    if mixed_sbs != 0 && !cands.is_empty() {
+        let mut rank = vec![usize::MAX; n];
+        for (idx, &w) in rounds.order.iter().enumerate() {
+            rank[w] = idx;
+        }
+        let mut cur = waits.clone();
+        for &(w, sb) in &cands {
+            cur[w] &= !(1 << sb);
+        }
+        let w_width = arm.width;
+        loop {
+            // Two opposite-pipe write barriers on `sb` can fly together dynamically iff one
+            // reaches the other unwaited under `cur`.
+            let st_cur = arm.scan(c, &cur);
+            let mut mixed = vec![false; arm.who.len()];
+            let mut any_mixed = false;
+            for (id, &(s, sb, res)) in arm.who.iter().enumerate() {
+                if !res
+                    || (mixed_sbs & (1 << sb)) == 0
+                    || !st_cur.reached[s]
+                    || cur[s] & (1 << sb) != 0
+                {
+                    continue;
+                }
+                let u = is_uwb(s);
+                let v = is_vwb(s);
+                if !u && !v {
+                    continue;
+                }
+                for oid in arm.on(st_cur.at(s), sb, true) {
+                    let os = arm.who[oid].0;
+                    if (u && is_vwb(os)) || (v && is_uwb(os)) {
+                        mixed[id] = true;
+                        mixed[oid] = true;
+                        any_mixed = true;
+                    }
+                }
+            }
+            if !any_mixed {
+                break;
+            }
+            let mut sb_u_mask = vec![vec![0u64; w_width]; NB];
+            let mut sb_v_mask = vec![vec![0u64; w_width]; NB];
+            for (id, &(s, sb, res)) in arm.who.iter().enumerate() {
+                if res && mixed[id] {
+                    if is_uwb(s) {
+                        sb_u_mask[sb as usize][id / 64] |= 1u64 << (id % 64);
+                    } else if is_vwb(s) {
+                        sb_v_mask[sb as usize][id / 64] |= 1u64 << (id % 64);
+                    }
+                }
+            }
+            let mut pbits = vec![0u64; n * w_width];
+            let mut preached = vec![false; n];
+            if n > 0 {
+                preached[0] = true;
+                let mut queued = vec![false; n];
+                let mut work = vec![0usize];
+                queued[0] = true;
+                let mut s_vec = vec![0u64; w_width];
+                while let Some(j) = work.pop() {
+                    queued[j] = false;
+                    s_vec.copy_from_slice(&pbits[j * w_width..(j + 1) * w_width]);
+                    for sb in 0..NB as u8 {
+                        if cur[j] & (1 << sb) == 0 {
+                            continue;
+                        }
+                        let (clr_u, clr_v) = match bits.get(&(j, sb)) {
+                            None => (true, true),
+                            Some(j_ids) => (
+                                j_ids.iter().any(|&x| arm.who[x].2 && is_uwb(arm.who[x].0)),
+                                j_ids.iter().any(|&x| arm.who[x].2 && is_vwb(arm.who[x].0)),
+                            ),
+                        };
+                        let on = &arm.on_sb[sb as usize];
+                        for k in 0..w_width {
+                            let mut keep = 0u64;
+                            if !clr_u {
+                                keep |= sb_u_mask[sb as usize][k];
+                            }
+                            if !clr_v {
+                                keep |= sb_v_mask[sb as usize][k];
+                            }
+                            s_vec[k] &= !(on[k] & !keep);
+                        }
+                    }
+                    for &id in &arm.of_word[j] {
+                        s_vec[id / 64] |= 1u64 << (id % 64);
+                    }
+                    for &t in &c.succ[j] {
+                        let mut grew = !preached[t];
+                        for k in 0..w_width {
+                            let add = s_vec[k] & !pbits[t * w_width + k];
+                            if add != 0 {
+                                pbits[t * w_width + k] |= add;
+                                grew = true;
+                            }
+                        }
+                        if grew {
+                            preached[t] = true;
+                            if !queued[t] {
+                                queued[t] = true;
+                                work.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            let bad = cands
+                .iter()
+                .copied()
+                .filter(|&(w, sb)| {
+                    (mixed_sbs & (1 << sb)) != 0
+                        && preached[w]
+                        && bits.get(&(w, sb)).is_some_and(|ids| {
+                            ids.iter().any(|&id| {
+                                arm.who[id].2
+                                    && mixed[id]
+                                    && (pbits[w * w_width + id / 64] >> (id % 64)) & 1 == 1
+                            })
+                        })
+                })
+                .min_by_key(|&(w, sb)| (rank[w], sb));
+            let Some((w, sb)) = bad else {
+                break;
+            };
+            cands.retain(|&k| k != (w, sb));
+            cur[w] |= 1 << sb;
+        }
+    }
     // on the whole graph: every waiter of every use behind a wait of the use's scoreboard on
     // every path from its setters (its own wait counts) -- a bit whose word is not, stays
     close(&arm, c, &waits, &bits, &mut cands, &[]);

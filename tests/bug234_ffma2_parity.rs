@@ -303,12 +303,20 @@ fn t234_5_donor_ur_form_law() {
         let got = decode(&t, mk(w96, ctl)).unwrap_or_else(|e| panic!("HOLE {glyph}: {e}"));
         assert_eq!(&got, glyph, "donor UR-form law broke @{ctl:#x}");
     }
-    // graft corners (arb234z): the donor UR row pins b88=1/b81=b82=b83=0 in
-    // and_base -> every off-cell word stays a fail-closed HOLE on purpose
+    // isa8 rebuilt FFMA2_R_R_UR_R (0xc49) from nvdisasm 13.3 measurement with all 7 mod_groups
+    // and all 21 operand fields (b81/b82/b83/b88 are measured lane-swizzle / .F32 selectors);
+    // frame bit b91 stays fail-closed.
+    assert!(
+        decode(&t, mk(W ^ (1u128 << 91), 0x100fe200)).is_err(),
+        "UR-form frame corner b91 must stay fail-closed on the donor table"
+    );
     for b in [81u32, 82, 83, 88] {
+        let w_corner = mk(W ^ (1u128 << b), 0x100fe200);
+        let got = decode(&t, w_corner)
+            .unwrap_or_else(|e| panic!("measured isa8 FFMA2_R_R_UR_R corner b{b} failed: {e}"));
         assert!(
-            decode(&t, mk(W ^ (1u128 << b), 0x100fe200)).is_err(),
-            "UR-form corner b{b} must stay fail-closed on the donor table"
+            got.starts_with("FFMA2 "),
+            "UR-form corner b{b} must decode cleanly as FFMA2, got `{got}`"
         );
     }
 }

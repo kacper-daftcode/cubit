@@ -185,7 +185,7 @@ fn t442_5_masked_mints_and_circles() {
 #[test]
 fn t442_6_source_manifest_and_invariants() {
     // Current byte-pinned cut; historical fixture provenance remains unchanged.
-    const CURRENT_VENDORED_CANON: &str = "21f7530792b276a4f17a3a963f82a5b42aa08b4f" /* 2026-11-06 T-11 (was c258f8a, T-10) */ /* 2026-11-06 T-10 (was b75cc20, T-9) */;
+    const CURRENT_VENDORED_CANON: &str = "052a5105c32eaeb803a09cb3d3b606ce215110c3" /* 2026-11-06 T-11 (was c258f8a, T-10) */ /* 2026-11-06 T-10 (was b75cc20, T-9) */;
 
     let m: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string("tables/SOURCE.json").unwrap()).unwrap();
@@ -349,7 +349,7 @@ fn t442_7_sm121a_key_census_and_donor_parity() {
     let i121 = raw121["instructions"].as_object().unwrap();
     assert_eq!(
         i121.len(),
-        1628, // +2 BAR.SYNC.DEFER_BLOCKING_{R_II,R} <- 2026-12-04: UIMNMX (-2) + UMEMSETS (+1) + UTMAPF (+2) + LDCU.256 (+1) = 1626
+        1631, // +3 isa8 <- +2 BAR.SYNC.DEFER_BLOCKING_{R_II,R} <- 2026-12-04: UIMNMX (-2) + UMEMSETS (+1) + UTMAPF (+2) + LDCU.256 (+1) = 1626
         "sm121a key census must equal the BUG-443 post state (8 T2 + 11 T3 noE-cross keys)"
     );
     let a = &i121["STG_ARURI_R"]["mod_groups"];

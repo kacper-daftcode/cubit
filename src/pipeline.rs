@@ -371,6 +371,7 @@ pub fn disassemble_section_frozen_lines(
     struct Dec {
         addr: u32,
         text: String,
+        lossless: String,
         sched: u64,
         unknown: bool,
         code: u128,
@@ -387,15 +388,23 @@ pub fn disassemble_section_frozen_lines(
         let lo = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
         let hi = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
         let code = ((hi as u128) << 64) | lo as u128;
-        let (text, unknown) = match index.decode(code, addr, table) {
-            Ok(d) => (format!("{d}"), false),
-            Err(_) => (format!("/* ? 0x{code:032x} */"), true),
+        let (text, lossless, unknown) = match index.decode(code, addr, table) {
+            Ok(d) => {
+                let ll = crate::printer::to_sass_lossless(&d);
+                (format!("{d}"), ll, false)
+            }
+            Err(_) => {
+                let raw = format!("/* ? 0x{code:032x} */");
+                (raw.clone(), raw, true)
+            }
         };
         let sched = (hi >> 41) & 0x1FFFF;
         let text = text.trim_end_matches(" ;").trim_end_matches(';').to_string();
+        let lossless = lossless.trim_end_matches(" ;").trim_end_matches(';').to_string();
         decoded.push(Dec {
             addr,
             text,
+            lossless,
             sched,
             unknown,
             code,
@@ -523,14 +532,34 @@ pub fn disassemble_section_frozen_lines(
                 lines.push(format!("{label}[{cc_str}] {} {ann} ;", d.text));
             }
             Err(_) => {
-                if warn_stderr {
-                    eprintln!(
-                        "  WARN [{kernel_name}] 0x{:04x}: decode->encode failed, \
-                               emitting __raw__: {:?}",
-                        d.addr, d.text
-                    );
+                // Retry with lossless spelling (e.g. `MUFU.RSQ R4, 0xffc00000F` for `0x908 -QNAN`,
+                // KNOWN_ISSUES A8) before falling back to `__raw__`.
+                let reenc_ll = if d.lossless != d.text {
+                    crate::parse_sass(&d.lossless, d.addr)
+                        .and_then(|insn| crate::encoder::encode_instruction(&insn, table))
+                        .ok()
+                } else {
+                    None
+                };
+                match reenc_ll {
+                    Some(rc) if (rc & !SCHED_MASK) == (d.code & !SCHED_MASK) => {
+                        lines.push(format!("{label}[{cc_str}] {} ;", d.lossless));
+                    }
+                    Some(rc) => {
+                        let ann = rsd_annotation(d.code, rc).unwrap_or_default();
+                        lines.push(format!("{label}[{cc_str}] {} {ann} ;", d.lossless));
+                    }
+                    None => {
+                        if warn_stderr {
+                            eprintln!(
+                                "  WARN [{kernel_name}] 0x{:04x}: decode->encode failed, \
+                                       emitting __raw__: {:?}",
+                                d.addr, d.text
+                            );
+                        }
+                        lines.push(format!("{label}__raw__0x{:032x} ;", d.code));
+                    }
                 }
-                lines.push(format!("{label}__raw__0x{:032x} ;", d.code));
             }
         }
     }

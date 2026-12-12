@@ -44,9 +44,15 @@ fn controlled_decode_render_reencode_and_fail_closed() {
                 if let Ok(d) = index.decode(word, 0, &table) {
                     assert!(!d.mod_group.split(',').any(|m| m == "S2_6"),
                         "{arch}: {word:032x} decodes through this candidate's group {}", d.mod_group);
-                    assert_eq!(cubit::printer::to_sass_lossless(&d), row["nvidia_sass"].as_str().unwrap(),
-                        "{arch}: sibling word {word:032x}");
-                    sibling += 1;
+                    if let Some(nv) = row["nvidia_sass"].as_str() {
+                        assert_eq!(cubit::printer::to_sass_lossless(&d), nv,
+                            "{arch}: sibling word {word:032x}");
+                        sibling += 1;
+                    } else {
+                        // isa8 adds silicon-verified E3M4 ([ACCEPTED-NO-TEXT] in nvdisasm).
+                        assert!(d.mod_group.split(',').any(|m| m == "E3M4"),
+                            "{arch}: unnamed word {word:032x} decoded through unexpected group {}", d.mod_group);
+                    }
                 }
                 continue;
             }

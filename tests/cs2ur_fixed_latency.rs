@@ -179,9 +179,11 @@ fn the_verifier_names_a_write_barrier_on_a_fixed_latency_special_register_read()
     for env in [&[("CUBIT_VERIFY", "1"), ("CUBIT_DEP_VERIFY", "1")][..], &[("CUBIT_VERIFY", "1"), ("CUBIT_DEP_VERIFY", "1"), ("CUBIT_SYNC_CLASSES", "1")][..]] {
         let (ok, log) = cubit(&["asm", "-t", TABLE, src.to_str().unwrap(), "-o", out.to_str().unwrap()], env);
         assert!(ok, "{log}");
-        // the table prices the pair whatever barrier the text gives the word: 2 issue cycles where the cell asks 6
-        assert!(log.contains("DEP_VERIFY 1 below a table cell"), "{env:?}: {log}");
+        // the table prices both pairs whatever barrier the text gives: CS2UR -> IADD.64 (2 < 6)
+        // and the frozen BEFORE snapshot's 64-bit ISETP.GT.U64.AND -> @P0 EXIT (13 < 14; A111)
+        assert!(log.contains("DEP_VERIFY 2 below a table cell"), "{env:?}: {log}");
         assert!(log.contains("CS2UR UR4, SR_GLOBALTIMERLO -> [7] IADD.64 R14, -R30, UR4") && log.contains("distance 2 < 6"), "{env:?}: {log}");
+        assert!(log.contains("ISETP.GT.U64.AND P0, PT, R14, UR6, PT -> [9] @P0 EXIT") && log.contains("distance 13 < 14"), "{env:?}: {log}");
         // the three counts do not see it: the reader waits the barrier the word "sets"
         assert!(log.contains("CUBIT_VERIFY: 0 unprotected RAW, 0 broken WAR, 0 recycle-stale"), "{env:?}: {log}");
         assert!(log.contains("FIXED-LATENCY BARRIER: insn[5] CS2UR carries write barrier 1"), "{env:?}: {log}");

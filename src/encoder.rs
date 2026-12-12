@@ -1847,6 +1847,25 @@ fn check_imnmx_sm103_erratum(insn: &Instruction, table: &IsaTable) -> Result<()>
     )
 }
 
+/// Fail-closed SM120 silicon trap guard for `LDCU.256` (`0xdac`, A111):
+/// live GB202GL / RTX PRO 6000 Blackwell silicon traps `CUDA_ERROR_ILLEGAL_INSTRUCTION (715)`
+/// and `Xid 13` on `LDCU.256`. Keep decode & print intact for RE while refusing assembly on
+/// `sm_120` (recommend `LDCU.128 (0x77ac)`). `sm_121a` stays allowed.
+fn check_ldcu256_sm120_erratum(insn: &Instruction, table: &IsaTable) -> Result<()> {
+    if table.target_sm() != 120 || insn.opcode != "LDCU" {
+        return Ok(());
+    }
+    let mods = crate::table::extract_mod_group(&insn.raw_text);
+    if !mods.split(',').any(|m| m == "256") {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "LDCU.256 (0xdac) is SILICON-ILLEGAL on sm_120 (GB202GL traps \
+         CUDA_ERROR_ILLEGAL_INSTRUCTION (715) / Xid 13; decode and printing remain intact for \
+         reverse engineering). Use LDCU.128 (0x77ac) on sm_120 instead."
+    )
+}
+
 /// BUG-088 (silicon, B300/sm_103a; from the b12-full-2
 /// preflight, extended into a full probe matrix 2026-08-22): wide
 /// const/shared-memory accesses enforce DESTINATION/DATA register alignment
@@ -2905,6 +2924,7 @@ fn encode_instruction_inner(
         check_mma_reg_alignment(insn)?;
         check_uplop3_lut_lattice(insn)?;
         check_imnmx_sm103_erratum(insn, table)?;
+        check_ldcu256_sm120_erratum(insn, table)?;
         check_efl2_addr_parity_sm103(insn, table)?;
         check_stg_desc_pair_parity_sm103(insn, table)?;
         check_ldg_desc_pair_parity_sm103(insn, table)?;
@@ -3056,12 +3076,25 @@ fn encode_instruction_inner(
             .join(".");
         candidates.push((format!("{clean_opcode}{sig64}"), mod_group.clone()));
         candidates.push((format!("{}{sig64}", insn.opcode), mod_group.clone()));
+        let plain64 = format!("{}{sig64}", clean_opcode.split('.').next().unwrap_or(""));
+        if let Some(ike64) = table.entries.get(&plain64) {
+            aruri64_key_present = Some(plain64.clone());
+            // Match unsorted modifier-group keys on `_ARURI64` (e.g. `ATOMG_P_R_ARURI64_R`
+            // `"E,ADD,GPU,STRONG"` vs sorted `"ADD,E,GPU,STRONG"`) before falling back to `_ARURI`.
+            if !mod_group.is_empty() && !ike64.mod_groups.contains_key(&mod_group) {
+                for raw_mg in ike64.mod_groups.keys() {
+                    if !raw_mg.is_empty() {
+                        let mut parts: Vec<&str> = raw_mg.split(',').collect();
+                        parts.sort_unstable();
+                        if parts.join(",") == mod_group {
+                            candidates.push((plain64.clone(), raw_mg.clone()));
+                        }
+                    }
+                }
+            }
+        }
         candidates.push((format!("{clean_opcode}{sig64}"), String::new()));
         candidates.push((format!("{}{sig64}", insn.opcode), String::new()));
-        let plain64 = format!("{}{sig64}", clean_opcode.split('.').next().unwrap_or(""));
-        if table.entries.contains_key(&plain64) {
-            aruri64_key_present = Some(plain64);
-        }
     }
     candidates.extend([
         (fk.clone(), mod_group.clone()),
@@ -6015,10 +6048,12 @@ fn op_f32_cast(insn: &Instruction, tok: i32) -> u64 {
 /// returns the kind tag (desc=0, gdesc=1, tmem=2, idesc=3) matching the
 /// hardware selector field derived from the B300 corpus (UTCQMMA operand 1).
 fn op_lbl_scrape(insn: &Instruction, tok: i32, pat: &str) -> u64 {
-    let s = match get_op(insn, tok) {
+    let raw_s = match get_op(insn, tok) {
         Some(Operand::Label(s)) => s.as_str(),
         _ => return 0,
     };
+    // Strip trailing descriptor operand modifiers such as `.A_KEEP` / `.A_REUSE` after `]`.
+    let s = raw_s.find(']').map(|i| &raw_s[..=i]).unwrap_or(raw_s);
     fn parse_body(s: &str) -> Option<(u64, u64, u64)> {
         // BUG-190: vendor elides the URZ base on tmem when an offset is
         // present (arb190a: `tmem[0x800]`, never `tmem[URZ+0x800]`); the
@@ -6250,7 +6285,7 @@ fn op_byte_sel(insn: &Instruction, tok: i32) -> u64 {
 }
 
 fn op_qmul4_sel(insn: &Instruction, tok: i32) -> Option<u64> {
-    if tok <= 0 || insn.opcode != "QMUL4" {
+    if tok <= 0 || !matches!(insn.opcode.as_str(), "QMUL4" | "QFMA4") {
         return None;
     }
     let text = GUARD_PREFIX_RE.replace(insn.raw_text.trim().trim_end_matches(';').trim(), "");
@@ -6261,7 +6296,7 @@ fn op_qmul4_sel(insn: &Instruction, tok: i32) -> Option<u64> {
 }
 
 fn op_qadd4_sel(insn: &Instruction, tok: i32, selectors: &[&str]) -> Option<u64> {
-    if tok <= 0 || insn.opcode != "QADD4" {
+    if tok <= 0 || !matches!(insn.opcode.as_str(), "QADD4" | "QFMA4") {
         return None;
     }
     let text = GUARD_PREFIX_RE.replace(insn.raw_text.trim().trim_end_matches(";").trim(), "");

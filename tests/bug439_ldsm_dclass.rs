@@ -138,7 +138,7 @@ fn t439_5_source_manifest_and_invariants() {
         src["base_revision"]
             .as_str()
             .unwrap()
-            .starts_with("21f7530792b276a4f17a3a963f82a5b42aa08b4f") /* 2026-11-06 T-11 (was c258f8a, T-10) */, // ride F2-iter278 (BUG-467 canonical graft 668f842; was 67b54f4 BUG-466)
+            .starts_with("052a5105c32eaeb803a09cb3d3b606ce215110c3") /* 2026-11-06 T-11 (was c258f8a, T-10) */, // ride F2-iter278 (BUG-467 canonical graft 668f842; was 67b54f4 BUG-466)
         "SOURCE.json must pin canonical 57e7ecd [was ffa3244 = BUG-441, bb1ba6c = BUG-438, 54c5b02 = BUG-439, 3032686 = BUG-423, 61858fb = BUG-433, 0a6b178 = BUG-435+434+435b, 1810912 = 435+434 hop, 70eb0fe = BUG-416, 52cb73c = BUG-425+425b] (BUG-442 graft F2-iter246 z atrybucja; ride-chain): {:?}",
         src["base_revision"]
     );
@@ -246,7 +246,7 @@ fn t439_6_key_census_unchanged() {
         serde_json::from_str(&cubit::table::read_table_text("tables/sm121a.json").unwrap()).unwrap();
     assert_eq!(
         raw["instructions"].as_object().unwrap().len(),
-        1628, // 2026-12-04: UIMNMX (-2) + UMEMSETS (+1) + UTMAPF (+2) + LDCU.256 (+1) = 1626
+        1631, // 2026-12-12 isa8 (+3): UIMNMX (-2) + UMEMSETS (+1) + UTMAPF (+2) + LDCU.256 (+1) = 1626
         "sm121a key census must equal the BUG-443 post state (8 T2 + 11 T3 noE-cross keys; 442->443)"
     );
 }

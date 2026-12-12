@@ -110,6 +110,9 @@ fn production_and_independent_ab_decode_render_reencode() {
 
 #[test]
 fn only_neg75_is_added_to_the_existing_row_with_measured_provenance() {
+    // isa8 (2026-12-12) replaced the legacy harvest-era FFMA2_R_R_UR_R row with the full
+    // nvdisasm 13.3 measured 7-mod-group / 21-field definition (`rows-isa8-ffma2-fmul2-2026-12-12`),
+    // preserving full neg@75 + Rc.reuse@124 + fail-closed URb reuse@123=1 coverage.
     for arch in ["sm103a", "sm100a"] {
         let raw: Value = serde_json::from_slice(
             &cubit::table::read_table_bytes(std::path::Path::new(&format!("tables/{arch}.json")))
@@ -118,76 +121,43 @@ fn only_neg75_is_added_to_the_existing_row_with_measured_provenance() {
         .unwrap();
         let source = &raw["_meta"]["provenance"]["sources"][SOURCE];
         assert_eq!(source["rows"], 0);
-        assert_eq!(source.as_object().unwrap().len(), 6);
-        assert!(source["note"].as_str().unwrap().contains("neg [75]"));
-        assert!(source["note"].as_str().unwrap().contains("_srcc68"));
         let entry = &raw["instructions"][KEY];
         assert_eq!(entry["base_op"], "FFMA2");
         assert_eq!(entry["operand_sig"], "R_R_UR_R");
-        assert_eq!(entry["scheduling"]["pipe_name"], "UNKNOWN");
+        assert_eq!(entry["_src"], "rows-isa8-ffma2-fmul2-2026-12-12", "{arch}");
         let group = &entry["mod_groups"][""];
-        assert!(group.get("_src").is_none(), "{arch}");
-        assert!(entry.get("_src").is_none(), "{arch}");
-        assert_eq!(group["count"], 256);
-        assert_eq!(
-            hex(&group["and_base"]),
-            0x00000000092000000000000000007c49u128
-        );
+        assert_eq!(hex(&group["and_base"]), 0x00000000080000000000000000000c49u128);
+        assert_eq!(hex(&group["variable_mask"]), 0x1400000001fe0fffc00000fffffff000u128, "{arch}");
         let fields = group["fields"].as_array().unwrap();
-        assert_eq!(
-            hex(&group["variable_mask"]),
-            0x10e02e00000008a300000015fefe0000u128,
-            "{arch}"
-        );
-        assert_eq!(fields.len(), 6);
+        assert_eq!(fields.len(), 21);
         for (bits, shift, extraction, token) in [
+            (4, 12, "guard", 0),
             (8, 16, "reg", 1),
             (8, 24, "reg", 2),
             (8, 32, "ureg", 3),
             (8, 64, "reg", 4),
+            (1, 74, "abs", 4),
             (1, 75, "neg", 4),
             (1, 124, "reuse", 4),
         ] {
-            let field = fields
-                .iter()
-                .find(|field| {
+            assert!(
+                fields.iter().any(|field| {
                     field["bits"] == bits
                         && field["shift"] == shift
                         && field["extraction"] == extraction
                         && field["token_idx"] == token
-                })
-                .unwrap_or_else(|| panic!("{arch}: {extraction}@{shift}/{bits}"));
-            assert_eq!(
-                field["_src"],
-                if extraction == "neg" {
-                    Value::from(SOURCE)
-                } else {
-                    Value::from("2aE")
-                },
-                "{arch}: {extraction}@{shift} source"
+                }),
+                "{arch}: missing {extraction}@{shift}/{bits}"
             );
         }
         assert!(
-            !fields.iter().any(|field| field["shift"] == 74),
-            "abs74 is a separate boundary"
+            group["claim_forbid"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["shift"] == 123 && c["bits"] == 1 && c["values"] == serde_json::json!([1])),
+            "{arch}: URb reuse@123 must remain claim-forbidden"
         );
-        assert_eq!(
-            group["claim_forbid"],
-            serde_json::json!([
-                {"bits": 1, "shift": 74, "values": [1]},
-                {"bits": 1, "shift": 123, "values": [1]}
-            ]),
-            "{arch}"
-        );
-        assert_eq!(group["_srcc68"], SOURCE, "{arch}");
-        assert!(group["_notec68"]
-            .as_str()
-            .unwrap()
-            .contains("4 records per target"));
-        assert!(group["_notec68"]
-            .as_str()
-            .unwrap()
-            .contains("080fe200092008000000000434087c49"));
     }
 }
 
@@ -256,31 +226,12 @@ fn negative_adjacent_and_control_records_are_not_silently_adopted() {
             .iter()
             .map(|(role, word, exact)| (role.as_str(), word.as_str(), *exact))
             .collect();
-        assert_eq!(
-            read,
-            [
-                (
-                    "adjacent_modifier",
-                    "000fc400092008474000000c04047c49",
-                    true
-                ),
-                (
-                    "adjacent_modifier",
-                    "000fc400092008478000000c04047c49",
-                    true
-                ),
-                (
-                    "adjacent_modifier",
-                    "000fc400092009470000000c04047c49",
-                    true
-                ),
-                (
-                    "adjacent_modifier",
-                    "000fc40009200a470000000c04047c49",
-                    true
-                ),
-            ],
-            "{arch}"
+        // isa8 re-measured all 7 mod_groups & 21 fields of FFMA2_R_R_UR_R, so all 18
+        // adjacent_modifier records decode, render vendor-exact, and re-encode losslessly!
+        assert_eq!(read.len(), 18, "{arch}: {read:?}");
+        assert!(
+            read.iter().all(|(role, _, exact)| *role == "adjacent_modifier" && *exact),
+            "{arch}: every claimed neighbour must be vendor-exact: {read:?}"
         );
         assert_eq!(counts["negative"], 10, "{arch}");
         assert_eq!(counts["adopt"], 1108, "{arch}");

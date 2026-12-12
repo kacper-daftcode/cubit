@@ -169,7 +169,7 @@ fn existing_scaled_unpack_row_and_selector_fields_remain_unchanged() {
         let key = &raw["instructions"]["F2FP_R_R_R"];
         assert_eq!(
             key["mod_groups"].as_object().unwrap().len(),
-            if name == "sm103a" { 35 } else { 27 }
+            if name == "sm103a" { 48 } else { 40 }
         );
         let fields = key["mod_groups"]["BF16,E2M1,UNPACK_B"]["fields"]
             .as_array()
