@@ -1513,8 +1513,8 @@ fn sched2_raw_deficit(insns: &[Instruction], st: &SchedulerState, cons: usize, r
         .and_then(|s| s.parse().ok()).unwrap_or(7usize);
     let mut need: usize = 0;
     for (is_u, reg) in src_regs(&insns[cons]) {
-        if reg >= PRED_KEY {
-            // predicate RAW
+        if !is_u && reg >= PRED_KEY {
+            // vector predicate RAW (uniform predicates UP0..UP6 live at ureg_defs[256..263])
             if let Some(pd) = st.pred_defs.get((reg - PRED_KEY) as usize).and_then(|d| d.as_ref()) {
                 let lat = if pd.is_carry {
                     if cons_is_ctrl { LATENCY_CARRY_PRED_BRANCH as usize } else { LATENCY_ALU as usize }
@@ -3497,8 +3497,17 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
             }
         }
         // 2) check sources.
+        let fmt_reg = |is_u: bool, reg: u16| -> String {
+            if is_u && reg >= UPRED_KEY {
+                format!("UP{}", reg - UPRED_KEY)
+            } else if is_u {
+                format!("UR{reg}")
+            } else {
+                format!("R{reg}")
+            }
+        };
         for (is_u, reg) in src_regs(insn) {
-            if reg >= PRED_KEY { continue; } // predicate — no barrier mechanism
+            if !is_u && reg >= PRED_KEY { continue; } // vector predicate — no barrier mechanism
             let owner = if is_u { ureg_owner.get(reg as usize).copied().flatten() }
                         else { gpr_owner[reg as usize] };
             if let Some((pidx, maybe_wb, pclock)) = owner {
@@ -3512,9 +3521,9 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
                             let key = (insn.addr, is_u, reg);
                             if seen.insert(key) {
                                 unwaited.insert(key);
-                                out.push(HazardReport { frozen, msg: format!("RAW @0x{:04x} {:38} reads {}{} <- 0x{:04x} {} (wb{}, NOT waited)",
+                                out.push(HazardReport { frozen, msg: format!("RAW @0x{:04x} {:38} reads {} <- 0x{:04x} {} (wb{}, NOT waited)",
                                     insn.addr, insn.raw_text.split('/').next().unwrap_or(&insn.opcode).trim(),
-                                    if is_u {"UR"} else {"R"}, reg,
+                                    fmt_reg(is_u, reg),
                                     insns[pidx].addr, insns[pidx].opcode, b)});
                             }
                         }
@@ -3527,9 +3536,9 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
                         if is_long_latency(pop) && my_clock.saturating_sub(pclock) < NOBAR_FLOOR {
                             let key = (insn.addr, is_u, reg);
                             if seen.insert(key) {
-                                out.push(HazardReport { frozen, msg: format!("RAW @0x{:04x} {:38} reads {}{} <- 0x{:04x} {} (NO barrier, gap {}cy < {}cy floor)",
+                                out.push(HazardReport { frozen, msg: format!("RAW @0x{:04x} {:38} reads {} <- 0x{:04x} {} (NO barrier, gap {}cy < {}cy floor)",
                                     insn.addr, insn.raw_text.split('/').next().unwrap_or(&insn.opcode).trim(),
-                                    if is_u {"UR"} else {"R"}, reg,
+                                    fmt_reg(is_u, reg),
                                     insns[pidx].addr, insns[pidx].opcode,
                                     my_clock.saturating_sub(pclock), NOBAR_FLOOR)});
                             }
@@ -3576,12 +3585,12 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
         // 3) record defs.
         let wb = if insn.ctrl.write_bar < NUM_BARRIERS as u8 { Some(insn.ctrl.write_bar) } else { None };
         for (is_u, reg) in dest_regs(insn) {
-            if reg >= PRED_KEY {
+            if !is_u && reg >= PRED_KEY {
                 // predicate defs for the BUG-062 flag-latency audit: only the
                 // silicon-measured producer classes (ISETP*/PLOP3* family of the
                 // i134 census) register a floor; any other predicate writer makes
                 // the producer unknown (None) so unmeasured classes stay silent.
-                if !is_u && reg < PRED_KEY + 7 {
+                if reg < PRED_KEY + 7 {
                     let op = insn.opcode.as_str();
                     pred_owner[(reg - PRED_KEY) as usize] =
                         if op.starts_with("ISETP") || op.starts_with("PLOP3") {
@@ -3676,17 +3685,18 @@ pub fn report_hazards_on_paths(insns: &[Instruction]) -> PathHazards {
         return none(walk.len());
     }
     let key = |is_u: bool, reg: u16| -> Option<usize> {
-        if reg >= PRED_KEY {
+        if !is_u && reg >= PRED_KEY {
             None
         } else if is_u {
-            ((reg as usize) < 72).then_some(256 + reg as usize)
+            // Full sm_103a uniform domain: UR0..UR254 (0..255) and UP0..UP6 (256..263).
+            ((reg as usize) < 264).then_some(256 + reg as usize)
         } else {
             ((reg as usize) < 256).then_some(reg as usize)
         }
     };
     // the pairs: one for every register a scoreboarded producer writes
     let mut pairs: Vec<(usize, usize)> = Vec::new();
-    let mut of_key: Vec<Vec<usize>> = vec![Vec::new(); 256 + 72];
+    let mut of_key: Vec<Vec<usize>> = vec![Vec::new(); 256 + 264];
     let mut of_bar: [Vec<usize>; NUM_BARRIERS] = std::array::from_fn(|_| Vec::new());
     let mut of_word: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, x) in insns.iter().enumerate() {
@@ -3803,14 +3813,20 @@ pub fn report_hazards_on_paths(insns: &[Instruction]) -> PathHazards {
             }
             let p = pairs[first].1;
             let more = if pending.len() > 1 { format!(", and {} more producer(s)", pending.len() - 1) } else { String::new() };
+            let reg_label = if is_u && reg >= UPRED_KEY {
+                format!("UP{}", reg - UPRED_KEY)
+            } else if is_u {
+                format!("UR{reg}")
+            } else {
+                format!("R{reg}")
+            };
             added.push(HazardReport {
                 frozen: x.hand_sched || insns[p].hand_sched,
                 msg: format!(
-                    "RAW @0x{:04x} {:38} reads {}{} <- 0x{:04x} {} (wb{}, NOT waited on a path{})",
+                    "RAW @0x{:04x} {:38} reads {} <- 0x{:04x} {} (wb{}, NOT waited on a path{})",
                     x.addr,
                     x.raw_text.split('/').next().unwrap_or(&x.opcode).trim(),
-                    if is_u { "UR" } else { "R" },
-                    reg,
+                    reg_label,
                     insns[p].addr,
                     insns[p].opcode,
                     insns[p].ctrl.write_bar,

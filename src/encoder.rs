@@ -13,6 +13,26 @@ use crate::table::{Extraction, Field, IsaTable, QADD4_RA_SELECTORS, QADD4_RC_SEL
 use anyhow::{Context, Result};
 use std::sync::LazyLock;
 
+fn env_os_gated(key: &str) -> Option<std::ffi::OsString> {
+    if crate::scheduling_pass::is_env_free() {
+        None
+    } else {
+        std::env::var_os(key)
+    }
+}
+
+fn env_var_gated(key: &str) -> Option<String> {
+    if crate::scheduling_pass::is_env_free() {
+        None
+    } else {
+        std::env::var(key).ok()
+    }
+}
+
+fn errata_enabled() -> bool {
+    env_os_gated("CUBIT_DISABLE_ERRATA").is_none()
+}
+
 // These raw-text scrapers are called repeatedly for each instruction and
 // operand suffix. Compile the fixed patterns once; every match and every
 // semantic/fit/errata check still runs for every instruction.
@@ -1340,7 +1360,7 @@ pub fn errata_warnings(insn: &Instruction, table: &IsaTable) -> Vec<String> {
     // 64-bit address computation, so the even-register idiom is not reported. An odd
     // base of any of its pairs is refused by check_imad_wide_odd_pair (measured to fault
     // in every form). CUBIT_NOTE_IDIOMS=1 prints an informational note for the even idiom.
-    if std::env::var_os("CUBIT_DISABLE_ERRATA").is_none() && std::env::var_os("CUBIT_NOTE_IDIOMS").is_some() {
+    if errata_enabled() && env_os_gated("CUBIT_NOTE_IDIOMS").is_some() {
         if let Some((d, Some(c), _)) = imad_wide_pairs(insn, table) {
             if d % 2 == 0 && c % 2 == 0 {
                 out.push(format!(
@@ -1353,7 +1373,7 @@ pub fn errata_warnings(insn: &Instruction, table: &IsaTable) -> Vec<String> {
         }
     }
     // BUG-034: dead-write dest-UP selector (see helper; corpus-legal, so WARN).
-    if std::env::var_os("CUBIT_DISABLE_ERRATA").is_none() {
+    if errata_enabled() {
         if let Some(w) = bug034_dead_write_dest_up(insn, table) {
             out.push(w);
         }
@@ -1717,8 +1737,8 @@ fn check_imad_wide_odd_pair(insn: &Instruction, table: &IsaTable) -> Result<()> 
 /// What must not happen is a kernel FILE that faults at launch.
 pub fn check_register_grid_sm120(insn: &Instruction, table: &IsaTable) -> Result<()> {
     if table.target_sm() != 120
-        || std::env::var_os("CUBIT_ALLOW_OFF_GRID").is_some()
-        || std::env::var_os("CUBIT_DISABLE_ERRATA").is_some()
+        || env_os_gated("CUBIT_ALLOW_OFF_GRID").is_some()
+        || !errata_enabled()
     {
         return Ok(());
     }
@@ -1838,7 +1858,7 @@ fn check_guarded_atomic_sm103(insn: &Instruction, table: &IsaTable) -> Result<()
     }
     // Opt-in escape hatch strictly for re-scheduling verified ptxas template cubins
     // (where non-CC bit invariance against the original cubin is verified externally).
-    if std::env::var("CUBIT_ALLOW_TEMPLATE_GUARDED_ATOMIC").ok().as_deref() == Some("1") {
+    if env_var_gated("CUBIT_ALLOW_TEMPLATE_GUARDED_ATOMIC").as_deref() == Some("1") {
         return Ok(());
     }
     let mods = crate::table::extract_mod_group(&insn.raw_text);
@@ -2890,7 +2910,7 @@ fn encode_instruction_inner(
     // Fail-closed operand errata (parser-level admission can't error here: the
     // .sass file reader silently drops lines whose parse fails — so the encoder
     // is the last place that can refuse a bad instruction noisily).
-    if std::env::var_os("CUBIT_DISABLE_ERRATA").is_none() {
+    if errata_enabled() {
         check_pred_literal_errata(insn)?;
         check_mma_reg_alignment(insn)?;
         check_uplop3_lut_lattice(insn)?;
@@ -3380,7 +3400,7 @@ fn encode_instruction_inner(
     // BUG-002 guard: IMAD.HI text must never ride an entry that does not
     // encode the HI modifier (silicon: such words are IMAD.WIDE.U32 and
     // clobber Rd+1).
-    if std::env::var_os("CUBIT_DISABLE_ERRATA").is_none() {
+    if errata_enabled() {
         check_imad_hi_erratum(insn, table, entry)?;
     }
     check_native_imad_hi_modifiers(insn, table, entry)?;
@@ -3438,7 +3458,7 @@ fn encode_instruction_inner(
     // BUG-272: bare-register operand suffixes the winning row cannot consume
     // must fail closed instead of being silently dropped (see the gate).
     check_operand_suffixes(insn, entry, crate::table::is_sm103a_encoding_family(table.ef_flags))?;
-    if std::env::var("CUBIT_DEBUG_LOOKUP").is_ok() {
+    if env_var_gated("CUBIT_DEBUG_LOOKUP").is_some() {
         eprintln!(
             "[lookup] fk={} key={} mod_group={:?} -> fields={:?}",
             fk,
@@ -3713,7 +3733,7 @@ fn encode_instruction_inner(
     // `-Rb` / `|Rb|` would assemble to the unsigned word -- the silent sign-drop the LEA / I2I / I2IP arms refuse.
     // 2026-11-09 (session T-25): on the other tables the rule follows the row -- a measured IMAD row (`row_probe`) refuses the
     // sign it has no field for, exactly as on sm120; a harvest row keeps the generic window until its measurement.
-    if std::env::var_os("CUBIT_DEBUG_ENCODE").is_some() {
+    if env_os_gated("CUBIT_DEBUG_ENCODE").is_some() {
         eprintln!("DBG entry key={} mg={} row_probe={} fields={}", selected_key, selected_mg, entry.row_probe, entry.fields.len());
     }
     if insn.opcode == "IMAD" && (table.target_sm() == 120 || entry.row_probe) {
@@ -4393,7 +4413,7 @@ fn encode_instruction_inner(
 
     let lo64 = code as u64;
     let lo32_hi = hi64 as u32;
-    if std::env::var("CUBIT_ENCDBG").is_ok() {
+    if env_var_gated("CUBIT_ENCDBG").is_some() {
         let sched_encoded = scheduling::encode_sched_upper32(&insn.ctrl);
         eprintln!("[encoder] {} static={is_fully_static} sched=0x{sched_encoded:08x} final=0x{final_upper32:08x} ctrl.wait=0x{:02x} ctrl.wbar={}",
                   insn.opcode, insn.ctrl.wait_mask, insn.ctrl.write_bar);
@@ -4419,7 +4439,7 @@ fn encode_instruction_inner(
     // lacks a negation encoding must not silently degrade to the non-negated
     // predicate. Runs after the full pipeline; skipped for __raw__ (no
     // operands) and for the internal flipped-variant re-encodes.
-    if run_errata_checks && std::env::var_os("CUBIT_DISABLE_ERRATA").is_none() {
+    if run_errata_checks && errata_enabled() {
         check_pred_neg_encoded(insn, table, out)?;
     }
     // BUG-132 (fail-closed): silent modifier drop. The lookup chain falls
@@ -4443,7 +4463,7 @@ fn encode_instruction_inner(
     // silently LESS. Runs after the full pipeline so the `!rsd` overlay is
     // visible to the decoder.
     if run_errata_checks
-        && std::env::var_os("CUBIT_DISABLE_ERRATA").is_none()
+        && errata_enabled()
         && selected_mg != mod_group
     {
         verify_mod_group_retained(insn, table, out, &mod_group, &selected_mg)?;
@@ -4467,7 +4487,7 @@ fn encode_instruction_inner(
     // other byte-production gates. Intentional raw words belong in
     // explicit __raw__0x... lines (BUG-043 doctrine), which bypass encode.
     if run_errata_checks
-        && std::env::var_os("CUBIT_DISABLE_ERRATA").is_none()
+        && errata_enabled()
         && matches!(fit_lint_mode(), FitLintMode::Hard)
         && insn.rsd.as_ref().map(|v| v.is_empty()).unwrap_or(true)
     {
@@ -4543,6 +4563,9 @@ enum FitLintMode {
 }
 
 fn fit_lint_mode() -> FitLintMode {
+    if crate::scheduling_pass::is_env_free() {
+        return FitLintMode::Hard;
+    }
     use std::sync::OnceLock;
     static MODE: OnceLock<FitLintMode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("CUBIT_FIT_LINT").as_deref() {

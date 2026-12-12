@@ -860,7 +860,9 @@ pub fn certified_xfer(insn: &Instruction) -> Option<Xfer> {
             }
             (Some(Operand::UPred { .. }), Some(Operand::UReg { num, is_zero: false, .. })) => {
                 let k = (true, *num as u16);
-                let read_elsewhere = insn.operands.iter().skip(2).any(|o| matches!(o, Operand::UReg { num: n, .. } if n == num));
+                let read_elsewhere = insn.operands.iter().skip(2).any(|o| {
+                    matches!(o, Operand::UReg { num: n, is_zero: false, .. } if n == num)
+                });
                 if !read_elsewhere {
                     uses.retain(|x| *x != k);
                 }

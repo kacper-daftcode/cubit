@@ -248,45 +248,60 @@ impl NvInfoSection {
 
         while off + 4 <= data.len() {
             let fmt_byte = data[off];
+            if fmt_byte == 0 && data[off..].iter().all(|&b| b == 0) {
+                // Trailing zero padding at end of section.
+                off = data.len();
+                break;
+            }
             let attr = data[off + 1] as u16;  // single-byte attr in real NVIDIA format
 
             let (fmt, data_bytes, next_off) = match fmt_byte {
                 0x04 => {
                     // SVAL: [0x04][attr][size_lo][size_hi][data...] aligned to 4
                     let size = u16::from_le_bytes([data[off+2], data[off+3]]) as usize;
-                    let end = (off + 4 + size).min(data.len());
+                    let end = off
+                        .checked_add(4)
+                        .and_then(|p| p.checked_add(size))
+                        .ok_or_else(|| anyhow::anyhow!("EIATTR SVAL size overflow at 0x{off:x} in {name}"))?;
+                    if end > data.len() {
+                        anyhow::bail!(
+                            "truncated EIATTR SVAL record (attr 0x{attr:02x}, size {size} > remaining {}) at 0x{off:x} in {name}",
+                            data.len().saturating_sub(off + 4)
+                        );
+                    }
                     let d = data[off+4..end].to_vec();
-                    let next = (off + 4 + size + 3) & !3;
+                    let next = (end + 3) & !3;
                     (EiFmt::SVal, d, next)
                 }
                 0x02 => {
                     // fmt 2 = EIFMT_BVAL: [0x02][attr][val][pad] (4 bytes); both
                     // bytes are kept (`as_u8` reads the value byte).
-                    let d = if off + 4 <= data.len() {
-                        data[off+2..off+4].to_vec()
-                    } else { vec![0, 0] };
+                    let d = data[off+2..off+4].to_vec();
                     (EiFmt::BVal, d, off + 4)
                 }
                 0x03 => {
                     // fmt 3 = EIFMT_HVAL in cuobjdump's naming: [0x03][attr][val_lo][val_hi]
                     // (CBANK_PARAM_SIZE 0x300 of the DeepGEMM MQA kernels, MAXREG_COUNT,
                     // SPARSE_MMA_MASK). Both value bytes are kept; `as_u8` reads the low one.
-                    let d = if off + 4 <= data.len() {
-                        data[off+2..off+4].to_vec()
-                    } else { vec![0, 0] };
+                    let d = data[off+2..off+4].to_vec();
                     (EiFmt::HVal, d, off + 4)
                 }
                 0x01 => {
                     // fmt 1 = EIFMT_NVAL (REG_RECONFIG, RESERVED_SMEM_USED, TCGEN05_1CTA_USED):
                     // no value; the two bytes after the attribute are zero.
-                    let val = if off + 3 <= data.len() { data[off+2] } else { 0 };
+                    let val = data[off+2];
                     (EiFmt::NVal, vec![val], off + 4)
                 }
-                _ => { off += 4; continue; }
+                other => {
+                    anyhow::bail!("unknown EIATTR format byte 0x{other:02x} at offset 0x{off:x} in {name}");
+                }
             };
 
             records.push(EiRecord { attr, fmt, data: data_bytes });
             off = next_off;
+        }
+        if off < data.len() && data[off..].iter().any(|&b| b != 0) {
+            anyhow::bail!("truncated trailing EIATTR record at offset 0x{off:x} in {name}");
         }
 
         Ok(NvInfoSection { name: name.to_string(), records })
@@ -1065,69 +1080,112 @@ impl KernelMeta {
 
 /// Extract kernel metadata from cubin bytes by finding .nv.info sections.
 pub fn parse_cubin_metadata(elf_data: &[u8]) -> Result<BTreeMap<String, KernelMeta>> {
-    // Minimal ELF64 parser to find .nv.info sections
-    if elf_data.len() < 64 || &elf_data[..4] != b"\x7fELF" {
+    // Minimal ELF64 parser to find .nv.info sections (all slices bounds-checked via `.get`).
+    if elf_data.len() < 64 || elf_data.get(..4) != Some(b"\x7fELF".as_slice()) {
         anyhow::bail!("not a valid ELF file");
     }
 
-    let e_shoff = u64::from_le_bytes(elf_data[40..48].try_into()?) as usize;
-    let e_shnum = u16::from_le_bytes(elf_data[60..62].try_into()?) as usize;
-    let e_shentsize = u16::from_le_bytes(elf_data[58..60].try_into()?) as usize;
-    let e_shstrndx = u16::from_le_bytes(elf_data[62..64].try_into()?) as usize;
+    let read_u16 = |off: usize| -> Result<u16> {
+        let b = elf_data.get(off..off + 2).context("ELF header u16 out of bounds")?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    };
+    let read_u32 = |off: usize| -> Result<u32> {
+        let b = elf_data.get(off..off + 4).context("ELF u32 out of bounds")?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let read_u64 = |off: usize| -> Result<u64> {
+        let b = elf_data.get(off..off + 8).context("ELF u64 out of bounds")?;
+        Ok(u64::from_le_bytes(b.try_into()?))
+    };
+
+    let e_shoff = read_u64(40)? as usize;
+    let e_shentsize = read_u16(58)? as usize;
+    let e_shnum = read_u16(60)? as usize;
+    let e_shstrndx = read_u16(62)? as usize;
+
+    if e_shnum == 0 {
+        return Ok(BTreeMap::new());
+    }
+    if e_shentsize < 64 {
+        anyhow::bail!("invalid ELF64 e_shentsize {e_shentsize}");
+    }
+    if e_shstrndx >= e_shnum {
+        anyhow::bail!("ELF e_shstrndx {e_shstrndx} >= e_shnum {e_shnum}");
+    }
+    let sh_table_end = e_shnum
+        .checked_mul(e_shentsize)
+        .and_then(|sz| e_shoff.checked_add(sz))
+        .context("ELF section header table overflow")?;
+    if sh_table_end > elf_data.len() {
+        anyhow::bail!("ELF section header table extends past EOF");
+    }
 
     // Section header string table
     let shstr_hdr = e_shoff + e_shstrndx * e_shentsize;
-    let shstr_off = u64::from_le_bytes(elf_data[shstr_hdr + 24..shstr_hdr + 32].try_into()?) as usize;
-    let shstr_size = u64::from_le_bytes(elf_data[shstr_hdr + 32..shstr_hdr + 40].try_into()?) as usize;
-    let shstr = &elf_data[shstr_off..shstr_off + shstr_size];
+    let shstr_off = read_u64(shstr_hdr + 24)? as usize;
+    let shstr_size = read_u64(shstr_hdr + 32)? as usize;
+    let shstr_end = shstr_off.checked_add(shstr_size).context(".shstrtab offset overflow")?;
+    let shstr = elf_data
+        .get(shstr_off..shstr_end)
+        .context(".shstrtab extends past EOF")?;
 
     let get_string = |offset: usize| -> String {
-        let end = shstr[offset..].iter().position(|&b| b == 0).unwrap_or(0) + offset;
-        String::from_utf8_lossy(&shstr[offset..end]).to_string()
+        let Some(tail) = shstr.get(offset..) else { return String::new() };
+        let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        String::from_utf8_lossy(&tail[..len]).to_string()
     };
 
     // Find .nv.info sections
     let mut global_info = None;
     let mut kernel_infos: BTreeMap<String, NvInfoSection> = BTreeMap::new();
-    // Function symbol indices (the first word of REGCOUNT / FRAME_SIZE /
-    // MIN_STACK_SIZE records in the global .nv.info names a .symtab entry).
+    // Function symbol indices (STT_FUNC only; the first word of REGCOUNT / FRAME_SIZE /
+    // MIN_STACK_SIZE records in the global .nv.info names a .symtab STT_FUNC entry).
     let mut symbol_index: BTreeMap<String, u32> = BTreeMap::new();
 
     for i in 0..e_shnum {
         let sh = e_shoff + i * e_shentsize;
-        if sh + 64 > elf_data.len() { break; }
-        let sh_name_off = u32::from_le_bytes(elf_data[sh..sh + 4].try_into()?) as usize;
-        let sh_type = u32::from_le_bytes(elf_data[sh + 4..sh + 8].try_into()?);
-        let sh_offset = u64::from_le_bytes(elf_data[sh + 24..sh + 32].try_into()?) as usize;
-        let sh_size = u64::from_le_bytes(elf_data[sh + 32..sh + 40].try_into()?) as usize;
-        let sh_link = u32::from_le_bytes(elf_data[sh + 40..sh + 44].try_into()?) as usize;
-        let sh_entsize = u64::from_le_bytes(elf_data[sh + 56..sh + 64].try_into()?) as usize;
+        let sh_name_off = read_u32(sh)? as usize;
+        let sh_type = read_u32(sh + 4)?;
+        let sh_offset = read_u64(sh + 24)? as usize;
+        let sh_size = read_u64(sh + 32)? as usize;
+        let sh_link = read_u32(sh + 40)? as usize;
+        let sh_entsize = read_u64(sh + 56)? as usize;
+        let name = get_string(sh_name_off);
 
-        if sh_type == 2 && sh_entsize >= 24 && sh_link < e_shnum {
-            // SHT_SYMTAB: names live in the linked string table
+        if sh_type == 2 && !name.contains("merc") && sh_entsize >= 24 && sh_link < e_shnum {
+            // SHT_SYMTAB: names live in the linked string table; record STT_FUNC symbols only.
             let link = e_shoff + sh_link * e_shentsize;
-            let str_off = u64::from_le_bytes(elf_data[link + 24..link + 32].try_into()?) as usize;
-            let str_size = u64::from_le_bytes(elf_data[link + 32..link + 40].try_into()?) as usize;
-            if str_off + str_size <= elf_data.len() && sh_offset + sh_size <= elf_data.len() {
-                let strtab = &elf_data[str_off..str_off + str_size];
-                for (idx, sym) in elf_data[sh_offset..sh_offset + sh_size].chunks_exact(sh_entsize).enumerate() {
-                    let st_name = u32::from_le_bytes(sym[..4].try_into()?) as usize;
-                    if st_name == 0 || st_name >= strtab.len() { continue; }
-                    let end = strtab[st_name..].iter().position(|&b| b == 0).map_or(strtab.len(), |p| st_name + p);
-                    let sym_name = String::from_utf8_lossy(&strtab[st_name..end]).to_string();
-                    symbol_index.entry(sym_name).or_insert(idx as u32);
+            let str_off = read_u64(link + 24)? as usize;
+            let str_size = read_u64(link + 32)? as usize;
+            let str_end = str_off.checked_add(str_size).context(".strtab offset overflow")?;
+            let sym_end = sh_offset.checked_add(sh_size).context(".symtab offset overflow")?;
+            let strtab = elf_data.get(str_off..str_end).context(".strtab extends past EOF")?;
+            let sym_bytes = elf_data.get(sh_offset..sym_end).context(".symtab extends past EOF")?;
+            for (idx, sym) in sym_bytes.chunks_exact(sh_entsize).enumerate() {
+                let st_info = sym[4];
+                if (st_info & 0x0f) != 2 {
+                    continue; // STT_FUNC only
                 }
+                let st_name = u32::from_le_bytes([sym[0], sym[1], sym[2], sym[3]]) as usize;
+                if st_name == 0 || st_name >= strtab.len() { continue; }
+                let end = strtab[st_name..].iter().position(|&b| b == 0).map_or(strtab.len(), |p| st_name + p);
+                let sym_name = String::from_utf8_lossy(&strtab[st_name..end]).to_string();
+                symbol_index.entry(sym_name).or_insert(idx as u32);
             }
             continue;
         }
 
-        let name = get_string(sh_name_off);
         if !name.starts_with(".nv.info") || name.contains("merc") {
             continue;
         }
         if sh_size == 0 { continue; }
 
-        let section_data = &elf_data[sh_offset..sh_offset + sh_size];
+        let sec_end = sh_offset
+            .checked_add(sh_size)
+            .with_context(|| format!("{name}: section offset overflow"))?;
+        let section_data = elf_data
+            .get(sh_offset..sec_end)
+            .with_context(|| format!("{name}: section extends past EOF"))?;
         let parsed = NvInfoSection::parse(&name, section_data)
             .with_context(|| format!("parsing {name}"))?;
 
@@ -1142,11 +1200,29 @@ pub fn parse_cubin_metadata(elf_data: &[u8]) -> Result<BTreeMap<String, KernelMe
         name: ".nv.info".to_string(),
         records: Vec::new(),
     });
+    let empty_global = NvInfoSection {
+        name: ".nv.info".to_string(),
+        records: Vec::new(),
+    };
+    let multi_kernel = kernel_infos.len() > 1;
 
     let mut result = BTreeMap::new();
     for (kernel_name, per_kernel) in &kernel_infos {
         let func_sym = symbol_index.get(kernel_name.as_str()).copied();
-        let meta = KernelMeta::from_sections_for_symbol(&global, per_kernel, kernel_name, func_sym);
+        // On multi-kernel cubins, never fall back to unfiltered global records when
+        // the kernel's STT_FUNC symbol index is missing (would attribute another
+        // kernel's REGCOUNT / FRAME_SIZE / MIN_STACK_SIZE).
+        let global_for_kernel = if multi_kernel && func_sym.is_none() {
+            &empty_global
+        } else {
+            &global
+        };
+        let meta = KernelMeta::from_sections_for_symbol(
+            global_for_kernel,
+            per_kernel,
+            kernel_name,
+            func_sym,
+        );
         result.insert(kernel_name.clone(), meta);
     }
 

@@ -217,8 +217,9 @@ pub struct DecodedKernel {
 }
 
 impl DecodedKernel {
-    /// Enforce the fail-closed gate under `cfg`: rejects any `__raw__` word or unsupported
-    /// opcode with `SfiError::RejectedUnsupportedOp` (`SFI_REJECTED_UNSUPPORTED_OP`).
+    /// Enforce the fail-closed gate under `cfg`: rejects any `__raw__` word, `!rsd[...]`
+    /// residue word, or unsupported opcode with `SfiError::RejectedUnsupportedOp`
+    /// (`SFI_REJECTED_UNSUPPORTED_OP`).
     pub fn enforce_fail_closed(&self, cfg: &PipelineConfig) -> Result<(), SfiError> {
         if !cfg.fail_closed_on_raw {
             return Ok(());
@@ -233,6 +234,25 @@ impl DecodedKernel {
             return Err(SfiError::RejectedUnsupportedOp {
                 offset,
                 opcode: "__raw__".to_string(),
+                reason: detail,
+            });
+        }
+        if let Some(&(offset, word)) = self.rsd_words.first() {
+            let opcode = self
+                .insns
+                .iter()
+                .find(|i| i.addr == offset)
+                .map(|i| i.opcode_full.clone())
+                .unwrap_or_else(|| "__rsd__".to_string());
+            let detail = self
+                .non_exact_words
+                .iter()
+                .find(|w| w.offset == offset)
+                .map(|w| format!("{}: {}", w.stage, w.reason))
+                .unwrap_or_else(|| format!("word 0x{word:032x} requires !rsd[...] residue overlay"));
+            return Err(SfiError::RejectedUnsupportedOp {
+                offset,
+                opcode,
                 reason: detail,
             });
         }
@@ -298,6 +318,13 @@ fn check_supported_instruction(insn: &Instruction) -> Result<(), SfiError> {
             reason: format!("raw instruction word forbidden: {}", insn.raw_text.trim()),
         });
     }
+    if insn.rsd.as_ref().is_some_and(|r| !r.is_empty()) {
+        return Err(SfiError::RejectedUnsupportedOp {
+            offset: insn.addr,
+            opcode: insn.opcode_full.clone(),
+            reason: "bit-residue !rsd[...] overlay forbidden under fail_closed_on_raw".to_string(),
+        });
+    }
     let code_text = insn
         .raw_text
         .split("//")
@@ -306,6 +333,13 @@ fn check_supported_instruction(insn: &Instruction) -> Result<(), SfiError> {
         .split('#')
         .next()
         .unwrap_or("");
+    if code_text.contains("!rsd") {
+        return Err(SfiError::RejectedUnsupportedOp {
+            offset: insn.addr,
+            opcode: insn.opcode_full.clone(),
+            reason: format!("bit-residue !rsd[...] annotation forbidden in `{}`", code_text.trim()),
+        });
+    }
     if code_text.contains('?') || code_text.contains('&') {
         return Err(SfiError::RejectedUnsupportedOp {
             offset: insn.addr,
@@ -404,7 +438,8 @@ pub fn decode_cubin_kernels(
     let cubin = CubinFile::from_bytes(cubin_bytes.to_vec())
         .map_err(|e| SfiError::ElfError(format!("{e:#}")))?;
     let sm = cubin.sm.sm;
-    let metadata_map = parse_cubin_metadata(cubin_bytes).unwrap_or_default();
+    let metadata_map = parse_cubin_metadata(cubin_bytes)
+        .map_err(|e| SfiError::ElfError(format!("parsing .nv.info metadata: {e:#}")))?;
     let global_regcounts = extract_global_regcounts(cubin_bytes);
     let index = table.decode_index();
 
@@ -490,7 +525,10 @@ pub fn decode_cubin_kernels(
             insn.hand_sched = true;
 
             let forbidden = has_forbidden_glyphs(&mnemonic);
-            match crate::encoder::encode_instruction(&insn, table) {
+            let enc_first = scheduling_pass::with_env_free(|| {
+                crate::encoder::encode_instruction(&insn, table)
+            });
+            match enc_first {
                 Ok(reenc) if reenc == word && !forbidden => {
                     strict_exact_words += 1;
                     insns.push(insn);
@@ -514,7 +552,10 @@ pub fn decode_cubin_kernels(
                     let rsd = compute_rsd_bits(word, reenc);
                     let mut with_rsd = insn.clone();
                     with_rsd.rsd = Some(rsd);
-                    match crate::encoder::encode_instruction(&with_rsd, table) {
+                    let enc_rsd = scheduling_pass::with_env_free(|| {
+                        crate::encoder::encode_instruction(&with_rsd, table)
+                    });
+                    match enc_rsd {
                         Ok(patched) if patched == word => {
                             rsd_words.push((addr, word));
                             non_exact_words.push(NonExactWord {
@@ -663,7 +704,9 @@ pub fn check_strict_roundtrip(kernel: &DecodedKernel, table: &IsaTable) -> Round
         let forbidden = has_forbidden_glyphs(&insn.raw_text);
         let mut strict_insn = insn.clone();
         strict_insn.rsd = None;
-        let strict_res = crate::encoder::encode_instruction(&strict_insn, table);
+        let strict_res = scheduling_pass::with_env_free(|| {
+            crate::encoder::encode_instruction(&strict_insn, table)
+        });
 
         if !forbidden {
             if let Ok(actual) = strict_res {
@@ -677,7 +720,10 @@ pub fn check_strict_roundtrip(kernel: &DecodedKernel, table: &IsaTable) -> Round
 
         // 2. Fallback diagnostic: check lossless with `!rsd[...]` if present.
         if insn.rsd.as_ref().is_some_and(|r| !r.is_empty()) {
-            match crate::encoder::encode_instruction(insn, table) {
+            let rsd_res = scheduling_pass::with_env_free(|| {
+                crate::encoder::encode_instruction(insn, table)
+            });
+            match rsd_res {
                 Ok(with_rsd) if with_rsd == expected => {
                     lossless_with_rsd_words += 1;
                     mismatches += 1;
@@ -810,8 +856,8 @@ fn insn_addr(insns: &[Instruction], i: usize) -> u32 {
     }
 }
 
-/// Build `cfg_flow::Cfg` while also preserving reachable self-loops that sit at `>= cfg.tail`
-/// (e.g., a live kernel ending with an intentional reachable `L_spin: BRA L_spin ;`).
+/// Build `cfg_flow::Cfg` while also preserving reachable NOP fall-throughs and reachable
+/// self-loops that sit at `>= cfg.tail` (e.g., `MOV; NOP; L_inf: BRA L_inf ;`).
 /// Unreachable dead trailing spin-traps behind `EXIT` remain excluded.
 fn build_cfg_with_reachable_self_loops(insns: &[Instruction]) -> Cfg {
     let mut cfg = Cfg::build(insns);
@@ -820,33 +866,38 @@ fn build_cfg_with_reachable_self_loops(insns: &[Instruction]) -> Cfg {
         return cfg;
     }
 
-    // Check whether any node `i >= cfg.tail` is reachable from entry 0 (either `i == 0`
-    // or entered via an edge from a reachable node `< cfg.tail`) and is a self-loop BRA.
     let mut reachable = vec![false; n];
     let mut stack = vec![0usize];
     reachable[0] = true;
     while let Some(u) = stack.pop() {
+        if u >= cfg.tail {
+            let x = &insns[u];
+            if x.opcode == "NOP" && u + 1 < n {
+                if !cfg.succ[u].contains(&(u + 1)) {
+                    cfg.succ[u].push(u + 1);
+                    cfg.succ[u].sort_unstable();
+                }
+                if !cfg.pred[u + 1].contains(&u) {
+                    cfg.pred[u + 1].push(u);
+                    cfg.pred[u + 1].sort_unstable();
+                }
+            } else if x.opcode == "BRA"
+                && scheduling_pass::branch_target(x) == Some(insn_addr(insns, u))
+            {
+                if !cfg.succ[u].contains(&u) {
+                    cfg.succ[u].push(u);
+                    cfg.succ[u].sort_unstable();
+                }
+                if !cfg.pred[u].contains(&u) {
+                    cfg.pred[u].push(u);
+                    cfg.pred[u].sort_unstable();
+                }
+            }
+        }
         for &v in &cfg.succ[u] {
             if v < n && !reachable[v] {
                 reachable[v] = true;
                 stack.push(v);
-            }
-        }
-    }
-
-    for i in cfg.tail..n {
-        if !reachable[i] {
-            continue;
-        }
-        let x = &insns[i];
-        if x.opcode == "BRA" && scheduling_pass::branch_target(x) == Some(insn_addr(insns, i)) {
-            if !cfg.succ[i].contains(&i) {
-                cfg.succ[i].push(i);
-                cfg.succ[i].sort_unstable();
-            }
-            if !cfg.pred[i].contains(&i) {
-                cfg.pred[i].push(i);
-                cfg.pred[i].sort_unstable();
             }
         }
     }
@@ -998,6 +1049,7 @@ struct TableRolesMeta {
 
 #[derive(serde::Deserialize)]
 struct TableAddrWidths {
+    #[allow(dead_code)]
     desc_base: usize,
     plain_base_dot64: usize,
     x_scale_suffix: usize,
@@ -1123,7 +1175,46 @@ fn dest_width_sm103a(insn: &Instruction) -> usize {
             _ => {}
         }
     }
+    if matches!(insn.opcode.as_str(), "IADD" | "MOV" | "UMOV" | "SEL" | "USEL" | "UIADD3")
+        && insn
+            .modifiers
+            .iter()
+            .any(|m| matches!(m.as_str(), ".U64" | ".S64" | ".F64"))
+    {
+        return 2;
+    }
     1
+}
+
+/// Parse `LDTM.xN` / `STTM.xN` vector register span (`x1/x2/x4/x8/x16/x32/x64/x128`).
+fn ldtm_sttm_width(insn: &Instruction) -> usize {
+    insn.opcode_full
+        .split('.')
+        .find_map(|seg| seg.strip_prefix('x').and_then(|d| d.parse::<usize>().ok()))
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+}
+
+/// Atomic / reduction access width in 32-bit registers from opcode modifiers.
+fn atom_width_sm103a(insn: &Instruction) -> usize {
+    let full = insn.opcode_full.as_str();
+    let has = |m: &str| full.split('.').any(|seg| seg == m);
+    if has("256") {
+        8
+    } else if has("128") || has("F32x4") || has("F16x8") || has("BF16x8") {
+        4
+    } else if has("64")
+        || has("U64")
+        || has("S64")
+        || has("F64")
+        || has("F32x2")
+        || has("F16x4")
+        || has("BF16x4")
+    {
+        2
+    } else {
+        1
+    }
 }
 
 fn insert_span(set: &mut BTreeSet<u8>, base: u8, width: usize) {
@@ -1163,7 +1254,7 @@ fn use_op_sm103a(
             if let Some(b) = base_reg {
                 if *b < 255 {
                     let sw = match base_reg_suffix.as_deref() {
-                        Some(".64") | Some("64") => aw.plain_base_dot64,
+                        Some(".64") | Some("64") => aw.plain_base_dot64.max(2),
                         _ => aw.x_scale_suffix,
                     };
                     insert_span(ruses, *b, sw);
@@ -1176,14 +1267,24 @@ fn use_op_sm103a(
             }
         }
         Operand::Desc {
-            ur_idx, base_reg, ..
+            ur_idx,
+            base_reg,
+            base_reg_suffix,
+            ..
         } => {
             if *ur_idx < 255 {
-                insert_span(uuses, *ur_idx, 1);
+                // 64-bit descriptor pair URx:URx+1 (filled by LDCU.64 URx).
+                insert_span(uuses, *ur_idx, 2);
             }
             if let Some(b) = base_reg {
                 if *b < 255 {
-                    insert_span(ruses, *b, aw.desc_base);
+                    // [Rn.64] reads the 64-bit address pair Rn:Rn+1 (unless explicitly 32-bit .U32 offset).
+                    let bw = if base_reg_suffix.as_deref().is_some_and(|s| s.contains("U32")) {
+                        1
+                    } else {
+                        2
+                    };
+                    insert_span(ruses, *b, bw);
                 }
             }
         }
@@ -1199,6 +1300,11 @@ fn use_op_sm103a(
                 if *u < 255 {
                     insert_span(uuses, *u, 1);
                 }
+            }
+        }
+        Operand::Label(s) => {
+            if let Some((u, is_pair)) = crate::sync_class::desc_label_ur(s) {
+                insert_span(uuses, u, if is_pair { 2 } else { 1 });
             }
         }
         _ => {}
@@ -1229,7 +1335,7 @@ fn has_any_reg_operand(insn: &Instruction) -> bool {
             o,
             Operand::ConstMem { base_reg: Some(_), .. }
                 | Operand::ConstMem { ur_reg: Some(_), .. }
-        )
+        ) || matches!(o, Operand::Label(s) if crate::sync_class::desc_label_ur(s).is_some())
     })
 }
 
@@ -1252,16 +1358,16 @@ fn sm103a_extended_role(op: &str) -> Option<&'static str> {
     match op {
         "LDL" | "LDG" | "LDTM" | "SULD" | "TEX" | "TLD" | "TLD4" | "TXQ" => Some("load"),
         "STL" | "STTM" | "SUST" | "RED" => Some("store"),
-        "ULEA" | "USHF" | "UPRMT" | "USEL" | "UBREV" | "UFLO" | "UPOPC" | "USGXT" | "UIABS"
-        | "UIMNMX" | "UVIMNMX" | "UFADD" | "UFMUL" | "UFFMA" | "UFSEL" | "UFMNMX" | "DSEL"
-        | "FSET" | "DSET" | "ISET" | "HSET2" | "HMNMX2" | "VIADD" | "VIADDMNMX" | "VSHL"
-        | "BMOV" | "LEPC" => Some("alu"),
+        "IADD" | "ULEA" | "USHF" | "UPRMT" | "USEL" | "UBREV" | "UFLO" | "UPOPC" | "USGXT"
+        | "UIABS" | "UIMNMX" | "UVIMNMX" | "UFADD" | "UFMUL" | "UFFMA" | "UFSEL" | "UFMNMX"
+        | "DSEL" | "FSET" | "DSET" | "ISET" | "HSET2" | "HMNMX2" | "VIADD" | "VIADDMNMX"
+        | "VSHL" | "BMOV" | "LEPC" => Some("alu"),
+        "FADD2" | "FMUL2" | "FFMA2" => Some("f64alu"),
         "CS2UR" => Some("cs2r"),
         "DSETP" | "UFSETP" | "UPLOP3" | "UTMALDG" | "UTMASTG" | "UTMAPF" | "UTMACCTL"
-        | "UTMACMDFLUSH" | "UTMASWS" | "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCATOMSWS"
-        | "USETMAXREG" | "FENCE" | "YIELD" | "JMX" | "JMXU" | "PRET" | "UVIRTCOUNT" => {
-            Some("cmp")
-        }
+        | "UTMACMDFLUSH" | "UTMASWS" | "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA"
+        | "UTCATOMSWS" | "UTCCP" | "UTCBAR" | "USETMAXREG" | "FENCE" | "YIELD" | "JMX"
+        | "JMXU" | "PRET" | "UVIRTCOUNT" => Some("cmp"),
         "QMMA" | "DMMA" | "OMMA" => Some("mma"),
         "ATOMS" => Some("atom"),
         _ => None,
@@ -1286,6 +1392,148 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
     let op = insn.opcode.as_str();
     let wide = insn.modifiers.iter().any(|m| m == ".WIDE");
 
+    let merge_wide_uses = |insn: &Instruction, ruses: &mut BTreeSet<u8>, uuses: &mut BTreeSet<u8>| {
+        for (is_u, reg) in crate::sync_class::wide_operand_uses(insn)
+            .into_iter()
+            .chain(crate::sync_class::wide_address_uses(insn))
+        {
+            if reg < 255 {
+                if is_u {
+                    uuses.insert(reg as u8);
+                } else {
+                    ruses.insert(reg as u8);
+                }
+            }
+        }
+    };
+
+    // tcgen05 LDTM.xN Rd, tmem[URn]: writes N consecutive GPRs Rd..Rd+N; reads tmem[URn].
+    if op == "LDTM" {
+        let lw = ldtm_sttm_width(insn);
+        def_op0_sm103a(insn, &mut rdefs, &mut udefs, lw);
+        for o in insn.operands.iter().skip(1) {
+            use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+        }
+        return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+    }
+
+    // tcgen05 STTM.xN tmem[URn], Rs: reads tmem[URn] and N consecutive GPRs Rs..Rs+N.
+    if op == "STTM" {
+        let sw = ldtm_sttm_width(insn);
+        for o in &insn.operands {
+            match o {
+                Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, sw, aw),
+                _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
+            }
+        }
+        return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+    }
+
+    // tcgen05 UTCATOMSWS:
+    //   - `UTCATOMSWS.* UPk, URd, URn`: URd (operand 1) is DEF, operands 2.. are USEs.
+    //   - `UTCATOMSWS.* URd, URn`: URd (operand 0) is DEF (URZ defines nothing), operands 1.. are USEs.
+    if op == "UTCATOMSWS" {
+        match (insn.operands.first(), insn.operands.get(1)) {
+            (Some(Operand::UPred { .. }), Some(Operand::UReg { num, is_zero, .. })) => {
+                if !*is_zero && *num < 255 {
+                    udefs.insert(*num);
+                }
+                for o in insn.operands.iter().skip(2) {
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                }
+            }
+            (Some(Operand::UReg { num, is_zero, .. }), _) => {
+                if !*is_zero && *num < 255 {
+                    udefs.insert(*num);
+                }
+                for o in insn.operands.iter().skip(1) {
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                }
+            }
+            _ => {
+                for o in &insn.operands {
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                }
+            }
+        }
+        return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+    }
+
+    // tcgen05 / TMA async ops with implicit descriptor / coordinate / tensor-map UR tuples.
+    if matches!(
+        op,
+        "UTCQMMA"
+            | "UTCHMMA"
+            | "UTCIMMA"
+            | "UTCMMA"
+            | "UTMALDG"
+            | "UTMASTG"
+            | "UTMAPF"
+            | "UBLKCP"
+            | "UTMACCTL"
+            | "UTMACMDFLUSH"
+            | "UTCCP"
+            | "UTCBAR"
+    ) {
+        for (is_u, reg) in crate::sync_class::source_regs(insn) {
+            if reg < 255 {
+                if is_u {
+                    uuses.insert(reg as u8);
+                } else {
+                    ruses.insert(reg as u8);
+                }
+            }
+        }
+        for o in &insn.operands {
+            use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+        }
+        return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+    }
+
+    // Pred-dest forms where operand 1 is the register destination (NOT a source):
+    //   - `LOP3.LUT Pd, Rd, Ra, Rb, Rc, lut, Pin`
+    //   - `ULOP3.LUT UPd, URd, URa, URb, URc, lut, UPin`
+    //   - `R2UR Pd, URd, Rs`
+    if op == "LOP3" {
+        if let (Some(Operand::Pred { .. }), Some(Operand::Reg { num, .. })) =
+            (insn.operands.first(), insn.operands.get(1))
+        {
+            if *num < 255 {
+                rdefs.insert(*num);
+            }
+            for o in insn.operands.iter().skip(2) {
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+            }
+            return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+        }
+    }
+    if op == "ULOP3" {
+        if let (Some(Operand::UPred { .. }), Some(Operand::UReg { num, is_zero, .. })) =
+            (insn.operands.first(), insn.operands.get(1))
+        {
+            if !*is_zero && *num < 255 {
+                udefs.insert(*num);
+            }
+            for o in insn.operands.iter().skip(2) {
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+            }
+            return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+        }
+    }
+    if op == "R2UR" {
+        if let (Some(Operand::Pred { .. }), Some(Operand::UReg { num, is_zero, .. })) =
+            (insn.operands.first(), insn.operands.get(1))
+        {
+            if !*is_zero && *num < 255 {
+                udefs.insert(*num);
+            }
+            for o in insn.operands.iter().skip(2) {
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+            }
+            return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+        }
+    }
+
     let cls = roles
         .base_ops
         .get(op)
@@ -1299,6 +1547,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
             for o in &insn.operands {
                 use_op_sm103a(o, &mut ruses, &mut uuses, w.max(1), aw);
             }
+            merge_wide_uses(insn, &mut ruses, &mut uuses);
             return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: false };
         }
         return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
@@ -1353,12 +1602,17 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
             }
         }
         "store" => {
+            let sw = if matches!(op, "RED" | "REDG") {
+                atom_width_sm103a(insn)
+            } else {
+                w
+            };
             let ndata = insn
                 .operands
                 .iter()
                 .filter(|o| matches!(o, Operand::Reg { .. }))
                 .count();
-            let dw = if w == 8 && ndata == 2 { 4 } else { w };
+            let dw = if sw == 8 && ndata == 2 { 4 } else { sw };
             for o in &insn.operands {
                 match o {
                     Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, dw, aw),
@@ -1367,29 +1621,31 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
             }
         }
         "atomg" => {
+            let atw = atom_width_sm103a(insn);
             let slot = dest_slot_before_mem(insn, false);
             for (i, o) in insn.operands.iter().enumerate() {
                 match o {
                     Operand::Reg { num, .. } if Some(i) == slot => {
                         if *num < 255 {
-                            insert_span(&mut rdefs, *num, 2);
+                            insert_span(&mut rdefs, *num, atw);
                         }
                     }
-                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, w, aw),
+                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, atw, aw),
                     _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
                 }
             }
         }
         "atom" => {
+            let atw = atom_width_sm103a(insn);
             let slot = dest_slot_before_mem(insn, false);
             for (i, o) in insn.operands.iter().enumerate() {
                 match o {
                     Operand::Reg { num, .. } if Some(i) == slot => {
                         if *num < 255 {
-                            insert_span(&mut rdefs, *num, w);
+                            insert_span(&mut rdefs, *num, atw);
                         }
                     }
-                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, w, aw),
+                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, atw, aw),
                     _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
                 }
             }
@@ -1420,12 +1676,12 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
         "f64alu" => {
             def_op0_sm103a(insn, &mut rdefs, &mut udefs, 2);
             for o in insn.operands.iter().skip(1) {
-                if let Operand::Reg { num, .. } = *o {
-                    if num < 255 {
-                        insert_span(&mut ruses, num, 2);
+                match o {
+                    Operand::Reg { num, .. } if *num < 255 => insert_span(&mut ruses, *num, 2),
+                    Operand::UReg { num, is_zero: false, .. } if *num < 255 => {
+                        insert_span(&mut uuses, *num, 2)
                     }
-                } else {
-                    use_op_sm103a(o, &mut ruses, &mut uuses, 2, aw);
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 2, aw),
                 }
             }
         }
@@ -1541,10 +1797,15 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                 for o in &insn.operands {
                     use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
                 }
+                merge_wide_uses(insn, &mut ruses, &mut uuses);
                 return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: false };
             }
         }
     }
+
+    // Include 64-bit source high halves (`IADD.64`, `MOV.64`, `SEL.64`, `ISETP.*.U64`, `BRX`, `JMX`, `RET`, etc.)
+    // and 64-bit address high halves.
+    merge_wide_uses(insn, &mut ruses, &mut uuses);
 
     Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true }
 }
@@ -1573,7 +1834,40 @@ pub fn liveness_sm103a(insns: &[Instruction], table: &IsaTable) -> Sm103aLivenes
 
     for (i, ins) in insns.iter().enumerate() {
         let rx = reg_xfer_sm103a(ins, &roles);
-        let px = pred_xfer(ins, XferMode::Strict);
+        let mut px = pred_xfer(ins, XferMode::Strict);
+        // Handle predicate outputs of sm_103a forms outside pred_liveness's sm_120 family list:
+        //   - `UTCATOMSWS.* UPk, URd, ...` writes uniform predicate UPk
+        //   - `R2UR Pd, URd, Rs` writes vector predicate Pd
+        //   - `UTCQMMA`/`UTCHMMA`/`UTCIMMA`/`UTCMMA` trailing UPT/UPk is a predicate use
+        match ins.opcode.as_str() {
+            "UTCATOMSWS" => {
+                if let Some(Operand::UPred { num, .. }) = ins.operands.first() {
+                    if *num < 7 {
+                        px.udefs.insert(*num);
+                    }
+                    px.known = true;
+                }
+            }
+            "R2UR" => {
+                if let Some(Operand::Pred { num, .. }) = ins.operands.first() {
+                    if *num < 7 {
+                        px.defs.insert(*num);
+                    }
+                    px.known = true;
+                }
+            }
+            "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA" => {
+                for o in &ins.operands {
+                    if let Operand::UPred { num, .. } = o {
+                        if *num < 7 {
+                            px.uuses.insert(*num);
+                        }
+                    }
+                }
+                px.known = true;
+            }
+            _ => {}
+        }
         let ok = rx.known && px.known;
         if !ok {
             unknown_ops.push((i, ins.opcode_full.clone()));
@@ -1652,13 +1946,23 @@ pub fn verify_no_new_hazards(seed: &Value, candidate: &Value) -> Result<(), SfiE
     })
 }
 
-/// Collect all vector registers (0..=254) touched across `insns`, including multi-register spans.
+/// Collect all vector registers (0..=254) touched across `insns`, including every
+/// multi-register span (`LDTM.xN`, `STTM.xN`, `[Rn.64]`, 64-bit sources, atomics, MMA,
+/// `FADD2`/`FMUL2`/`FFMA2`, `DFMA`/`DADD`/`DMUL`, `CS2R`, `IMAD.WIDE`, etc.).
 fn collect_used_vector_regs(insns: &[Instruction], table: &IsaTable) -> BTreeSet<u8> {
     let live = liveness_sm103a(insns, table);
     let mut used = BTreeSet::new();
     for (i, ins) in insns.iter().enumerate() {
         used.extend(&live.rdefs[i]);
         used.extend(&live.ruses[i]);
+        for (is_u, reg) in crate::sync_class::wide_address_uses(ins)
+            .into_iter()
+            .chain(crate::sync_class::wide_operand_uses(ins))
+        {
+            if !is_u && reg < 255 {
+                used.insert(reg as u8);
+            }
+        }
         for op in &ins.operands {
             match op {
                 Operand::Reg { num, .. } if *num < 255 => {
@@ -1794,7 +2098,20 @@ pub fn assemble_and_legalize(
         None
     };
 
-    // 4. Encode every instruction + static control-word reinjection.
+    // 3b. Enforce operand-hold distances (`sync_class::hold_operands`) and settle `.reuse`
+    // flags (`sync_class::settle_reuse`) after `dep_stall::apply`, then re-legalize generated
+    // control codes so Y+S00 / Y+S12..S15 can never survive.
+    if !fully_frozen && cfg.enable_sync_classes {
+        crate::sync_class::with_enabled(true, || {
+            scheduling_pass::with_env_free(|| {
+                crate::sync_class::hold_operands(&mut work);
+                crate::sync_class::settle_reuse(&mut work);
+            })
+        });
+        scheduling_pass::legalize_generated_sm120_controls(&mut work);
+    }
+
+    // 4. Encode every instruction (env-free) + static control-word reinjection.
     let mut code_bytes = Vec::with_capacity(work.len() * 16);
     for insn in &work {
         if insn.opcode == "__raw__" {
@@ -1816,17 +2133,24 @@ pub fn assemble_and_legalize(
             continue;
         }
 
-        let mut code128 = crate::encoder::encode_instruction(insn, table).map_err(|e| {
-            SfiError::EncodeFailed {
-                offset: insn.addr,
-                opcode: insn.opcode_full.clone(),
-                reason: format!("{e:#}"),
-            }
+        let mut code128 = scheduling_pass::with_env_free(|| {
+            crate::encoder::encode_instruction(insn, table)
+        })
+        .map_err(|e| SfiError::EncodeFailed {
+            offset: insn.addr,
+            opcode: insn.opcode_full.clone(),
+            reason: format!("{e:#}"),
         })?;
 
-        let reinject = (scheduling_pass::is_static_sched_reinject(&insn.opcode)
-            && (insn.hand_sched || !fully_frozen))
-            || (cfg.enable_sync_classes && !insn.hand_sched && !fully_frozen);
+        // Never overwrite hand-scheduled words (which already merge `insn.ctrl` and `!rsd[...]`
+        // inside the encoder) or `BUG-103/105` vendor-constant UTC*MMA control words.
+        let has_vendor_utc_ctrl =
+            !insn.hand_sched && crate::ctrl_class::utc_mma_vendor_ctrl(insn).is_some();
+        let reinject = !insn.hand_sched
+            && !fully_frozen
+            && !has_vendor_utc_ctrl
+            && (scheduling_pass::is_static_sched_reinject(&insn.opcode)
+                || cfg.enable_sync_classes);
         if reinject {
             let sched = crate::scheduling::encode_control_code(&insn.ctrl);
             code128 = crate::scheduling::inject_sched_into_code128(code128, sched);
@@ -1839,7 +2163,7 @@ pub fn assemble_and_legalize(
         scheduling_pass::apply_convergence_barriers(&mut code_bytes, &work);
     }
 
-    // 5. Legality report (env-free) and 0-new-hazards check on non-frozen instructions.
+    // 5. Legality report (env-free, flow-graph enabled) and 0-new-hazards check on non-frozen insns.
     let fallback_report_table;
     let report_table: &DepLatTable = if let Some(dt) = cfg.dep_latency_sm103a.as_ref() {
         dt
@@ -1856,7 +2180,7 @@ pub fn assemble_and_legalize(
         Some(table),
         report_table,
         cfg.enable_sync_classes,
-        false,
+        true,
     );
 
     if !fully_frozen {
@@ -1866,16 +2190,38 @@ pub fn assemble_and_legalize(
                 .is_some_and(|ins| ins.hand_sched)
         };
 
-        // Scoreboard RAW / WAR / recycle-stale involving any non-frozen instruction.
+        // Scoreboard RAW / WAR / recycle-stale / WAW / shfl-source involving any non-frozen instruction.
         if let Some(sb_findings) = legality_report["scoreboard"]["findings"].as_array() {
             for f in sb_findings {
+                let kind = f["kind"].as_str().unwrap_or("");
+                if matches!(
+                    kind,
+                    "raw" | "war" | "recycle-stale" | "waw" | "waw-shuffle-into-load" | "shfl-source"
+                ) {
+                    let at = f["at"].as_u64();
+                    let other = f["other"].as_u64();
+                    if !(is_frozen(at) && is_frozen(other)) {
+                        violations.push(format!(
+                            "scoreboard {kind} [{:?}]->[{:?}] {}",
+                            other,
+                            at,
+                            f["register"].as_str().unwrap_or("?")
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Flow-graph scoreboard RAW / WAR / recycle-stale involving any non-frozen instruction.
+        if let Some(flow_findings) = legality_report["flow"]["findings"].as_array() {
+            for f in flow_findings {
                 let kind = f["kind"].as_str().unwrap_or("");
                 if matches!(kind, "raw" | "war" | "recycle-stale") {
                     let at = f["at"].as_u64();
                     let other = f["other"].as_u64();
                     if !(is_frozen(at) && is_frozen(other)) {
                         violations.push(format!(
-                            "scoreboard {kind} [{:?}]->[{:?}] {}",
+                            "flow {kind} [{:?}]->[{:?}] {}",
                             other,
                             at,
                             f["register"].as_str().unwrap_or("?")
@@ -2037,6 +2383,8 @@ fn is_capmerc_or_merc_section(name: &str) -> bool {
 
 /// Remap positional `.nv.info.<K>` EIATTR records using `old_to_new_pc` and merge all
 /// `EXIT` instruction offsets present in `new_code` + `extra_exit_offsets`.
+/// Fails closed with `SfiError::ElfError` whenever any positional offset is absent from
+/// `old_to_new_pc` or a record payload is malformed.
 fn remap_kernel_nv_info(
     sec_name: &str,
     orig_bytes: &[u8],
@@ -2048,7 +2396,13 @@ fn remap_kernel_nv_info(
     let mut parsed = NvInfoSection::parse(sec_name, orig_bytes)
         .map_err(|e| SfiError::ElfError(format!("parsing {sec_name}: {e:#}")))?;
 
-    let remap_pc = |old: u32| -> u32 { old_to_new_pc.get(&old).copied().unwrap_or(old) };
+    let remap_pc = |attr_name: &str, old: u32| -> Result<u32, SfiError> {
+        old_to_new_pc.get(&old).copied().ok_or_else(|| {
+            SfiError::ElfError(format!(
+                "{sec_name}: {attr_name} offset 0x{old:x} is missing from old_to_new_pc"
+            ))
+        })
+    };
 
     // Collect every EXIT instruction byte offset in `new_code` + caller-supplied extras.
     let mut all_exits: BTreeSet<u32> = BTreeSet::new();
@@ -2073,13 +2427,17 @@ fn remap_kernel_nv_info(
         match rec.attr {
             // 0x1c: EIATTR_EXIT_INSTR_OFFSETS (stride 4B u32 offsets)
             0x001c => {
+                if rec.data.len() % 4 != 0 {
+                    return Err(SfiError::ElfError(format!(
+                        "{sec_name}: malformed EIATTR_EXIT_INSTR_OFFSETS length {}",
+                        rec.data.len()
+                    )));
+                }
                 had_exit_record = true;
                 let mut exits = all_exits.clone();
                 for chunk in rec.data.chunks_exact(4) {
                     let old_off = u32::from_le_bytes(chunk.try_into().unwrap());
-                    let new_off = remap_pc(old_off);
-                    // Retain remapped EXIT if it is within new_code and actually an EXIT word
-                    // (or explicitly requested in extra_exit_offsets).
+                    let new_off = remap_pc("EIATTR_EXIT_INSTR_OFFSETS", old_off)?;
                     let off_usize = new_off as usize;
                     if off_usize + 4 <= new_code.len() {
                         let lo = u32::from_le_bytes(new_code[off_usize..off_usize + 4].try_into().unwrap());
@@ -2099,16 +2457,22 @@ fn remap_kernel_nv_info(
             // 0x1d S2RCTAID_INSTR_OFFSETS, 0x28 COOP_GROUP_INSTR_OFFSETS,
             // 0x31 INT_WARP_WIDE_INSTR_OFFSETS: stride 4B u32 offsets
             0x001d | 0x0028 | 0x0031 => {
+                let attr_name = match rec.attr {
+                    0x001d => "EIATTR_S2RCTAID_INSTR_OFFSETS",
+                    0x0028 => "EIATTR_COOP_GROUP_INSTR_OFFSETS",
+                    _ => "EIATTR_INT_WARP_WIDE_INSTR_OFFSETS",
+                };
+                if rec.data.len() % 4 != 0 {
+                    return Err(SfiError::ElfError(format!(
+                        "{sec_name}: malformed {attr_name} length {}",
+                        rec.data.len()
+                    )));
+                }
                 let mut data = Vec::with_capacity(rec.data.len());
                 for chunk in rec.data.chunks_exact(4) {
                     let old_off = u32::from_le_bytes(chunk.try_into().unwrap());
-                    let new_off = remap_pc(old_off);
+                    let new_off = remap_pc(attr_name, old_off)?;
                     data.extend_from_slice(&new_off.to_le_bytes());
-                }
-                // Preserve any trailing sub-4-byte bytes verbatim if ever present.
-                let rem = rec.data.len() % 4;
-                if rem > 0 {
-                    data.extend_from_slice(&rec.data[rec.data.len() - rem..]);
                 }
                 rec.data = data;
                 out_records.push(rec);
@@ -2118,40 +2482,57 @@ fn remap_kernel_nv_info(
             0x0034 => {
                 let mut data = Vec::with_capacity(rec.data.len());
                 let mut pos = 0usize;
-                while pos + 12 <= rec.data.len() {
+                while pos < rec.data.len() {
+                    if pos + 12 > rec.data.len() {
+                        return Err(SfiError::ElfError(format!(
+                            "{sec_name}: truncated EIATTR_INDIRECT_BRANCH_TARGETS header at byte {pos}"
+                        )));
+                    }
                     let branch_off = u32::from_le_bytes(rec.data[pos..pos + 4].try_into().unwrap());
                     let reserved = u32::from_le_bytes(rec.data[pos + 4..pos + 8].try_into().unwrap());
                     let count = u32::from_le_bytes(rec.data[pos + 8..pos + 12].try_into().unwrap()) as usize;
-                    let block_end = pos.saturating_add(12).saturating_add(count.saturating_mul(4));
+                    let block_end = pos
+                        .checked_add(12)
+                        .and_then(|p| p.checked_add(count.checked_mul(4)?))
+                        .ok_or_else(|| {
+                            SfiError::ElfError(format!(
+                                "{sec_name}: overflow in EIATTR_INDIRECT_BRANCH_TARGETS count {count}"
+                            ))
+                        })?;
                     if block_end > rec.data.len() {
-                        // Malformed tail: copy remaining bytes verbatim instead of panicking.
-                        data.extend_from_slice(&rec.data[pos..]);
-                        pos = rec.data.len();
-                        break;
+                        return Err(SfiError::ElfError(format!(
+                            "{sec_name}: truncated EIATTR_INDIRECT_BRANCH_TARGETS targets (need {block_end}, have {})",
+                            rec.data.len()
+                        )));
                     }
-                    data.extend_from_slice(&remap_pc(branch_off).to_le_bytes());
+                    let new_branch = remap_pc("EIATTR_INDIRECT_BRANCH_TARGETS(branch)", branch_off)?;
+                    data.extend_from_slice(&new_branch.to_le_bytes());
                     data.extend_from_slice(&reserved.to_le_bytes());
                     data.extend_from_slice(&(count as u32).to_le_bytes());
                     for j in 0..count {
                         let tpos = pos + 12 + j * 4;
                         let old_tgt = u32::from_le_bytes(rec.data[tpos..tpos + 4].try_into().unwrap());
-                        data.extend_from_slice(&remap_pc(old_tgt).to_le_bytes());
+                        let new_tgt = remap_pc("EIATTR_INDIRECT_BRANCH_TARGETS(target)", old_tgt)?;
+                        data.extend_from_slice(&new_tgt.to_le_bytes());
                     }
                     pos = block_end;
-                }
-                if pos < rec.data.len() {
-                    data.extend_from_slice(&rec.data[pos..]);
                 }
                 rec.data = data;
                 out_records.push(rec);
             }
             // 0x39 EIATTR_MBARRIER_INSTR_OFFSETS: 16-byte entries where first u32 is byte offset.
             0x0039 => {
+                if rec.data.len() % 16 != 0 {
+                    return Err(SfiError::ElfError(format!(
+                        "{sec_name}: malformed EIATTR_MBARRIER_INSTR_OFFSETS length {}",
+                        rec.data.len()
+                    )));
+                }
                 let mut data = rec.data.clone();
                 let mut pos = 0usize;
                 while pos + 16 <= data.len() {
                     let old_off = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-                    let new_off = remap_pc(old_off);
+                    let new_off = remap_pc("EIATTR_MBARRIER_INSTR_OFFSETS", old_off)?;
                     data[pos..pos + 4].copy_from_slice(&new_off.to_le_bytes());
                     pos += 16;
                 }
@@ -2181,8 +2562,19 @@ fn remap_kernel_nv_info(
     Ok(rebuilt.to_bytes())
 }
 
-/// Update `EIATTR_REGCOUNT` (`0x2f`) inside `.nv.info` (or `.nv.info.<K>`) for symbols belonging
-/// to `target_text_old_idx`.
+/// Strip `EIATTR_MERCURY_ISA_VERSION (0x005f)` from any `.nv.info` / `.nv.info.*` section.
+fn strip_mercury_isa_attr(sec_name: &str, data: &[u8]) -> Result<Vec<u8>, SfiError> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parsed = NvInfoSection::parse(sec_name, data)
+        .map_err(|e| SfiError::ElfError(format!("parsing {sec_name}: {e:#}")))?;
+    parsed.records.retain(|r| r.attr != 0x005f);
+    Ok(parsed.to_bytes())
+}
+
+/// Update `EIATTR_REGCOUNT` (`0x2f`) inside `.nv.info` (or `.nv.info.<K>`) for the matching
+/// entry `STT_FUNC` symbol(s).
 fn patch_regcount_in_nv_info_data(
     sec_name: &str,
     data: &[u8],
@@ -2204,32 +2596,69 @@ fn patch_regcount_in_nv_info_data(
     Ok((parsed.to_bytes(), updated))
 }
 
-/// Patch `.debug_frame` DWARF64 FDE `addr_range` entries matching `old_text_size` -> `new_text_size`.
-fn patch_debug_frame_fde(data: &mut [u8], old_text_size: usize, new_text_size: usize) {
-    if data.len() < 48 {
-        return;
-    }
-    if u32::from_le_bytes(data[0..4].try_into().unwrap()) != 0xFFFF_FFFF {
-        return;
-    }
+/// Patch `.debug_frame` DWARF64/DWARF32 FDE `addr_range` entries strictly identified by
+/// `.rela.debug_frame` relocation offsets (`init_loc_offsets`). When no `.rela.debug_frame`
+/// section exists in a single-kernel cubin, falls back only if there is a single FDE.
+fn patch_debug_frame_fde(
+    data: &mut [u8],
+    rela_init_loc_offsets: Option<&BTreeSet<usize>>,
+    single_kernel_cubin: bool,
+    new_text_size: usize,
+) {
+    let mut fde_ranges: Vec<(usize, usize, bool)> = Vec::new(); // (init_loc_off, range_off, is_64)
     let mut pos = 0usize;
-    while pos + 36 <= data.len() {
+    while pos + 4 <= data.len() {
         let marker = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        if marker != 0xFFFF_FFFF {
+        if marker == 0xFFFF_FFFF {
+            // DWARF64: [0xffffffff:4][length:8][cie_id:8][init_loc:8][addr_range:8]
+            if pos + 20 > data.len() {
+                break;
+            }
+            let length = u64::from_le_bytes(data[pos + 4..pos + 12].try_into().unwrap()) as usize;
+            let cie_id = u64::from_le_bytes(data[pos + 12..pos + 20].try_into().unwrap());
+            if cie_id != u64::MAX && pos + 36 <= data.len() {
+                fde_ranges.push((pos + 20, pos + 28, true));
+            }
+            match pos.checked_add(12).and_then(|p| p.checked_add(length)) {
+                Some(next) if next > pos && next <= data.len() => pos = next,
+                _ => break,
+            }
+        } else if marker > 0 {
+            // DWARF32: [length:4][cie_id:4][init_loc:8][addr_range:8] (64-bit CUDA addr)
+            if pos + 8 > data.len() {
+                break;
+            }
+            let length = marker as usize;
+            let cie_id = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+            if cie_id != u32::MAX && pos + 24 <= data.len() {
+                fde_ranges.push((pos + 8, pos + 16, true));
+            }
+            match pos.checked_add(4).and_then(|p| p.checked_add(length)) {
+                Some(next) if next > pos && next <= data.len() => pos = next,
+                _ => break,
+            }
+        } else {
             break;
         }
-        let length = u64::from_le_bytes(data[pos + 4..pos + 12].try_into().unwrap()) as usize;
-        let cie_id = u64::from_le_bytes(data[pos + 12..pos + 20].try_into().unwrap());
-        if cie_id != u64::MAX && pos + 36 <= data.len() {
-            let addr_range = u64::from_le_bytes(data[pos + 28..pos + 36].try_into().unwrap()) as usize;
-            if addr_range == old_text_size {
-                data[pos + 28..pos + 36].copy_from_slice(&(new_text_size as u64).to_le_bytes());
+    }
+
+    match rela_init_loc_offsets {
+        Some(targets) => {
+            for (init_loc_off, range_off, is_64) in fde_ranges {
+                if targets.contains(&init_loc_off) && is_64 && range_off + 8 <= data.len() {
+                    data[range_off..range_off + 8]
+                        .copy_from_slice(&(new_text_size as u64).to_le_bytes());
+                }
             }
         }
-        match pos.checked_add(12).and_then(|p| p.checked_add(length)) {
-            Some(next) if next > pos => pos = next,
-            _ => break,
+        None if single_kernel_cubin && fde_ranges.len() == 1 => {
+            let (_init_loc_off, range_off, is_64) = fde_ranges[0];
+            if is_64 && range_off + 8 <= data.len() {
+                data[range_off..range_off + 8]
+                    .copy_from_slice(&(new_text_size as u64).to_le_bytes());
+            }
         }
+        None => {}
     }
 }
 
@@ -2353,29 +2782,101 @@ pub fn patch_cubin_text(cubin_bytes: &[u8], spec: &TextPatchSpec<'_>) -> Result<
         aligned
     };
 
-    // Collect kernel symbol indices in `.symtab` pointing to `target_old_idx`.
+    // Fail closed if code shifts while an unrelocated `.nv.constant2.<K>` jump-table section exists.
+    let code_shifted =
+        old_text_size != new_text_size || spec.old_to_new_pc.iter().any(|(k, v)| k != v);
+    let target_const2_name = format!(".nv.constant2.{target_kernel}");
+    if code_shifted
+        && sections
+            .iter()
+            .any(|s| s.name == target_const2_name && s.sh_size() > 0)
+    {
+        return Err(SfiError::ElfError(format!(
+            "cannot shift `{target_text_name}` while unrelocated jump-table section `{target_const2_name}` is present"
+        )));
+    }
+
+    // Collect the matching entry `STT_FUNC` symbol (`st_value == 0` and matching `target_kernel`
+    // name) in `.symtab` for `st_size` & `EIATTR_REGCOUNT` updates, plus `STT_SECTION` symbol
+    // indices for `.rela.debug_frame` FDE resolution.
     let mut kernel_sym_indices: BTreeSet<u32> = BTreeSet::new();
-    for sec in &mut sections {
-        if sec.sh_type() == elf::SHT_SYMTAB && sec.name == ".symtab" {
-            let entsize = sec.sh_entsize().max(24) as usize;
-            for (sym_i, sym) in sec.data.chunks_exact_mut(entsize).enumerate() {
-                let st_info = sym[4];
-                let st_shndx = u16::from_le_bytes(sym[6..8].try_into().unwrap()) as usize;
-                let st_type = st_info & 0x0f;
-                if st_shndx == target_old_idx && st_type == elf::STT_FUNC {
-                    sym[16..24].copy_from_slice(&(new_text_size as u64).to_le_bytes());
-                    kernel_sym_indices.insert(sym_i as u32);
-                }
+    let mut text_section_sym_indices: BTreeSet<u32> = BTreeSet::new();
+    let symtab_idx = sections
+        .iter()
+        .position(|s| s.sh_type() == elf::SHT_SYMTAB && s.name == ".symtab");
+    if let Some(st_i) = symtab_idx {
+        let strtab_idx = sections[st_i].sh_link() as usize;
+        let strtab_bytes: Vec<u8> = sections
+            .get(strtab_idx)
+            .map(|s| s.data.clone())
+            .unwrap_or_default();
+        let sym_name_of = |st_name: usize| -> String {
+            let Some(tail) = strtab_bytes.get(st_name..) else {
+                return String::new();
+            };
+            let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            String::from_utf8_lossy(&tail[..len]).into_owned()
+        };
+        let sec = &mut sections[st_i];
+        let entsize = sec.sh_entsize().max(24) as usize;
+        for (sym_i, sym) in sec.data.chunks_exact_mut(entsize).enumerate() {
+            let st_name = u32::from_le_bytes(sym[0..4].try_into().unwrap()) as usize;
+            let st_info = sym[4];
+            let st_shndx = u16::from_le_bytes(sym[6..8].try_into().unwrap()) as usize;
+            let st_value = u64::from_le_bytes(sym[8..16].try_into().unwrap());
+            let st_type = st_info & 0x0f;
+            if st_shndx != target_old_idx {
+                continue;
+            }
+            if st_type == elf::STT_SECTION {
+                text_section_sym_indices.insert(sym_i as u32);
+            } else if st_type == elf::STT_FUNC
+                && st_value == 0
+                && sym_name_of(st_name) == target_kernel
+            {
+                sym[16..24].copy_from_slice(&(new_text_size as u64).to_le_bytes());
+                kernel_sym_indices.insert(sym_i as u32);
             }
         }
     }
+
+    // Resolve target `.debug_frame` FDE initial_location offsets via `.rela.debug_frame`.
+    let debug_frame_old_idx = sections.iter().position(|s| s.name == ".debug_frame");
+    let rela_debug_frame_offsets: Option<BTreeSet<usize>> = debug_frame_old_idx.and_then(|df_idx| {
+        let rela_sec = sections.iter().find(|s| {
+            s.sh_type() == elf::SHT_RELA
+                && (s.sh_info() as usize == df_idx || s.name == ".rela.debug_frame")
+        })?;
+        let mut offsets = BTreeSet::new();
+        for chunk in rela_sec.data.chunks_exact(24) {
+            let r_offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap()) as usize;
+            let r_info = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let r_addend = i64::from_le_bytes(chunk[16..24].try_into().unwrap());
+            let r_sym = (r_info >> 32) as u32;
+            if kernel_sym_indices.contains(&r_sym)
+                || (text_section_sym_indices.contains(&r_sym) && r_addend == 0)
+            {
+                offsets.insert(r_offset);
+            }
+        }
+        Some(offsets)
+    });
+    let num_text_sections = sections
+        .iter()
+        .filter(|s| {
+            s.sh_type() == elf::SHT_PROGBITS
+                && (s.name == ".text" || s.name.starts_with(".text."))
+                && s.sh_size() > 0
+        })
+        .count();
 
     // Update target `.text.<K>` data and size/alignment.
     sections[target_old_idx].data = padded_code;
     sections[target_old_idx].set_sh_size(new_text_size as u64);
     sections[target_old_idx].set_sh_addralign(text_align as u64);
 
-    // Remap `.nv.info.<K>` positional records + EXIT offsets, update EIATTR_REGCOUNT, patch .debug_frame.
+    // Remap `.nv.info.<K>` positional records + EXIT offsets, strip 0x005f from ALL `.nv.info*`
+    // when `strip_capmerc = true`, update EIATTR_REGCOUNT, and patch target `.debug_frame` FDE.
     let target_nv_info_name = format!(".nv.info.{target_kernel}");
     let mut regcount_patched = false;
     for sec in &mut sections {
@@ -2389,21 +2890,40 @@ pub fn patch_cubin_text(cubin_bytes: &[u8], spec: &TextPatchSpec<'_>) -> Result<
                 spec.strip_capmerc,
             )?;
             if let Some(rc) = spec.new_regcount {
-                let (d, hit) = patch_regcount_in_nv_info_data(&sec.name, &updated, &kernel_sym_indices, rc)?;
+                let (d, hit) =
+                    patch_regcount_in_nv_info_data(&sec.name, &updated, &kernel_sym_indices, rc)?;
                 updated = d;
                 regcount_patched |= hit;
             }
             sec.set_sh_size(updated.len() as u64);
             sec.data = updated;
         } else if sec.name == ".nv.info" {
+            let mut cur = sec.data.clone();
+            if spec.strip_capmerc {
+                cur = strip_mercury_isa_attr(&sec.name, &cur)?;
+            }
             if let Some(rc) = spec.new_regcount {
-                let (d, hit) = patch_regcount_in_nv_info_data(&sec.name, &sec.data, &kernel_sym_indices, rc)?;
-                sec.set_sh_size(d.len() as u64);
-                sec.data = d;
+                let (d, hit) =
+                    patch_regcount_in_nv_info_data(&sec.name, &cur, &kernel_sym_indices, rc)?;
+                cur = d;
                 regcount_patched |= hit;
             }
+            sec.set_sh_size(cur.len() as u64);
+            sec.data = cur;
+        } else if spec.strip_capmerc
+            && sec.name.starts_with(".nv.info.")
+            && !sec.name.contains("merc")
+        {
+            let stripped = strip_mercury_isa_attr(&sec.name, &sec.data)?;
+            sec.set_sh_size(stripped.len() as u64);
+            sec.data = stripped;
         } else if sec.name == ".debug_frame" && old_text_size != new_text_size {
-            patch_debug_frame_fde(&mut sec.data, old_text_size, new_text_size);
+            patch_debug_frame_fde(
+                &mut sec.data,
+                rela_debug_frame_offsets.as_ref(),
+                num_text_sections == 1,
+                new_text_size,
+            );
         }
     }
 
@@ -2606,11 +3126,10 @@ pub fn patch_cubin_text(cubin_bytes: &[u8], spec: &TextPatchSpec<'_>) -> Result<
                 let seg_end = old_p_off.saturating_add(old_p_filesz);
                 let mut min_start = u64::MAX;
                 let mut max_end = 0u64;
-                for (old_i, &(o, sz, ty, flg)) in old_spans.iter().enumerate().skip(1) {
+                // Match ALL surviving file-backed sections within [old_p_off, old_p_off + old_p_filesz),
+                // including non-SHF_ALLOC NOTE / PROGBITS / CUDA_INFO sections.
+                for (old_i, &(o, sz, ty, _flg)) in old_spans.iter().enumerate().skip(1) {
                     if ty == elf::SHT_NOBITS || ty == elf::SHT_NULL || sz == 0 {
-                        continue;
-                    }
-                    if (flg & (elf::SHF_ALLOC as u64)) == 0 {
                         continue;
                     }
                     if o >= old_p_off && o.saturating_add(sz) <= seg_end {
