@@ -636,7 +636,7 @@ struct ScheduledKernel {
     fully_frozen: bool,
     sync_classes: bool,
     dep_table: Option<DepLatTable>,
-    flag_rule: Option<crate::flag_rule::StripKinds>,
+    flag_rule: Option<crate::flag_rule::Request>,
     dump_stall: Option<(Vec<crate::stall_lower::Before>, Vec<crate::stall_lower::Before>)>,
 }
 
@@ -778,8 +778,14 @@ fn schedule_directive_kernel_pre(
     if let Err(e) = crate::sb_dealias::preset_request() {
         bail!(e);
     }
+    if let Err(e) = crate::sb_dealias::dram_wave_coalesce_request() {
+        bail!(e);
+    }
+    if let Err(e) = crate::sb_dealias::ldg_samebase_rb_request() {
+        bail!(e);
+    }
 
-    let flag_rule = match crate::flag_rule::request() {
+    let flag_rule = match crate::flag_rule::request_opts() {
         Err(e) => bail!(e),
         Ok(v) => v,
     };
@@ -1653,11 +1659,35 @@ fn schedule_directive_kernel_post(
                 );
             }
         }
+    } else if env_var("CUBIT_YIELD_HOLD").is_none()
+        && sk.flag_rule.is_none()
+        && scheduling_pass::sm120_preset_active(Some(table))
+        && !sk.fully_frozen
+    {
+        // CR15-R1: under `CUBIT_SM120_PRESET=1`, warp-specialized persistent GEMMs
+        // (`max_regs >= 148`, carrying both tensor loops and non-tensor natural loops)
+        // automatically apply disjoint `2n:nodiv` on non-tensor loops alongside `auto->holds`.
+        let max_regs = crate::tensor_yield::max_gpr_count(&sk.insns);
+        let has_tloop = scheduling_pass::tensor_loop_words(&sk.insns)
+            .iter()
+            .any(|&x| x);
+        if max_regs >= 148 && has_tloop {
+            let cleared =
+                scheduling_pass::apply_yield_hold_opts(&mut sk.insns, 2, true, true, false);
+            if verbose && cleared > 0 {
+                println!(
+                    "  {}: yield hold (preset 2n:nodiv): {} word(s) give up the yield flag (stall 1 ..= 2, in the nests alone, skipping BRA.DIV loops)",
+                    def.name, cleared
+                );
+            }
+        }
     }
 
+    // CR15-R1: `yield_hold_nests()` (`<n>n` / `<n>n:nodiv`) touches only non-tensor loops while
+    // `tensor_yield` touches only tensor loops — 100 % disjoint, so `preset_auto_ty` composes.
     let preset_auto_ty = env_var("CUBIT_TENSOR_YIELD").is_none()
         && sk.flag_rule.is_none()
-        && scheduling_pass::yield_hold().is_none()
+        && (scheduling_pass::yield_hold().is_none() || scheduling_pass::yield_hold_nests())
         && scheduling_pass::sm120_preset_active(Some(table));
     let eff_ty_mode = match crate::tensor_yield::mode().map_err(anyhow::Error::msg)? {
         Some(m) => Some(m),
@@ -1731,31 +1761,40 @@ fn schedule_directive_kernel_post(
         }
     }
 
-    if let Some(kinds) = sk.flag_rule {
+    if let Some(fr) = sk.flag_rule {
         if !sk.fully_frozen {
-            let labels =
-                crate::flag_rule::label_set(&def.labels, &sk.insns, def.instructions.len());
-            let rep = crate::flag_rule::apply(&mut sk.insns, &labels, kinds);
-            if table.target_sm() != 120 {
-                for insn in sk.insns.iter_mut().filter(|x| !x.hand_sched) {
-                    scheduling_pass::opex1_lop3_legalize(&insn.opcode, &mut insn.ctrl);
+            let eff_regs = def
+                .resources
+                .regcount
+                .map(|n| n as usize)
+                .unwrap_or_else(|| crate::tensor_yield::max_gpr_count(&sk.insns));
+            if eff_regs >= fr.min_regcount {
+                let labels =
+                    crate::flag_rule::label_set(&def.labels, &sk.insns, def.instructions.len());
+                let opts = crate::flag_rule::Options::new(fr.kinds)
+                    .with_preserve_reuse(fr.preserve_reuse);
+                let rep = crate::flag_rule::apply_with_options(&mut sk.insns, &labels, opts);
+                if table.target_sm() != 120 {
+                    for insn in sk.insns.iter_mut().filter(|x| !x.hand_sched) {
+                        scheduling_pass::opex1_lop3_legalize(&insn.opcode, &mut insn.ctrl);
+                    }
                 }
-            }
-            if verbose {
-                println!(
-                    "  {}: flag rule ({}): {} flag(s) changed (off {} | on {}), {} reuse flag(s) dropped; flagless {} (c1 {} | c2 {} | c2n {} | c3 {})",
-                    def.name,
-                    kinds,
-                    rep.changed(),
-                    rep.cleared,
-                    rep.set,
-                    rep.reuse_dropped,
-                    rep.flagless(),
-                    rep.c1,
-                    rep.c2,
-                    rep.c2n,
-                    rep.c3
-                );
+                if verbose {
+                    println!(
+                        "  {}: flag rule ({}): {} flag(s) changed (off {} | on {}), {} reuse flag(s) dropped; flagless {} (c1 {} | c2 {} | c2n {} | c3 {})",
+                        def.name,
+                        fr,
+                        rep.changed(),
+                        rep.cleared,
+                        rep.set,
+                        rep.reuse_dropped,
+                        rep.flagless(),
+                        rep.c1,
+                        rep.c2,
+                        rep.c2n,
+                        rep.c3
+                    );
+                }
             }
         }
     }

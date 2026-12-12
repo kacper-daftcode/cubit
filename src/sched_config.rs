@@ -140,6 +140,12 @@ pub struct SchedConfig {
     /// `CUBIT_SB_DEALIAS`: latency-class overflow guard and 2-pass P0-4e de-aliasing.
     #[serde(default)]
     pub sb_dealias: Option<bool>,
+    /// `CUBIT_DRAM_WAVE_COALESCE`: coalesce in-loop `>= 4`-load `DRAM_W` waves onto `SB5` under `CUBIT_SB_SM120=v5`.
+    #[serde(default)]
+    pub dram_wave_coalesce: Option<bool>,
+    /// `CUBIT_LDG_SAMEBASE_RB`: straight-line same-base `LDG :R` cover (default ON under `sm120_preset`, opt-out `false`).
+    #[serde(default)]
+    pub ldg_samebase_rb: Option<bool>,
     /// `CUBIT_SB_SM120`: `"v5"`, `"1"`, or `"0"`.
     #[serde(default, deserialize_with = "de_opt_mode_string")]
     pub sb_sm120: Option<String>,
@@ -191,7 +197,7 @@ pub struct SchedConfig {
     /// `CUBIT_TENSOR_YIELD`: `"holds"`, `"hmma"`, `"auto"`, or `"0"`.
     #[serde(default, deserialize_with = "de_opt_mode_string")]
     pub tensor_yield: Option<String>,
-    /// `CUBIT_FLAG_RULE`: `"1"`, `"none"`, comma-separated `"alu,mma,nop"`, or `"0"`.
+    /// `CUBIT_FLAG_RULE`: `"1"`, `"auto"`, `"none"`, comma-separated `"alu,mma,nop"` (optionally `:keep_reuse`), or `"0"`.
     #[serde(default, deserialize_with = "de_opt_mode_string")]
     pub flag_rule: Option<String>,
     /// `CUBIT_DEP_UNIFORM_FORMS`: enable uniform-form split in dependency table.
@@ -245,6 +251,8 @@ impl SchedConfig {
             sb_apart: env_bool_eq1("CUBIT_SB_APART"),
             sb_near: std::env::var("CUBIT_SB_NEAR").ok(),
             sb_dealias: env_bool_eq1("CUBIT_SB_DEALIAS"),
+            dram_wave_coalesce: env_bool_eq1("CUBIT_DRAM_WAVE_COALESCE"),
+            ldg_samebase_rb: env_bool_tri("CUBIT_LDG_SAMEBASE_RB"),
             sb_sm120: std::env::var("CUBIT_SB_SM120").ok(),
             sb_no_early_alias: env_bool_tri("CUBIT_SB_NO_EARLY_ALIAS"),
             rb_skip_immutable: env_bool_eq1("CUBIT_RB_SKIP_IMMUTABLE"),
@@ -308,6 +316,8 @@ impl SchedConfig {
             "CUBIT_SB_APART" => bool_to_01(self.sb_apart),
             "CUBIT_SB_NEAR" => self.sb_near.clone(),
             "CUBIT_SB_DEALIAS" => bool_to_01(self.sb_dealias),
+            "CUBIT_DRAM_WAVE_COALESCE" => bool_to_01(self.dram_wave_coalesce),
+            "CUBIT_LDG_SAMEBASE_RB" => bool_to_01(self.ldg_samebase_rb),
             "CUBIT_SB_SM120" => self.sb_sm120.clone(),
             "CUBIT_SB_NO_EARLY_ALIAS" => bool_to_01(self.sb_no_early_alias),
             "CUBIT_RB_SKIP_IMMUTABLE" => bool_to_01(self.rb_skip_immutable),
@@ -488,5 +498,51 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn cr15_knobs_json_and_thread_local_scoping() {
+        let v = json!({
+            "sync_classes": true,
+            "wait_policy": true,
+            "dram_wave_coalesce": true,
+            "ldg_samebase_rb": false,
+            "flag_rule": "auto"
+        });
+        let cfg = SchedConfig::from_json_value(&v).unwrap();
+        assert_eq!(cfg.dram_wave_coalesce, Some(true));
+        assert_eq!(cfg.ldg_samebase_rb, Some(false));
+        assert_eq!(cfg.flag_rule.as_deref(), Some("auto"));
+
+        with_config(&cfg, || {
+            assert_eq!(crate::sb_dealias::dram_wave_coalesce_request(), Ok(true));
+            assert_eq!(crate::sb_dealias::ldg_samebase_rb_request(), Ok(Some(false)));
+            let fr = crate::flag_rule::request_opts().unwrap().unwrap();
+            assert_eq!(fr.min_regcount, 64);
+            assert!(fr.preserve_reuse);
+        });
+
+        let cfg_on = SchedConfig {
+            sync_classes: Some(true),
+            wait_policy: Some(true),
+            dram_wave_coalesce: Some(false),
+            ldg_samebase_rb: Some(true),
+            flag_rule: Some("1:keep_reuse".into()),
+            ..Default::default()
+        };
+        with_config(&cfg_on, || {
+            assert_eq!(crate::sb_dealias::dram_wave_coalesce_request(), Ok(false));
+            assert_eq!(crate::sb_dealias::ldg_samebase_rb_request(), Ok(Some(true)));
+            let fr = crate::flag_rule::request_opts().unwrap().unwrap();
+            assert_eq!(fr.min_regcount, 0);
+            assert!(fr.preserve_reuse);
+        });
+
+        let cfg_unset = SchedConfig::default();
+        with_config(&cfg_unset, || {
+            assert_eq!(crate::sb_dealias::dram_wave_coalesce_request(), Ok(false));
+            assert_eq!(crate::sb_dealias::ldg_samebase_rb_request(), Ok(None));
+            assert_eq!(crate::flag_rule::request_opts(), Ok(None));
+        });
     }
 }

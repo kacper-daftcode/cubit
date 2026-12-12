@@ -49,14 +49,47 @@ pub(crate) struct DealiasUse {
 }
 
 /// Validate `CUBIT_SB_DEALIAS` (opt-in): unset / `""` / `"0"` -> `false`, `"1"` -> `true` (when
-/// `CUBIT_WAIT_POLICY=1` is active), anything else -> refusal by name.
+/// `CUBIT_WAIT_POLICY=1` is active and `CUBIT_SB_KIND` is NOT `narrow`, `CR15-R2`), anything else
+/// -> refusal by name.
 pub fn request() -> Result<bool, String> {
     match crate::sched_config::env_var("CUBIT_SB_DEALIAS") {
         None => Ok(false),
         Some(v) if v.is_empty() || v == "0" => Ok(false),
-        Some(v) if v == "1" => Ok(sp::wait_policy()),
+        Some(v) if v == "1" => Ok(
+            sp::wait_policy()
+                && sp::sb_kind_request().ok().flatten() != Some(sp::SbKind::Narrow),
+        ),
         Some(v) => Err(format!(
             "CUBIT_SB_DEALIAS={v}: expected `1` or `0` (`1`: latency-class overflow guard, 2-pass multi-class P0-4e de-aliaser, and LDG-burst consistent :R anchor under CUBIT_WAIT_POLICY=1); unset = off"
+        )),
+    }
+}
+
+/// Validate `CUBIT_DRAM_WAVE_COALESCE` (opt-in, `CR15-R5`): unset / `""` / `"0"` -> `false`,
+/// `"1"` -> `true` (under `CUBIT_WAIT_POLICY=1`, coalesces straight-line in-loop `>= 4`-load
+/// `DRAM_W` waves whose consumers all sit after the burst onto `SB5`), anything else -> refusal.
+pub fn dram_wave_coalesce_request() -> Result<bool, String> {
+    match crate::sched_config::env_var("CUBIT_DRAM_WAVE_COALESCE") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(sp::wait_policy()),
+        Some(v) => Err(format!(
+            "CUBIT_DRAM_WAVE_COALESCE={v}: expected `1` or `0` (`1`: coalesce straight-line in-loop >=4-load DRAM_W waves onto SB5 under CUBIT_WAIT_POLICY=1); unset = off"
+        )),
+    }
+}
+
+/// Validate `CUBIT_LDG_SAMEBASE_RB` (opt-in, `CR15-R5`): unset / `""` -> `None` (enabled under
+/// `CUBIT_SM120_PRESET=1`), `"0"` -> `Some(false)`, `"1"` -> `Some(sp::wait_policy())`, else
+/// refusal by name.
+pub fn ldg_samebase_rb_request() -> Result<Option<bool>, String> {
+    match crate::sched_config::env_var("CUBIT_LDG_SAMEBASE_RB") {
+        None => Ok(None),
+        Some(v) if v.is_empty() => Ok(None),
+        Some(v) if v == "0" => Ok(Some(false)),
+        Some(v) if v == "1" => Ok(Some(sp::wait_policy())),
+        Some(v) => Err(format!(
+            "CUBIT_LDG_SAMEBASE_RB={v}: expected `1` or `0` (`1`: straight-line same-base LDG :R cover under CUBIT_WAIT_POLICY=1); unset = follow CUBIT_SM120_PRESET"
         )),
     }
 }
@@ -171,24 +204,117 @@ fn seg_cut_cyc(insns: &[Instruction], target: &DealiasUse, w_hit: usize) -> usiz
     best
 }
 
-/// Mutual early-wait cut estimate (cycles) if `u` and `v` share one scoreboard.
-pub(crate) fn mutual_cut_cyc(insns: &[Instruction], u: &DealiasUse, v: &DealiasUse) -> usize {
+/// Mutual early-wait cut estimate (cycles) between two `(setters, waiters)` pairs.
+pub(crate) fn use_mutual_cut(
+    insns: &[Instruction],
+    u_setters: &[usize],
+    u_waiters: &[usize],
+    v_setters: &[usize],
+    v_waiters: &[usize],
+) -> usize {
     let mut c = 0usize;
-    if let Some(&su) = u.setters.iter().max() {
-        if let Some(wu) = u.waiters.iter().copied().filter(|&w| w > su).min() {
-            if let Some(ev) = v.waiters.iter().copied().filter(|&w| su < w && w < wu).min() {
+    if let Some(&su) = u_setters.iter().max() {
+        if let Some(wu) = u_waiters.iter().copied().filter(|&w| w > su).min() {
+            if let Some(ev) = v_waiters.iter().copied().filter(|&w| su < w && w < wu).min() {
                 c += est_cyc(insns, ev, wu);
             }
         }
     }
-    if let Some(&sv) = v.setters.iter().max() {
-        if let Some(wv) = v.waiters.iter().copied().filter(|&w| w > sv).min() {
-            if let Some(eu) = u.waiters.iter().copied().filter(|&w| sv < w && w < wv).min() {
+    if let Some(&sv) = v_setters.iter().max() {
+        if let Some(wv) = v_waiters.iter().copied().filter(|&w| w > sv).min() {
+            if let Some(eu) = u_waiters.iter().copied().filter(|&w| sv < w && w < wv).min() {
                 c += est_cyc(insns, eu, wv);
             }
         }
     }
     c
+}
+
+/// Mutual early-wait cut estimate (cycles) if `u` and `v` share one scoreboard.
+pub(crate) fn mutual_cut_cyc(insns: &[Instruction], u: &DealiasUse, v: &DealiasUse) -> usize {
+    use_mutual_cut(insns, &u.setters, &u.waiters, &v.setters, &v.waiters)
+}
+
+/// CR15-R5: Detect in-loop straight-line `DRAM_W` load-issue waves (`>= 4` unpinned `LDG`/`LD`
+/// uses inside the same natural loop `[lp, lb]` whose earliest forward consumers all lie strictly
+/// after the wave's last load and inside the loop) eligible for `SB5` coalescing under
+/// `CUBIT_DRAM_WAVE_COALESCE=1`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dram_wave_uses(
+    insns: &[Instruction],
+    cfg: &Cfg,
+    ltop: &[usize],
+    lback: &[usize],
+    uses: &[DealiasUse],
+    pin_of: &[Option<u8>],
+    covered: &[usize],
+    not_written: &[usize],
+) -> Vec<bool> {
+    let mut out = vec![false; uses.len()];
+    let mut cands: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (u, use_) in uses.iter().enumerate() {
+        if use_.is_rb
+            || pin_of[u].is_some()
+            || covered.contains(&u)
+            || not_written.contains(&u)
+            || use_.setters.len() != 1
+            || classify_use(false, &use_.setters, insns) != UseClass::DramW
+        {
+            continue;
+        }
+        let s = use_.setters[0];
+        if s >= ltop.len() || ltop[s] == usize::MAX || insns[s].hand_sched {
+            continue;
+        }
+        let lp = ltop[s];
+        let lb = lback[s];
+        let Some(min_w) = use_.waiters.iter().copied().filter(|&w| w > s).min() else {
+            continue;
+        };
+        if min_w > lb {
+            continue;
+        }
+        cands.push((s, u, lp, min_w));
+    }
+    cands.sort_unstable_by_key(|&(s, u, _, _)| (s, u));
+    let mut i = 0usize;
+    while i < cands.len() {
+        let lp = cands[i].2;
+        let mut wave_end = i;
+        let mut earliest_w = cands[i].3;
+        while wave_end + 1 < cands.len() {
+            let s_prev = cands[wave_end].0;
+            let (s_next, _, lp_next, w_next) = cands[wave_end + 1];
+            if lp_next != lp || s_next >= earliest_w {
+                break;
+            }
+            let straight = (s_prev..s_next).all(|k| {
+                k < cfg.succ.len()
+                    && cfg.succ[k].len() == 1
+                    && cfg.succ[k][0] == k + 1
+                    && cfg.pred[k + 1].len() == 1
+                    && cfg.pred[k + 1][0] == k
+                    && ltop[k] == lp
+                    && ltop[k + 1] == lp
+            });
+            if !straight {
+                break;
+            }
+            earliest_w = earliest_w.min(w_next);
+            wave_end += 1;
+        }
+        let wave = &cands[i..=wave_end];
+        if wave.len() >= 4 {
+            let s_hi = wave[wave.len() - 1].0;
+            if wave.iter().all(|&(_, _, _, w)| w > s_hi) {
+                for &(_, u, _, _) in wave {
+                    out[u] = true;
+                }
+            }
+        }
+        i = wave_end + 1;
+    }
+    out
 }
 
 /// Latency-class overflow penalty (`SM120_BEAT_VENDOR_SPEC.md` Rule 2A).
@@ -438,6 +564,7 @@ pub(crate) fn color_sm120_v5(
     pin_of: &[Option<u8>],
     covered: &[usize],
     not_written: &[usize],
+    wave_sb5: &[bool],
     sb0_reserved: bool,
 ) -> Vec<u8> {
     const NB: usize = sp::NUM_BARRIERS;
@@ -527,9 +654,8 @@ pub(crate) fn color_sm120_v5(
         let wfu = uses[u].waiters.iter().copied().filter(|&w| w > su).min();
         let horizon = wfu.map(|w| est_cyc(insns, su, w)).unwrap_or(0);
 
-        if in_loop_use(u)
-            && overlaps_smem(u)
-            && horizon >= 200
+        let is_wave = wave_sb5.get(u).copied().unwrap_or(false);
+        if ((in_loop_use(u) && overlaps_smem(u) && horizon >= 200) || is_wave)
             && (forb & (1 << 5)) == 0
             && lowest <= 5
         {
@@ -562,7 +688,10 @@ pub(crate) fn color_sm120_v5(
                     }))
                     .min()
                     .unwrap();
-                if min_w < usize::MAX && min_w > max_s && est_cyc(insns, max_s, min_w) >= 200 {
+                if min_w < usize::MAX
+                    && min_w > max_s
+                    && (is_wave || est_cyc(insns, max_s, min_w) >= 200)
+                {
                     assigned[u] = 5;
                     sb_uses[5].push(u);
                     last_use[5] = tick;
@@ -737,7 +866,9 @@ pub(crate) fn dealias_uses(
     not_written: &[usize],
     topped: &[usize],
     inject_wait: &[u8],
+    wave_sb5: &[bool],
     sb0_reserved: bool,
+    use_w_min: bool,
 ) -> usize {
     const NB: usize = sp::NUM_BARRIERS;
     let lowest: u8 = if sb0_reserved { 1 } else { 0 };
@@ -802,7 +933,11 @@ pub(crate) fn dealias_uses(
     for _pass in 0..2 {
         let mut cands: Vec<(u8, usize, usize, usize)> = Vec::new();
         for u in 0..uses.len() {
-            if !active_use(u, assigned) || pin_of[u].is_some() || topped.contains(&u) {
+            if !active_use(u, assigned)
+                || pin_of[u].is_some()
+                || topped.contains(&u)
+                || (wave_sb5.get(u).copied().unwrap_or(false) && assigned[u] == 5)
+            {
                 continue;
             }
             let p = prio_of(u);
@@ -814,8 +949,21 @@ pub(crate) fn dealias_uses(
             let Some(w_min) = uses[u].waiters.iter().copied().filter(|&w| w > s_max).min() else {
                 continue;
             };
-            let w_max = uses[u].waiters.iter().copied().filter(|&w| w > s_max).max().unwrap_or(w_min);
-            if w_max.saturating_sub(s_min) > 600 {
+            // Under explicit `no_early_alias`, check inner-loop consumer `w_min` (not distant
+            // epilogue `w_max`); under default `CUBIT_SM120_PRESET=1`, keep `w_max` so dense
+            // GEMM and fused kernels match baseline de-aliasing.
+            let w_lim = if use_w_min {
+                w_min
+            } else {
+                uses[u]
+                    .waiters
+                    .iter()
+                    .copied()
+                    .filter(|&w| w > s_max)
+                    .max()
+                    .unwrap_or(w_min)
+            };
+            if w_lim.saturating_sub(s_min) > 600 {
                 continue;
             }
             let b = assigned[u];
