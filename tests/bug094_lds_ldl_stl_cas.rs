@@ -271,8 +271,8 @@ fn bug094_roundtrip_word_exact_sm120() {
 
 #[test]
 fn bug094_roundtrip_word_exact_sm103a_guarded() {
-    // sm103a: BUG-088 .128 alignment law refuses encode of odd-quad dests
-    // (R44/52/60/68/100/132/196/204 trap on silicon); those anchors are
+    // sm103a: BUG-088 .128 alignment law refuses encode of illegal destinations
+    // (%4!=0, R252, and scaled .X4/.X8/.X16 odd-quad >= 44); any such anchor is
     // decode-only on canon by design (guard=true entries).
     let t = t103();
     let idx = DecodeIndex::build(&t);

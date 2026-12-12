@@ -69,14 +69,19 @@ fn t128_2_explicit_pt_guard_double_form_encodes_same() {
 
 #[test]
 fn t128_3_bug080_real_guard_still_fail_closed() {
-    for g in ["@P0", "@P3", "@!PT"] {
+    // Since A88 (2026-12-06 BUG-080 retirement), vector-predicated non-EL REDG
+    // encodes with the exact guard nibble while @UPn stays refused (A16) and
+    // odd 64-bit base stays refused (BUG-078).
+    let base = enc("REDG.E.ADD.STRONG.GPU desc[UR4][R54.64], R40 ;");
+    for (g, nibble) in [("@P0", 0x0u128), ("@P3", 0x3u128), ("@!PT", 0xfu128)] {
         let text = format!("{g} REDG.E.ADD.STRONG.GPU PT, desc[UR4][R54.64], R40 ;");
-        let insn = parse_sass(&text, 0).unwrap();
-        assert!(
-            encode_instruction(&insn, &t103()).is_err(),
-            "BUG-080 errata opened back up for {g}"
-        );
+        let w = enc(&text);
+        assert_eq!(w, (base & !(0xFu128 << 12)) | (nibble << 12), "guard nibble drift for {g}");
     }
+    let up = parse_sass("@UP0 REDG.E.ADD.STRONG.GPU PT, desc[UR4][R54.64], R40 ;", 0).unwrap();
+    assert!(encode_instruction(&up, &t103()).is_err(), "@UP0 must remain refused by A16");
+    let odd = parse_sass("@P0 REDG.E.ADD.STRONG.GPU PT, desc[UR4][R55.64], R40 ;", 0).unwrap();
+    assert!(encode_instruction(&odd, &t103()).is_err(), "odd base R55.64 must remain refused by BUG-078");
 }
 
 #[test]

@@ -1127,6 +1127,26 @@ pub fn run_file(text: &str, plan: &StallFixPlan, rules: &StallRules) -> Result<S
                                                         distance instead."
                                                 }));
                                             }
+                                            // 2026-12-06 (A88): B300 silicon proof (512
+                                            // kernels / 81.85M thread-runs) confirmed
+                                            // guarded ATOM*/RED* obey the same 13-cycle
+                                            // guard law as data consumers (S11 + no-Y
+                                            // filler = 11+2 = 13 PASS vs 12 FAIL). Under
+                                            // sm_103a v3 (`guard_d1_data_floor > 0`),
+                                            // match the data-class floor; legacy v2 rules
+                                            // (`guard_d1_data_floor == 0`) keep the ban.
+                                            "atomic" if rules.guard_d1_data_floor > 0 => {
+                                                meets(f, rules.guard_d1_data_floor,
+                                                      "R3-guard-d1-data");
+                                                site.action =
+                                                    if prod_stall < rules.guard_d1_data_floor {
+                                                        format!("floor-raise:S{:02}->S{:02}",
+                                                                prod_stall,
+                                                                rules.guard_d1_data_floor)
+                                                    } else {
+                                                        "noop".to_string()
+                                                    };
+                                            }
                                             "atomic" => {
                                                 site.action = "violation".to_string();
                                                 d1_violations.push(serde_json::json!({

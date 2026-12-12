@@ -11,8 +11,10 @@
 //!   files whose SHA-256 the section names) and each key is compared with the paths it stands for;
 //! * what the pass does with the section, pair by pair as the harness measured them: a predicate producer directly in
 //!   front of its `@P` guard is a violation (the floor 13 is above the cap 11) unless it already stands at S13..S15
-//!   without the yield flag; one instruction between: 11 for a data consumer and an ISETP consumer, the atomic
-//!   consumer and the ISETP consumer behind S12+ stay violations (v2's classes, not measured again); two between: 9;
+//!   without the yield flag; one instruction between: 11 for a data consumer, an ISETP consumer, and an atomic
+//!   consumer (2026-12-06 B300 silicon proof: 512 kernels / 81.85M thread-runs confirm guarded atomics follow the
+//!   exact same 13-cycle guard law, 11+2=13 at d1), while the ISETP consumer behind S12+ stays a violation; two
+//!   between: 9;
 //!   FSETP and ELECT are predicate producers next to ISETP; the R2UR hops 4 and 8 / 6 / 4; the uniform paths at d1 and
 //!   d2; the IMAD class 5 / 3, the float class 4 / 3, F2FP 4, UMOV free, MUFU scoreboard only;
 //! * the consumer class: a vector ALU result read by an IMAD needs 5 at d0 and 4 at d1 (R17), an IMAD result read by
@@ -293,8 +295,8 @@ fn provenance_matches_the_result_files() {
     for (_, cells) in &all {
         for ((path, d), row) in cells {
             assert_eq!(row[0], 0, "{path} d{d}: S00");
-            for s in 12..16 {
-                if row[s] != 0 {
+            for (s, &cnt) in row.iter().enumerate().take(16).skip(12) {
+                if cnt != 0 {
                     dirty_high.insert((path.as_str(), *d, s));
                 }
             }
@@ -386,7 +388,8 @@ fn guard_d0_keys_one_by_one() {
 /// Guard with one instruction between, resolved by the consumer's class as in v2. Data consumer: the measured floor
 /// 11 (S01..S10 not clean, S11..S15 clean on the three producers) instead of v2's ban. ISETP consumer: the same 11
 /// (v2: 5; not measured again), and still a violation behind a producer at S12+ (v2's bad band). Atomic consumer:
-/// still a violation at any stall (v2; not measured again).
+/// on v3 (`guard_d1_data_floor = 11`), matches the data class (`11` + no-Y filler = `13` effective cycles, matching
+/// the 2026-12-06 B300 512-kernel silicon proof); without `guard_d1_data_floor` (v2 rules), stays a violation.
 #[test]
 fn guard_d1_by_consumer_class() {
     for producer in PRED_PRODUCERS {
@@ -410,16 +413,33 @@ fn guard_d1_by_consumer_class() {
         assert!(has(&why, "R6-guard-d1-isetp"), "{producer}: {why:?}");
         let err = run_with(&[&format!("[B------:R-:W-:-:S12] {producer}"), FILL, isetp, "EXIT"], &rules()).expect_err("ISETP consumer behind S12");
         assert!(format!("{err:#}").contains("isetp-class"), "{err:#}");
-        // atomic consumer
-        let atomic = "[B------:R-:W-:-:S04] @P0 REDG.E.ADD.EL.STRONG.GPU PT, desc[UR0][RZ.64], R5";
-        let err = run_with(&[&format!("[B------:R-:W-:-:S11] {producer}"), FILL, atomic, "EXIT"], &rules()).expect_err("atomic consumer");
-        assert!(format!("{err:#}").contains("silicon-gated"), "{err:#}");
+        // atomic consumer: matches data class under v3 (`guard_d1_data_floor = 11`, 11+2=13 cy)
+        for atomic in [
+            "[B------:R-:W-:-:S04] @P0 REDG.E.ADD.EL.STRONG.GPU PT, desc[UR0][RZ.64], R5",
+            "[B------:R-:W-:-:S04] @P0 ATOMS.AND RZ, [UR6+0x14], R2",
+            "[B------:R-:W-:-:S04] @P0 ATOMG.E.ADD.STRONG.GPU PT, R22, desc[UR20][R34.64], R44",
+        ] {
+            let r = run(&[&format!("[B------:R-:W-:-:S00] {producer}"), FILL, atomic, "EXIT"]);
+            let (stall, why) = raised(&r, 0);
+            assert_eq!(stall, 11, "{producer} -> {atomic}");
+            assert!(has(&why, "R3-guard-d1-data"), "{producer} -> {atomic}: {why:?}");
+            let site = &r.report.kernels[0].d1_sites[0];
+            assert_eq!((site.class.as_str(), site.action.as_str()), ("atomic", "floor-raise:S00->S11"));
+            for stall in ["S11", "S13"] {
+                let r = run(&[&format!("[B------:R-:W-:-:{stall}] {producer}"), FILL, atomic, "EXIT"]);
+                assert_eq!(raised(&r, 0), (0, vec![]), "{producer} -> {atomic} at {stall}");
+                assert_eq!(r.report.kernels[0].d1_sites[0].action, "noop");
+            }
+        }
     }
-    // the key alone: without guard_d1_data_floor the data consumer is v2's violation again
+    // the key alone: without guard_d1_data_floor both data and atomic consumers are v2's violations again
     let text = serde_json::to_string(&*SECTION).unwrap();
     let banned = StallRules::from_str_json(&text.replace(r#""guard_d1_data_floor":11"#, r#""guard_d1_data_floor":0"#)).unwrap();
     let err = run_with(&["[B------:R-:W-:-:S11] ISETP.LT.U32.AND P0, PT, R4, R5, PT", FILL, GUARDED, "EXIT"], &banned).expect_err("no data floor");
     assert!(format!("{err:#}").contains("data-class"), "{err:#}");
+    let atomic = "[B------:R-:W-:-:S04] @P0 REDG.E.ADD.EL.STRONG.GPU PT, desc[UR0][RZ.64], R5";
+    let err_a = run_with(&["[B------:R-:W-:-:S11] ISETP.LT.U32.AND P0, PT, R4, R5, PT", FILL, atomic, "EXIT"], &banned).expect_err("no data floor -> atomic stays v2 violation");
+    assert!(format!("{err_a:#}").contains("silicon-gated"), "{err_a:#}");
     assert!(StallRules::from_str_json(&text.replace(r#""guard_d1_data_floor":11"#, r#""guard_d1_data_floor":12"#)).is_err(), "above the cap");
 }
 

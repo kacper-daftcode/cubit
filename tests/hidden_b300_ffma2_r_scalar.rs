@@ -127,7 +127,12 @@ fn measured_lattice_and_provenance() {
             hex(&group["and_base"]),
             0x00000000000000000000000000000249u128
         );
-        assert_eq!(group["claim_forbid"].as_array().unwrap().len(), 6);
+        let (expected_cf, expected_mask) = if *arch == "sm103a" {
+            (5, 0x1c00000001ae0fffc00000fffffff000u128)
+        } else {
+            (6, 0x1c000000012e0fffc00000fffffff000u128)
+        };
+        assert_eq!(group["claim_forbid"].as_array().unwrap().len(), expected_cf);
         let mask = group["fields"]
             .as_array()
             .unwrap()
@@ -137,7 +142,7 @@ fn measured_lattice_and_provenance() {
                     << field["shift"].as_u64().unwrap())
             });
         assert_eq!(hex(&group["variable_mask"]), mask);
-        assert_eq!(mask, 0x1c000000012e0fffc00000fffffff000u128);
+        assert_eq!(mask, expected_mask);
     }
 }
 

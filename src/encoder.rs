@@ -1812,66 +1812,29 @@ pub fn check_register_grid_sm120(insn: &Instruction, table: &IsaTable) -> Result
     Ok(())
 }
 
-/// BUG-080 (silicon, B300/sm_103a): a guard-PREDICATED non-EL memory atomic
-/// (`@Pn` / `@!Pn` / `@UPn` on ATOM/ATOMS/ATOMG/RED/REDG) is SILENTLY BROKEN
-/// on sm_103a -- the operation returns garbage to memory with NO trap, at
-/// every producer stall and even with an always-true guard.
-///
-/// Silicon (B300, census-hi F-SS4, 2026-08-22; raws
-/// results/stallsuf/fss4/raw/{x_atomt_d1h,x_atomte,p_atomv}.txt):
-///   `@P2 ATOMG.E.ADD.STRONG.GPU PT, R22, desc[UR20][R34.64], R44` with
-///   P2 forced always-true -> destination cells hold NONDET garbage on a
-///   12-variant sweep x 4 replications (x_atomt_d1h), incl. the 1x32
-///   geometry (not an occupancy artifact). The UNGUARDED instance of the
-///   same word performs the service correctly (p_atomv count-analytic
-///   PASS). The .EL variant traps loudly (ILLEGAL_ADDRESS on the default
-///   descriptor) instead -- loud, hence not this guard's business.
-/// Mechanism unknown (the guarded-atom issue path itself reads broken --
-/// even a *true* guard corrupts), so the encoder fails closed on ANY
-/// non-trivial guard (`@!PT` rejected too: never-executing forms encode a
-/// distinct pred field that was never probed; fail-closed doctrine).
-/// Exemptions:
-///   * explicit `@PT` -- encodes bit-identical to the unguarded word
-///     (verified byte-wise), so it is the unguarded form spelled out;
-///   * .EL mod classes -- era production form; under real descriptors
-///     (=O1 descriptor-port road) legality is an open silicon question
-///     (078-open-Q / b12-full-2), and on the default descriptor they die
-///     loudly;
-///   * REDUX -- register-space reduction (UR dest, no memory operand),
-///     not a memory atomic; no silicon evidence.
-///
-/// ATOM/ATOMS guarded were not probed; they ride the family guard by
-/// prevention (same atomic issue path as ATOMG, like BUG-078 covered
-/// REDG from ATOMG probes). Era corpus (rt98_ref.s103): all 22 guarded
-/// atom sites are .EL (F-SS4 guard census) -> encoder census delta = 0.
-///
-/// Complements POSTFIX-103 v1, which already treats every guard-D1 atomic
-/// consumer as a violation; this guard closes the ENCODER side so the word
-/// cannot be minted at all. Scoped to sm_103a (no sm120 silicon).
-fn check_guarded_atomic_sm103(insn: &Instruction, table: &IsaTable) -> Result<()> {
-    const MEM_ATOMIC: &[&str] = &["ATOM", "ATOMS", "ATOMG", "RED", "REDG"];
-    if !MEM_ATOMIC.contains(&insn.opcode.as_str()) {
-        return Ok(());
-    }
-    if table.target_sm() != 103 {
-        return Ok(());
-    }
-    // Opt-in escape hatch strictly for re-scheduling verified ptxas template cubins
-    // (where non-CC bit invariance against the original cubin is verified externally).
-    if env_var_gated("CUBIT_ALLOW_TEMPLATE_GUARDED_ATOMIC").as_deref() == Some("1") {
-        return Ok(());
-    }
-    let mods = crate::table::extract_mod_group(&insn.raw_text);
-    if mods.split(',').any(|m| m == "EL") {
-        return Ok(());
-    }
-    match &insn.guard {
-        Some(g) if !(g.pred == 7 && !g.negated && !g.uniform) => anyhow::bail!(
-            "guard-predicated non-EL {} is SILENTLY BROKEN on sm_103a (BUG-080; B300             census-hi 2026-08-22: guarded ATOMG.E.ADD.STRONG.GPU with an ALWAYS-TRUE guard             wrote NONDET garbage to memory at every stall 04..15 and at 1x32 occupancy, no             trap; the unguarded word works). Do not assemble guarded atomics for sm_103a --             restructure (guard a BRA around the atomic) or use the .EL form with a real             descriptor (O1-road). Decode stays full-fidelity for RE."
-            , insn.opcode),
-        _ => Ok(()),
-    }
-}
+// BUG-080 (historical 2026-08-22 encoder refusal of guarded non-EL memory
+// atomics on sm_103a — retired 2026-12-06, A88):
+// Live B300 sm_103a silicon sweeps (512 unique probe kernels x {1x32, 8x256,
+// 148x256} x 4 reps = 6,144 launches, 81.85M thread-executions, 512/512
+// compute-sanitizer memcheck 0 errors, 0 new Xids) proved that guarded non-EL
+// ATOM/ATOMS/ATOMG/RED/REDG are NOT broken on sm_103a:
+//   * 401/401 PASS (0 bad bits) at >= 13 effective cycles (no-Y on S12..S15),
+//     including an exact register-for-register replica of the 2026-08-22
+//     `x_atomt_d1h` `@P2 ATOMG.E.ADD.STRONG.GPU PT, R22, desc[UR20][R34.64], R44`;
+//   * 111/111 FAIL (stale-predicate read, incl. partial writes at 12 cycles)
+//     at <= 12 effective cycles — establishing that the 2026-08-22 failure was
+//     pre-K4-L sub-13-cycle guard timing (K4-L L6-1: defaults.guard = 13) plus
+//     undefined Y=1 on S12..S15 (K4-L L5-2 / TABLES_opex_8 0x1c..0x1f),
+//     corroborated by 997 guarded non-EL atomics in shipping CUDA 13.3 sm_103
+//     libraries.
+//
+// Preserved safety guards (UNCHANGED):
+//   * `@UPn` on vector-datapath ATOM*/RED* -> refused by A16 predicate-bank mismatch;
+//   * odd 64-bit `desc[UR][Rn.64]` base -> refused by BUG-078;
+//   * invalid predicate literals P7/P8+ -> refused by BUG-004;
+//   * `dep_stall` (`defaults.guard = 13`) and `flag_rule` (`Y=0` on S12..S15 and
+//     `guard_sm103a_carry_yield`) enforce >= 13 cycles and no-Y;
+//   * `ptx_lower::lower_atomic` remains fail-closed on guarded PTX atomics.
 
 fn check_imnmx_sm103_erratum(insn: &Instruction, table: &IsaTable) -> Result<()> {
     if insn.opcode != "IMNMX" {
@@ -1899,9 +1862,17 @@ fn check_imnmx_sm103_erratum(insn: &Instruction, table: &IsaTable) -> Result<()>
 ///   LDCU.64 dest UR: ODD URn -> II (UR5/UR61 -- REAL UR63 traps too),
 ///     even OK, URZ exempt.
 ///   LDS.64 dest / STS.64 data R: ODD -> II (R5/R201), even OK, RZ exempt.
-///   LDS.128 dest / STS.128 data R: legal iff RZ, Rn%8==0, or
-///     (Rn<44 && Rn%4==0). Rn%4!=0 -> II everywhere (R13/41/45/46/49/126);
-///     odd-quad (Rn/4)%2==1 with Rn>=44 -> II (R44/52/60/68/100/132/196/204).
+///   LDS.128 dest / STS.128 data R:
+///     - Unscaled `[R]`, `[R+imm]`, `[UR]`, `[UR+imm]`, `[R+UR+imm]` (100% of
+///       shipping CUDA 13.3 sm_103 code): legal iff RZ or (Rn%4==0 && Rn<=248).
+///       62/62 live sm_103a silicon probes PASS across R36..R248 (0 bad bits,
+///       0 sentinel clobbers, 0 memcheck errors) alongside 16,863 native sm_103
+///       CUDA 13.3 odd-quad >= 44 instructions; Rn%4!=0 traps everywhere, and
+///       R252..R255 overlaps the top-2 shadow registers (R253..R254, BUG-075)
+///       and RZ (R255).
+///     - Scaled `.X4`/`.X8`/`.X16` address forms: conservative 2026-08-22 law
+///       preserved (`Rn%8==0 || (Rn<44 && Rn%4==0)`), keeping `STS.128
+///       [R5.X16+0x10], R204` fail-closed.
 ///   LDC.128 R-form: the 088 campaign's "NO constraint observed" conclusion is
 ///     VACUOUS (BUG-135): those probes ran width-dropped plain-LDC words (the
 ///     era encoder silently dropped .128 pre-BUG-132). nvdisasm renders
@@ -1970,11 +1941,31 @@ fn check_wide_mem_reg_align_sm103(insn: &Instruction, table: &IsaTable) -> Resul
         );
     }
     if w128 && insn.opcode != "LDC" {
-        let legal128 = num % 8 == 0 || (num < 44 && num % 4 == 0);
+        let has_scaled_addr = insn.operands.iter().any(|o| {
+            matches!(
+                o,
+                Operand::Addr {
+                    base_reg_suffix: Some(s),
+                    ..
+                } if s.starts_with('X') || s.starts_with(".X")
+            )
+        });
+        let legal128 = if has_scaled_addr {
+            num % 8 == 0 || (num < 44 && num % 4 == 0)
+        } else {
+            num % 4 == 0 && num <= 248
+        };
         if !legal128 {
             anyhow::bail!(
-                "{}.128 data/destination register R{} violates the sm_103a alignment law                 -- SILICON-ILLEGAL (BUG-088; B300 krunp matrix 2026-08-22: legal iff RZ,                 Rn%8==0, or Rn<44 with Rn%4==0; Rn%4!=0 traps EVERYWHERE tested                 (R13/41/45/46/49/126), odd-quad (Rn/4)>=11 traps (R44/52/60/68/100/132/196/204)).                 Renumber (RA pin) instead of assembling the word. NOTE: the era corpus carries                 exactly one such word (`STS.128 [R5.X16+0x10], R204`, quad 51) on a runtime-                 dead path; LDC.128 R-form is NOT under this guard -- it is outright                 REJECTED upstream (BUG-135: no such encoding exists; the 088-era 'no constraint' claim came from width-dropped probes). Decode stays full-fidelity for RE."
-                , insn.opcode, num
+                "{}.128 data/destination register R{} violates the sm_103a alignment law \
+                 -- SILICON-ILLEGAL (BUG-088; unscaled forms legal iff RZ or (Rn%4==0 && Rn<=248) \
+                 [62/62 sm_103a silicon probes & 16,863 CUDA 13.3 words; R252..R255 overlaps \
+                 BUG-075 shadow R253..R254 & RZ]; scaled .X4/.X8/.X16 forms keep the conservative \
+                 2026-08-22 law Rn%8==0 || (Rn<44 && Rn%4==0); Rn%4!=0 traps everywhere). \
+                 Renumber (RA pin) instead of assembling the word. LDC.128 R-form is NOT under \
+                 this guard -- it is rejected upstream (BUG-135). Decode stays full-fidelity for RE.",
+                insn.opcode,
+                num
             );
         }
     }
@@ -2919,7 +2910,7 @@ fn encode_instruction_inner(
         check_stg_desc_pair_parity_sm103(insn, table)?;
         check_ldg_desc_pair_parity_sm103(insn, table)?;
         check_atom_desc_pair_parity_sm103(insn, table)?;
-        check_guarded_atomic_sm103(insn, table)?;
+        // BUG-080 guarded-atomic refusal retired 2026-12-06 (A88); A16 / BUG-078 / BUG-004 stay enforced.
         check_wide_mem_reg_align_sm103(insn, table)?;
         check_imad_wide_odd_pair(insn, table)?;
     }

@@ -135,10 +135,12 @@ fn measured_row_provenance_and_field_mapping() {
             hex(&group["and_base"]),
             0x00000000000000000000000000000249u128
         );
-        assert_eq!(
-            hex(&group["variable_mask"]),
+        let expected_vm = if *arch == "sm103a" {
+            0x1c00000001ae0fffc00000fffffff000u128
+        } else {
             0x1c000000012e0fffc00000fffffff000u128
-        );
+        };
+        assert_eq!(hex(&group["variable_mask"]), expected_vm);
         let fields = group["fields"].as_array().unwrap();
         let bit88: Vec<_> = fields.iter().filter(|field| field["shift"] == 88).collect();
         assert_eq!(bit88.len(), 1);
@@ -186,29 +188,30 @@ fn legacy_fields_and_non_b300_tables_stay_scoped() {
             })
             .filter(|field| field.0 != 88)
             .collect();
-        assert_eq!(
-            fields,
-            vec![
-                (12, 0, "guard"),
-                (16, 1, "reg"),
-                (24, 2, "reg"),
-                (72, 2, "neg"),
-                (73, 2, "abs"),
-                (81, 2, "opmod:LO_HI"),
-                (82, 2, "opmod:F32"),
-                (83, 2, "opmod:NP"),
-                (122, 2, "reuse"),
-                (32, 3, "reg"),
-                (62, 3, "abs"),
-                (63, 3, "neg"),
-                (123, 3, "reuse"),
-                (64, 4, "reg"),
-                (74, 4, "abs"),
-                (75, 4, "neg"),
-                (85, 4, "opmod:F32"),
-                (124, 4, "reuse"),
-            ]
-        );
+        let mut expected = vec![
+            (12, 0, "guard"),
+            (16, 1, "reg"),
+            (24, 2, "reg"),
+            (72, 2, "neg"),
+            (73, 2, "abs"),
+            (81, 2, "opmod:LO_HI"),
+            (82, 2, "opmod:F32"),
+            (83, 2, "opmod:NP"),
+            (122, 2, "reuse"),
+            (32, 3, "reg"),
+            (62, 3, "abs"),
+            (63, 3, "neg"),
+            (123, 3, "reuse"),
+            (64, 4, "reg"),
+            (74, 4, "abs"),
+            (75, 4, "neg"),
+            (85, 4, "opmod:F32"),
+            (124, 4, "reuse"),
+        ];
+        if arch == "sm103a" {
+            expected.push((87, 3, "opmod:LO_HI"));
+        }
+        assert_eq!(fields, expected);
     }
     let sm120: Value = serde_json::from_slice(
         &cubit::table::read_table_bytes(std::path::Path::new("tables/sm120.json")).unwrap(),

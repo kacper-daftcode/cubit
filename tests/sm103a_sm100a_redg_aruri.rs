@@ -82,16 +82,6 @@ fn check(i: usize, word: u128, vendor: &str) -> (String, String) {
     assert_eq!(cubit::printer::to_sass_lossless(&decoded), vendor, "{word:032x} (lossless print)");
     if vendor.contains("???255") {
         assert!(refused(table, vendor), "{vendor}: the degenerate glyph is never minted");
-    } else if TABLES[i].1 == "SM103" && vendor.starts_with('@') && !vendor.starts_with("@PT ") {
-        // BUG-080 (silicon, B300 2026-08-22): a guard-predicated non-EL reduction is silently broken on sm_103a -- the
-        // encoder refuses to mint it on that table (decode and print stay vendor-true, checked above); the word
-        // itself is the vendor's, so the refusal is the measured law, not a table defect.
-        let control = cubit::scheduling::format_control_code(&cubit::scheduling::decode_sched_upper32((word >> 96) as u32));
-        let parsed = cubit::parse_cuasm_line(&format!("[{control}] {vendor} ;"), 0).unwrap();
-        match cubit::encoder::encode_instruction(&parsed, table) {
-            Err(e) => assert!(e.to_string().contains("BUG-080"), "{vendor}: {e}"),
-            Ok(w) => panic!("{vendor}: a guarded non-EL REDG assembled on sm_103a ({w:032x}) -- BUG-080 must refuse it"),
-        }
     } else {
         assert_eq!(reencode(table, word, vendor), word, "{vendor}");
     }
@@ -124,7 +114,7 @@ fn law(name: &str) -> u128 {
 /// re-encodes bit for bit (the 16 `???255` glyph words of the `.64` form print the glyph and are refused by the encoder).
 #[test]
 fn every_probed_word_matches_nvidia_and_reassembles_all_128_bits() {
-    for i in 0..TABLES.len() {
+    for (i, &(tpath, arch, _)) in TABLES.iter().enumerate() {
         let mut n = 0;
         let mut glyph = 0;
         let mut groups = std::collections::BTreeSet::new();
@@ -132,15 +122,15 @@ fn every_probed_word_matches_nvidia_and_reassembles_all_128_bits() {
             if row.get("lattice").is_some() {
                 continue;
             }
-            assert_eq!(row["arch"], TABLES[i].1, "{}: {}", TABLES[i].0, row["word"]);
+            assert_eq!(row["arch"], arch, "{tpath}: {}", row["word"]);
             let vendor = row["nvidia_sass"].as_str().unwrap();
             groups.insert(check(i, word_of(&row), vendor));
             n += 1;
             glyph += usize::from(vendor.contains("???255"));
         }
-        assert_eq!(n, 9334, "{}: form words in the fixture", TABLES[i].0);
-        assert_eq!(glyph, 16, "{}: the `.64` form's RZ-base words (the vendor's degenerate glyph)", TABLES[i].0);
-        assert_eq!(groups.len(), 6144 + 3072, "{}: every group of the two keys has a form word", TABLES[i].0);
+        assert_eq!(n, 9334, "{tpath}: form words in the fixture");
+        assert_eq!(glyph, 16, "{tpath}: the `.64` form's RZ-base words (the vendor's degenerate glyph)");
+        assert_eq!(groups.len(), 6144 + 3072, "{tpath}: every group of the two keys has a form word");
     }
 }
 
@@ -292,7 +282,7 @@ fn the_rows_are_measured_and_the_dotted_keys_are_gone() {
 /// tokens name, and prints the same text back.
 #[test]
 fn every_alias_round_trips_through_the_plain_key() {
-  for i in 0..TABLES.len() {
+  for (i, &(tpath, _, _)) in TABLES.iter().enumerate() {
     let (table, index) = table_and_index(i);
     let raw: Value = serde_json::from_slice(&cubit::table::read_table_bytes(table_path(i)).unwrap()).unwrap();
     let aliases = raw["_meta"]["key_aliases"].as_object().unwrap();
@@ -314,6 +304,6 @@ fn every_alias_round_trips_through_the_plain_key() {
         assert_eq!(d.mod_group, toks.join(","), "{text}");
         assert_eq!(cubit::printer::to_sass(&d), text, "{old}");
     }
-    assert_eq!(n, 6144, "{}", TABLES[i].0);
+    assert_eq!(n, 6144, "{tpath}");
   }
 }

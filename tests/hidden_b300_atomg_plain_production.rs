@@ -64,7 +64,7 @@ fn check_family(family: &str, key: &str, group: &str, expected: Census) {
         let (table, decoder) = &tables()[index];
         let (mut production, mut positive, mut guards, mut bytes, mut crosses) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut guarded_encode_refusals = 0usize;
+        let mut guarded_encoded = 0usize;
         for row in rows(fixture) {
             if row["family"] != family || row["kind"] != "positive" {
                 continue;
@@ -94,21 +94,13 @@ fn check_family(family: &str, key: &str, group: &str, expected: Census) {
             assert_eq!(cubit::printer::to_sass(&decoded), text);
             let encoded = encode(table, word, text);
             if *arch == "sm103a" && text.starts_with('@') {
-                guarded_encode_refusals += 1;
-                let error = encoded
-                    .expect_err("BUG-080 guarded atomic must remain refused")
-                    .to_string();
-                assert!(
-                    error.contains("BUG-080"),
-                    "{arch} {family} {word:032x}: {error}"
-                );
-            } else {
-                assert_eq!(
-                    encoded.unwrap(),
-                    word & !(7u128 << 125),
-                    "{arch} {family} {word:032x} {text}"
-                );
+                guarded_encoded += 1;
             }
+            assert_eq!(
+                encoded.unwrap(),
+                word & !(7u128 << 125),
+                "{arch} {family} {word:032x} {text}"
+            );
         }
         assert_eq!(
             (production, positive, guards, bytes, crosses),
@@ -129,7 +121,7 @@ fn check_family(family: &str, key: &str, group: &str, expected: Census) {
             })
             .count();
         assert_eq!(
-            guarded_encode_refusals,
+            guarded_encoded,
             if *arch == "sm103a" {
                 expected_guarded
             } else {

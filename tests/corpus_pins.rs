@@ -158,9 +158,12 @@ fn b300_corpus_sm103a_strict() {
     let o = run("sm103a", &words);
     // T-21 batch 7 (2026-11-08): the conversions and the FP32 ALU measured on sm103a -- the I2F.U16 x 2 and FMUL.RZ x 1 holes
     // are closed (3 947 -> 3 950 decoded, 3 930 -> 3 933 bit-exact); T-22 (2026-11-08): the UIADD3 `64` groups measured on
-    // -b SM103 (sm120's rows, the 9 corpus words as witnesses) -- 3 959 decoded, 3 942 bit-exact; the 3 MOV probe-cubin words remain
-    pin(&o, "sm103a B300", 3959, 3942, &[(0x802, 3)],
-        &[("RET_R_II", 6), ("UMOV_UR_II", 2)], &[("BUG-080", 9)]);
+    // -b SM103 (sm120's rows, the 9 corpus words as witnesses) -- 3 959 decoded, 3 942 bit-exact;
+    // 2026-12-06 (A88): BUG-080 false guarded-atomic ban retired (512-kernel B300 silicon proof) -- all 9 guarded ATOMS
+    // words now round-trip bit-exact (3 942 -> 3 951, 0 refusals); only the 3 synthetic hand-mutated MOV 0x802 words,
+    // 2 invalid UMOV_UR_II bit-122 words, and 6 PC-relative isolated-word RET_R_II remain.
+    pin(&o, "sm103a B300", 3959, 3951, &[(0x802, 3)],
+        &[("RET_R_II", 6), ("UMOV_UR_II", 2)], &[]);
 }
 
 /// The B300 publish corpus, sm100a half (151 `cub_100a` cubins, 1 116 distinct words): every word decodes since T-22 (the

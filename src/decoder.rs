@@ -63,8 +63,91 @@ pub mod scheduling_decode {
 
 /// Pre-built decode index for fast matching.
 pub struct DecodeIndex {
-    /// Map from (and_base & 0xFFFF) → Vec of (key, mod_group, and_base, variable_mask)
-    opcode_map: HashMap<u16, Vec<DecodeCandidate>>,
+    /// Map from (and_base & 0x0FFF) -> pre-indexed candidate bucket.
+    opcode_map: HashMap<u16, OpcodeBucket>,
+}
+
+struct OpcodeBucket {
+    candidates: Vec<DecodeCandidate>,
+    /// Indices of `candidates` where `c.row_probe` is true (avoids O(N^2) scans in fallback).
+    measured_indices: Vec<u32>,
+    /// True if any candidate in this opcode bucket can trigger a non-strict
+    /// `select_best_candidate` rule (F2I / BRA / LEA / ULEA / ULOP3 / UPLOP3).
+    has_special_select: bool,
+    /// Exact strict sub-index bitmask (set in `match_mask_no_guard` of >= 85% of candidates).
+    strict_sub_mask: u128,
+    /// Exact strict sub-index: `(c.and_base & strict_sub_mask)` -> candidate indices.
+    strict_sub_map: HashMap<u128, Vec<u32>>,
+    /// Candidate indices not covered by `strict_sub_mask` (always checked during strict match).
+    strict_fallback: Vec<u32>,
+}
+
+impl OpcodeBucket {
+    fn from_candidates(candidates: Vec<DecodeCandidate>) -> Self {
+        let measured_indices: Vec<u32> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.row_probe.then_some(i as u32))
+            .collect();
+        let has_special_select = candidates.iter().any(|c| {
+            c.key.starts_with("F2I")
+                || c.key.starts_with("BRA")
+                || c.key.starts_with("LEA_")
+                || c.key.starts_with("ULEA_")
+                || c.key.starts_with("ULOP3")
+                || c.key.starts_with("UPLOP3")
+        });
+
+        let mut strict_sub_mask = 0u128;
+        let mut strict_sub_map: HashMap<u128, Vec<u32>> = HashMap::new();
+        let mut strict_fallback: Vec<u32> = Vec::new();
+
+        if candidates.len() > 16 {
+            let mut bit_counts = [0usize; 96];
+            for c in &candidates {
+                let m = c.match_mask_no_guard;
+                for (b, cnt) in bit_counts.iter_mut().enumerate() {
+                    if ((m >> b) & 1) != 0 {
+                        *cnt += 1;
+                    }
+                }
+            }
+            let threshold = (candidates.len() * 85) / 100;
+            for (b, &cnt) in bit_counts.iter().enumerate() {
+                if cnt >= threshold {
+                    strict_sub_mask |= 1u128 << b;
+                }
+            }
+            // Bits [11:0] are already partitioned by opcode_lo16; only use strict_sub_map
+            // if additional discriminating bits above bit 11 exist.
+            if (strict_sub_mask & !0x0FFFu128) != 0 {
+                for (i, c) in candidates.iter().enumerate() {
+                    if (c.match_mask_no_guard & strict_sub_mask) == strict_sub_mask {
+                        strict_sub_map
+                            .entry(c.and_base & strict_sub_mask)
+                            .or_default()
+                            .push(i as u32);
+                    } else {
+                        strict_fallback.push(i as u32);
+                    }
+                }
+            } else {
+                strict_sub_mask = 0;
+                strict_fallback.extend(0..candidates.len() as u32);
+            }
+        } else {
+            strict_fallback.extend(0..candidates.len() as u32);
+        }
+
+        OpcodeBucket {
+            candidates,
+            measured_indices,
+            has_special_select,
+            strict_sub_mask,
+            strict_sub_map,
+            strict_fallback,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -74,8 +157,28 @@ struct DecodeCandidate {
     and_base: u128,
     claim_forbid: Vec<crate::table::ClaimForbid>, // BUG-452 claim-guard
     match_mask: u128,              // ~variable_mask: bits that must match
-    relaxed_match_mask: u128,      // match_mask but with imm-field bits treated as variable
-    broad_relaxed_match_mask: u128, // relaxed_match_mask also ignoring standard reg slots
+    match_mask_no_guard: u128,     // match_mask & !0xF000
+    and_base_strict: u128,         // and_base & match_mask_no_guard
+    relaxed_mask_no_guard: u128,   // relaxed_match_mask & !0xF000
+    and_base_relaxed: u128,        // and_base & relaxed_mask_no_guard
+    broad_mask_no_guard: u128,     // broad_relaxed_match_mask & !0xF000
+    and_base_broad: u128,          // and_base & broad_mask_no_guard
+    prio3_mask_no_guard: u128,     // match_mask & !sign_bits & !0xF000
+    and_base_prio3: u128,          // and_base & prio3_mask_no_guard
+    no_fields: bool,
+    is_mem_addr: bool,
+    skip_prio3: bool,
+    /// Precomputed static sort-key terms (exact mirror of legacy sort_by_key).
+    score: i32,
+    opaque_penalty: i32,
+    plain_addr_penalty: i32,
+    undiscovered_penalty: i32,
+    is_bra_ii: bool,
+    adjusted_len: i32,
+    neg_popcount: i32,
+    neg_mg_len: i32,
+    free_var_mask: u128,
+    field_probe_mask: u128,
     #[allow(dead_code)]
     record_count: usize,           // for disambiguation
     /// The row was verified field by field over the whole word (`_src` = `rows-<family>-…`): its mask is its fields
@@ -83,10 +186,63 @@ struct DecodeCandidate {
     row_probe: bool,
 }
 
+fn is_skip_prio3_base(key: &str, row_probe: bool, target_sm: u32) -> bool {
+    if row_probe {
+        return true;
+    }
+    let base = key.split('_').next().unwrap_or("").split('.').next().unwrap_or("");
+    let is_memlike = matches!(base,
+        "LD" | "ST" |
+        "LDG" | "LDL" | "LDS" | "LDC" | "LDCU" | "STG" | "STL" | "STS" |
+        "ATOM" | "RED" | "ATOMG" | "REDG" | "BRA" | "BSSY" | "BSYNC" | "EXIT" | "RET" | "WARPSYNC" |
+        "ATOMS" | "ARRIVES" | "PRMT" | "F2FP" | "MUFU" |
+        "BAR" | "S2R" | "S2UR" | "LDSM" | "LDGSTS" | "QMMA" | "QADD4" |
+        "LDGMC" | "STSM" | "IMMA" | "HMMA" | "DMMA" | "OMMA" | "IDP" |
+        "USETMAXREG" | "SYNCS" | "F2I" | "F2IP" | "USHF" | "SHF" |
+        "ISETP" | "UISETP" | "UIMNMX" | "UMEMSETS" | "UTMAPF" |
+        "FSETP" | "UFSETP" | "LEA" | "I2IP" |
+        "FADD" | "FMUL" | "FFMA" | "FMNMX" | "UFADD" | "UFMUL" | "UFFMA" | "UFSEL" |
+        "I2F" | "FRND" | "FSET" | "FSEL" | "FCHK" | "MOVM"
+    );
+    if is_memlike {
+        return true;
+    }
+    let is_225_armed = matches!(base,
+        "NANOSLEEP" | "DEPBAR" | "LDGDEPBAR" | "ERRBAR" | "CGAERRBAR" |
+        "UCGABAR" | "UTCBAR" | "BPT" | "MEMBAR" | "ACQBULK" |
+        "ACQSHMINIT" | "ENDCOLLECTIVE" | "CCTL" | "YIELD" | "PREEXIT" |
+        "WARPSYNC" | "ELECT" | "MATCH" | "B2R" | "CS2R" | "CS2UR" |
+        "P2R" | "BREAK" | "BRX" | "CALL" | "BMOV" |
+        "PLOP3" | "VIMNMX3" | "FENCE" | "VOTE" | "VOTEU" | "USETMAXREG" |
+        "UGETNEXTWORKID" | "UVIRTCOUNT" | "QSPC" | "RPCMOV" | "SHFL" |
+        "UBLKCP" | "UBLKPF" | "UBLKRED" | "R2P" | "R2UR" | "UP2UR" |
+        "LDTM" | "STTM" | "STAS" | "STSM" | "UTCCP" | "UTMALDG" |
+        "UTMAPF" | "UTMAREDG" | "UTMASTG" | "UTMACCTL" |
+        "UTMACMDFLUSH" | "UTCATOMSWS" | "UTCHMMA" | "UTCIMMA" |
+        "UTCQMMA" | "SULD"
+    );
+    if is_225_armed {
+        return true;
+    }
+    let native_hi = target_sm == 120 && base == "IMAD";
+    let sign_law_base = (target_sm == 120 && matches!(base, "BMSK" | "I2FP" | "UIADD3"))
+        || base == "DSETP"
+        || (matches!(target_sm, 100 | 103) && base == "VIMNMX");
+    native_hi || sign_law_base
+}
+
+fn debug_decode_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CUBIT_DEBUG_DECODE").is_some())
+}
+
 impl DecodeIndex {
     /// Build a decode index from the ISA table.
     pub fn build(table: &IsaTable) -> Self {
-        let mut opcode_map: HashMap<u16, Vec<DecodeCandidate>> = HashMap::new();
+        let mut raw_map: HashMap<u16, Vec<DecodeCandidate>> = HashMap::new();
+        let target_sm = table.target_sm();
+        let guard_mask: u128 = 0xF000;
+        let sign_bits: u128 = (3u128 << 62) | (3u128 << 72) | (3u128 << 74);
 
         // BUG-068: iterate the table in a *deterministic* order. `table.entries`
         // is a HashMap with a per-process random iteration order; candidates were
@@ -187,14 +343,82 @@ impl DecodeIndex {
                 // strips code's upper32 before matching. Strip and_base too, so
                 // the strict mask compare is over operand/opcode bits only.
                 let and_base = mg.and_base & !(0xFFFFFFFF_u128 << 96);
+                let match_mask_no_guard = match_mask & !guard_mask;
+                let and_base_strict = and_base & match_mask_no_guard;
+                let relaxed_mask_no_guard = relaxed_match_mask & !guard_mask;
+                let and_base_relaxed = and_base & relaxed_mask_no_guard;
+                let broad_mask_no_guard = broad_relaxed_match_mask & !guard_mask;
+                let and_base_broad = and_base & broad_mask_no_guard;
+                let prio3_mask_no_guard = match_mask & !sign_bits & !guard_mask;
+                let and_base_prio3 = and_base & prio3_mask_no_guard;
+                let no_fields = mg.fields.is_empty();
+                let is_mem_addr = (key.contains("_ARI") || key.contains("_AI")
+                    || key.contains("dARI") || key.contains("ARURI"))
+                    && !mg.row_probe
+                    && !matches!(key.as_str(), "REDG_ARURI_R" | "REDG_ARURI64_R");
+                let skip_prio3 = is_skip_prio3_base(key, mg.row_probe, target_sm);
+                let score = key_field_consistency_score(key, mods, table);
+                let opaque_penalty = mg.fields.iter().any(|f| {
+                    matches!(f.extraction, crate::table::Extraction::OpaqueModifier)
+                }) as i32;
+                let is_global_mem = key.starts_with("LDG") || key.starts_with("STG")
+                    || key.starts_with("LDGSTS") || key.starts_with("ATOMG")
+                    || key.starts_with("REDG");
+                let plain_addr_penalty: i32 = if !is_global_mem
+                    || key.contains("dARI") || key.contains("dAI") {
+                    0
+                } else if key.contains("_ARI") || key.contains("_AI") {
+                    1
+                } else {
+                    0
+                };
+                let has_undiscovered = key.ends_with("_?")
+                    || key.contains("_?_")
+                    || key.contains("_II_?");
+                let has_excess_trailing = key.contains("_II_II_UR")
+                    || key.contains("_II_UR")
+                    || key.contains("_UR_II")
+                    || key.contains("_II_II_?")
+                    || key.contains("_R_II_?")
+                    || key.contains("_P_II_II");
+                let undiscovered_penalty: i32 = if has_undiscovered { 50 }
+                    else if has_excess_trailing { 30 }
+                    else { 0 };
+                let is_bra_ii = key.starts_with("BRA_II");
+                let bonus: i32 = if score >= 3 { 10 } else { 0 };
+                let adjusted_len = key.len() as i32 - bonus;
+                let neg_popcount = -(match_mask.count_ones() as i32);
+                let neg_mg_len = -(mods.len() as i32);
+                let free_var_mask = mg.variable_mask & !field_mask;
+                let field_probe_mask = field_mask & !mg.variable_mask & !(0xFFFFFFFF_u128 << 96);
+
                 let c = DecodeCandidate {
                     key: key.clone(),
                     mod_group: mods.clone(),
                     and_base,
                     claim_forbid: mg.claim_forbid.clone(),
                     match_mask,
-                    relaxed_match_mask,
-                    broad_relaxed_match_mask,
+                    match_mask_no_guard,
+                    and_base_strict,
+                    relaxed_mask_no_guard,
+                    and_base_relaxed,
+                    broad_mask_no_guard,
+                    and_base_broad,
+                    prio3_mask_no_guard,
+                    and_base_prio3,
+                    no_fields,
+                    is_mem_addr,
+                    skip_prio3,
+                    score,
+                    opaque_penalty,
+                    plain_addr_penalty,
+                    undiscovered_penalty,
+                    is_bra_ii,
+                    adjusted_len,
+                    neg_popcount,
+                    neg_mg_len,
+                    free_var_mask,
+                    field_probe_mask,
                     record_count: 0,
                     row_probe: mg.row_probe,
                 };
@@ -212,14 +436,18 @@ impl DecodeIndex {
                         for (i, b) in varbits.iter().enumerate() {
                             if (comb >> i) & 1 == 1 { k |= 1 << b; }
                         }
-                        opcode_map.entry(k).or_default().push(c.clone());
+                        raw_map.entry(k).or_default().push(c.clone());
                     }
                 } else {
-                    opcode_map.entry(opcode_lo16).or_default().push(c);
+                    raw_map.entry(opcode_lo16).or_default().push(c);
                 }
             }
         }
 
+        let opcode_map = raw_map
+            .into_iter()
+            .map(|(k, v)| (k, OpcodeBucket::from_candidates(v)))
+            .collect();
         DecodeIndex { opcode_map }
     }
 
@@ -233,549 +461,136 @@ impl DecodeIndex {
         // Look up by opcode bits [15:0]
         // Use bits [11:0] as opcode key (bits [15:12] are predicate guard)
         let opcode_lo16 = (code_clean & 0x0FFF) as u16;
-        let candidates = self.opcode_map.get(&opcode_lo16)
+        let bucket = self.opcode_map.get(&opcode_lo16)
             .ok_or_else(|| anyhow::anyhow!("no instruction matches opcode 0x{:04x}", opcode_lo16))?;
+        let candidates = &bucket.candidates;
 
-        // Find matching candidates using strict match_mask first, then relaxed fallback.
-        // Strict: (code & match_mask) == (and_base & match_mask)
-        // Relaxed: same but with imm-field bits also treated as variable, for cases where
-        // the variable_mask was learned from a narrow set of training records and missed
-        // some immediate bit patterns (e.g. IMAD_R_R_II_R with unusual immediate values).
-        // Collect all candidates that match under strict, relaxed, or broad criteria.
-        // Strict: (code & match_mask) == (and_base & match_mask) — exact variable_mask match
-        // Relaxed: imm-field bits also treated as variable (handles narrow variable_mask)
-        // Broad: also standard register slots free — ONLY for entries with no fields,
-        //        where register values were baked into and_base from a single training record.
-        //
-        // Guard bits [15:12] encode the predicate guard (@P0..@!P6). They are always
-        // variable (the opcode key already strips them via `& 0x0FFF`), but some table
-        // entries may not include them in variable_mask if all training records had PT
-        // (no predicate guard). Exclude guard bits from the match check so that an
-        // instruction like `@!P0 LDCU.64 UR4, ...` still matches its table entry.
-        let guard_mask: u128 = 0xF000; // bits [15:12] = predicate guard
-        // 2026-11-08 (session T-24): the broad address-match is closed inside a measured row's fail-closed zone.
-        // A row verified field by field (`row_probe`, `_src = rows-<family>-…`, tools/probes/re_sm120_rows.py) has a
-        // field on every live slot and fails closed on every other bit of its canonical word (T-10's convention). The
-        // sm120 table reached that state whole (G's families, T-18 / T-19); on sm121a / sm103a / sm100a the per-row
-        // passes (T-23) measured the plain rows but left their harvest siblings, and the broad address-fallback
-        // (priority 2, for `_ARI/_AI/_dARI/_ARURI` keys with a missing base slot) then absorbed a word one text-inert
-        // bit away from a measured row into a sibling that prints a modifier the vendor does not: `LDG.E` + an inert
-        // bit -> `LDG.E.LTC128B`, `LDS.U8` + an inert bit -> `LDS.128 ?AR`, `REDG … [R]` -> `… |R|` (T/t24/inert_check.py,
-        // 149 / 93 / 93 such words on the three tables; none on sm120; 0 production-census / GB10 / B300 words affected).
-        // The measured row fails closed on the bit; the broad sibling must not reopen it. The relaxed and priority-3
-        // (sign-tolerant: `|UR|`, `-UR.H0_NH1`) paths stay open -- those name real operand modifiers nvdisasm renders.
-        // Scope: only the broad path, only inside a measured row's fail-closed zone.
-        // 2026-11-08 (session T-25): the zone is the measured row's own broad neighbourhood -- the word agrees with the
-        // row on every fixed bit outside the four standard operand slots ([23:16], [31:24], [63:32], [71:64]: the bits the
-        // broad path itself ignores) up to one more bit. T-24's Hamming-1 rule left the words with two junk bits in the
-        // operand byte [71:64] open (bits 70 + 71 of the bug432 `URZ`-cavity LDG words, the `, !P4` trailing predicate
-        // next to the LTC bits): `LDG.E P3, R7, [R69.64+UR67+0x5bda4], P0` + bits 70 / 71 printed `LDG.E.LTC128B …`
-        // through the harvest `E,LTC128B` sibling of the measured `LDG_P_R_ARURI_P` `E` row (sm121a), the `_P`
-        // trailing-predicate word printed without its predicate through `LDG.E_R_ARURI`, and on sm103a / sm100a the
-        // bug435 `LDG_P_R_dARI` rows printed a phantom `PT,` destination for the measured `LDG_R_dARI` `E,LTC256B`
-        // row's neighbour (T/t25/scan.py over the 8 550 bug-wave words; nvdisasm 13.1 the truth). A harvest sibling
-        // may broad-match a word only where no measured row of the opcode does.
-        let std_slots: u128 = (0xFF_u128 << 16) | (0xFF_u128 << 24) | (0xFFFFFFFF_u128 << 32) | (0xFF_u128 << 64);
-        let near_measured = candidates.iter().any(|c| c.row_probe
-            && ((code_clean ^ c.and_base) & c.match_mask & !guard_mask & !std_slots).count_ones() <= 1);
-        let mut matches: Vec<(&DecodeCandidate, u8)> = candidates.iter().filter_map(|c| {
-            // BUG-452: claim-forbid guard — value exclusions of the claim
-            // cube (donor-first narrowing, e.g. base==255 on a64/desc ARURI
-            // classes that the vendor refuses or prints '???255.64'). The
-            // candidate is dropped across ALL match priorities so the word
-            // fails closed instead of rendering a vendor-nonexistent text.
-            //
-            // BUG-512/518 (wave 11, from the lane): the exclusion is evaluated
-            // against the FULL 128-bit word, not `code_clean`. `decode` strips
-            // bits [127:96] before matching (scheduling/stall/yield/opex), but a
-            // claim can legitimately name a value up there -- the lane's
-            // claim_forbid on ctrl[109:105] and on reuse[123:122] were silently
-            // inert under `code_clean`. Every exclusion registered before this
-            // arm lives below bit 96, where `code == code_clean`, so the change
-            // is identity on all of them (audited in the lane: 116/116 engaged,
-            // 0 changed, 0 bad).
-            if !c.claim_forbid.is_empty() && c.claim_forbid.iter().any(|cf| cf.rejects(code)) {
-                return None;
+        // Fast exact strict match pass via precomputed strict sub-index.
+        // Whenever any strict (priority 0) match exists and the opcode bucket contains
+        // no non-strict special-select keys (F2I/BRA/LEA/ULEA/ULOP3/UPLOP3), no priority
+        // 1/2/3 candidate can ever win disambiguation — skipping the full bucket scan.
+        let mut matches: Vec<(&DecodeCandidate, u8)> = Vec::new();
+        if !bucket.has_special_select {
+            if bucket.strict_sub_mask != 0 {
+                if let Some(idxs) = bucket.strict_sub_map.get(&(code_clean & bucket.strict_sub_mask)) {
+                    for &idx in idxs {
+                        let c = &candidates[idx as usize];
+                        if (code_clean & c.match_mask_no_guard) == c.and_base_strict
+                            && (c.claim_forbid.is_empty() || !c.claim_forbid.iter().any(|cf| cf.rejects(code)))
+                        {
+                            matches.push((c, 0u8));
+                        }
+                    }
+                }
             }
-            let strict = (code_clean & c.match_mask & !guard_mask) == (c.and_base & c.match_mask & !guard_mask);
-            let relaxed = (code_clean & c.relaxed_match_mask & !guard_mask) == (c.and_base & c.relaxed_match_mask & !guard_mask);
-            if strict { return Some((c, 0u8)); }       // priority 0 = strict
-            if relaxed { return Some((c, 1u8)); }      // priority 1 = relaxed-only
-            // Broad match: for entries with no learned fields, OR for memory-addressing
-            // InsKeys (containing ARI/AI/dARI/ARURI) where the base register field is
-            // commonly missing from the table but is always at the standard Ra slot.
-            let entry = table.get(&c.key, &c.mod_group);
-            let no_fields = entry.map(|e| e.fields.is_empty()).unwrap_or(false);
-            // 2026-11-07 (session G, batch 14, tools/probes/re_sm120_redg.py): the measured plain keys of the
-            // global reduction's uniform-indexed forms (`REDG_ARURI_R` / `REDG_ARURI64_R`, 9 216 rows) have a field
-            // on every live slot; the only standard slot without one is [23:16] -- the atomic's destination, which
-            // nvdisasm ignores on the reduction (text-inert on SM120 / SM103 / SM100). The broad match would absorb
-            // a word carrying it; the measured rows fail closed on text-inert bits instead (T-10's convention for
-            // every measured family), so the two keys stay on the strict / relaxed paths. No production word sets
-            // the slot (the strict census is 1 811 600 / 1 811 600 either way).
-            // 2026-11-07 (session G run 5, tools/probes/re_sm120_rows.py): a row verified field by field over the
-            // whole word (`_src` = `rows-<family>-…`) has a field on every live slot and fails closed on the text-inert
-            // ones (T-10's convention for every measured family) -- it stays on the strict / relaxed paths, like the
-            // measured REDG keys of batch 14 do by name (the REDG lattice rows carry `redg-aruri-family-…`, not a
-            // `rows-` tag, so both conditions stay).
-            let row_probe = entry.is_some_and(|e| e.row_probe);
-            let is_mem_addr = (c.key.contains("_ARI") || c.key.contains("_AI")
-                || c.key.contains("dARI") || c.key.contains("ARURI"))
-                && !row_probe
-                && !matches!(c.key.as_str(), "REDG_ARURI_R" | "REDG_ARURI64_R");
-            // T-24: a harvest sibling may not broad-absorb a measured row's text-inert neighbour (see above).
-            if (no_fields || is_mem_addr) && (c.row_probe || !near_measured) {
-                let broad = (code_clean & c.broad_relaxed_match_mask & !guard_mask) == (c.and_base & c.broad_relaxed_match_mask & !guard_mask);
-                if broad { return Some((c, 2u8)); }    // priority 2 = broad-only
+            for &idx in &bucket.strict_fallback {
+                let c = &candidates[idx as usize];
+                if (code_clean & c.match_mask_no_guard) == c.and_base_strict
+                    && (c.claim_forbid.is_empty() || !c.claim_forbid.iter().any(|cf| cf.rejects(code)))
+                {
+                    matches.push((c, 0u8));
+                }
             }
-            // 2026-11-09 (session T-25): the zone rule on the sign-tolerant path below, in two conditions. The window
-            // [75:72] / [63:62] also carries the type and form law of the integer and uniform families whose plain rows the
-            // per-row passes measured on sm121a / sm103a / sm100a (bit 73 = `.U32` on IMAD / UIMAD, 74 = `.X` on IADD3 / IADD
-            // / ULEA, the type code of CREDUX / REDUX, VIMNMX's lane type), so a harvest sibling of another group matched the
-            // measured row's text-inert neighbour with those bits masked and printed its own modifiers for it: `IMAD.WIDE` +
-            // bit 78 -> `IMAD.WIDE.U32`, `IADD3 …` + an inert bit -> `IADD3.X … P0, P1`, `ULEA.HI.SX32` -> `ULEA.HI.SX32.X`,
-            // `CREDUX.MIN.S32` -> `CREDUX.MIN.F32` (T/t25/inert_check.py: 339 / 176 / 176 such words on the three tables, 0
-            // on sm120). A blanket block (no sign-tolerant match near a measured row) is too wide -- the sibling is often the
-            // RIGHT row and the sign tolerance its only route: `HFMA2.SAT R2, R3, |UR4|, R5` is the bug381 `SAT` row's word one
-            // modifier bit (77) away from the measured plain row, `HFMA2.BF16_V2 R0, -R0, 1, 1, R0` the bug243 row's one RELU bit
-            // (79) away from the measured `.RELU` row. What tells them apart, with nvdisasm 13.1 the truth: the right sibling
-            // BAKES every bit on which the word departs from the measured row (SAT at 77, RELU clear at 79) and tolerates only
-            // a sign bit the word has and it does not bake; the wrong one either leaves a departure bit open (bit 78 of the
-            // IMAD word is in its tolerant mask) or bakes a window bit the word lacks (`.U32` at 73, `.X` at 74). So a
-            // non-measured candidate loses the sign-tolerant match when (1) it fixes a bit on which the word departs from a
-            // near measured row to another value than the word's, or (2) its and_base sets a window bit the word has clear.
-            // The sibling's own words strict-match it as before; nothing nvdisasm names through it is lost.
-            if near_measured && !c.row_probe {
-                let sign_bits: u128 = (3u128 << 62) | (3u128 << 72) | (3u128 << 74);
-                let departs = candidates.iter().filter(|m| m.row_probe
-                        && ((code_clean ^ m.and_base) & m.match_mask & !guard_mask & !std_slots).count_ones() <= 1)
-                    .any(|m| {
-                        let d = (code_clean ^ m.and_base) & m.match_mask & !guard_mask;
+        }
+
+        // Full priority 0..3 fallback when no strict match fired (or bucket has special-select rules).
+        if matches.is_empty() {
+            let std_slots: u128 = (0xFF_u128 << 16) | (0xFF_u128 << 24) | (0xFFFFFFFF_u128 << 32) | (0xFF_u128 << 64);
+            let sign_bits: u128 = (3u128 << 62) | (3u128 << 72) | (3u128 << 74);
+            let near_measured_idxs: Vec<u32> = bucket.measured_indices.iter().copied().filter(|&mi| {
+                let m = &candidates[mi as usize];
+                ((code_clean ^ m.and_base) & m.match_mask_no_guard & !std_slots).count_ones() <= 1
+            }).collect();
+            let near_measured = !near_measured_idxs.is_empty();
+
+            for c in candidates {
+                if !c.claim_forbid.is_empty() && c.claim_forbid.iter().any(|cf| cf.rejects(code)) {
+                    continue;
+                }
+                if (code_clean & c.match_mask_no_guard) == c.and_base_strict {
+                    matches.push((c, 0u8));
+                    continue;
+                }
+                if (code_clean & c.relaxed_mask_no_guard) == c.and_base_relaxed {
+                    matches.push((c, 1u8));
+                    continue;
+                }
+                if (c.no_fields || c.is_mem_addr) && (c.row_probe || !near_measured) {
+                    if (code_clean & c.broad_mask_no_guard) == c.and_base_broad {
+                        matches.push((c, 2u8));
+                        continue;
+                    }
+                }
+                if near_measured && !c.row_probe {
+                    let departs = near_measured_idxs.iter().any(|&mi| {
+                        let m = &candidates[mi as usize];
+                        let d = (code_clean ^ m.and_base) & m.match_mask_no_guard;
                         (code_clean ^ c.and_base) & d & c.match_mask != 0
                     });
-                let bakes_missing = c.and_base & !code_clean & sign_bits & c.match_mask != 0;
-                if departs || bakes_missing {
-                    return None;
+                    let bakes_missing = c.and_base & !code_clean & sign_bits & c.match_mask != 0;
+                    if departs || bakes_missing {
+                        continue;
+                    }
+                }
+                if !c.skip_prio3 && (code_clean & c.prio3_mask_no_guard) == c.and_base_prio3 {
+                    matches.push((c, 3u8));
                 }
             }
-            // Priority 3 (last resort): ALU sign-bit tolerant match. The generic
-            // abs/neg modifier bits (Rb: 62/63, Ra: 72/73, Rc: 74/75) are added
-            // AFTER matching by the is_alu block below; entries whose variable_mask
-            // never covered them (training set had no signed sample) otherwise fail
-            // to decode entirely (e.g. DFMA R16, R32, |R36|, R16 in cusolver).
-            let base = c.key.split('_').next().unwrap_or("").split('.').next().unwrap_or("");
-            // b4fill4: generic LD/ST are plain memory ops (no abs/neg operand
-            // modifiers) — they were missing here, so the priority-3 ALU
-            // sign-bit fallback absorbed words 1-sign-bit-adjacent to a real
-            // LD row as that row (e.g. size-enum INVALID7 (v=e/f) decoding as
-            // the valid .128 sibling). Fail closed instead.
-            // BUG-199: ATOMG/REDG carry the width law in bits [74:73]
-            // (arb195b/arb199b) — inside the prio-3 sign window. The rows
-            // assert width via vm-exclusion (strict/relaxed/broad all reject
-            // width flips), but prio-3 re-absorbed them as junk renders
-            // ("ATOMG.E.INC ...PT, |R5|", 253 JUNK_LEGAL + 18 JUNK_INVALID on
-            // flipdec_ctl). Fail closed; legal-but-unwitnessed widths are
-            // coverage gaps, see blindlab results/cubitfix/199.md sec.6.
-            // IMAD is not in this list by name: on SM120 the whole base is excluded below
-            // (`native_hi`, the whole IMAD base since session T-20, 2026-11-08). Until T-20 it
-            // was kept out so that `IMAD R5, -R4, R3, R2` could decode through the sign-tolerant
-            // match (cubit's BUG-296 reading of bit 72 as `-Ra`, re-affirmed by T-3 on 2026-11-04
-            // with the U32 twins); the silicon measurement of NEEDS 53 (`pt-needs53`, 2026-11-08:
-            // bit 72 is compute-inert on IMAD, nvdisasm prints nothing for it on the four targets)
-            // retired that reading -- the measured IMAD rows fail closed on bit 72 like on every
-            // text-inert bit, and a sign-tolerant match here would turn such a word (or a bit-63
-            // word) into the `U32` twin with a ghost `-Rb` / `|Ra|` (measured on the pushed T-19
-            // tree: `IMAD R32, R48, R80, R24` with bit 63 printed `IMAD.U32 R32, |R48|, -R80, R24`).
-            // On the other tables the IMAD rows are harvest rows and keep the fallback until
-            // their own measurement.
-            let is_memlike = matches!(base,
-                "LD" | "ST" |
-                "LDG" | "LDL" | "LDS" | "LDC" | "LDCU" | "STG" | "STL" | "STS" |
-                "ATOM" | "RED" | "ATOMG" | "REDG" | "BRA" | "BSSY" | "BSYNC" | "EXIT" | "RET" | "WARPSYNC" |
-                // BUG-211: ATOMS (shared-memory atomic) carries the width law
-                // in bits [74:73] like ATOMG/REDG (arb211: b73=.S32 glyph
-                // toggle on AND/OR/XOR ARI/AURI forms, b74=.64 — inside the
-                // prio-3 sign window). Without the arm, b73-set words were
-                // silently absorbed as the bare sibling (roundtrip-lossy) or
-                // hijacked by phantom rows. Fail closed; witnessed widths are
-                // coverage rows in tables (patch211).
-                "ATOMS" |
-                // ARRIVES.LDGSTSBAR (2026-11-02): the barrier kind (b72), the
-                // size enum [75:73] and the ARVCNT flag (b76) sit in the
-                // sign window; nvdisasm prints ???n for the other size codes.
-                // The row has no sign-able register operand. Fail closed.
-                "ARRIVES" |
-                // PRMT (2026-11-02, PRMT_R_R_UR_R sweeps): the permute mode
-                // [74:72] (F4E/B4E/RC8/ECL/ECR/RC16, 7 = INVALID7) sits in the
-                // sign window, so a sign-tolerant match let the tiebreak pick
-                // an arbitrary mode (bit-63 neighbour printed PRMT.RC16 ...,
-                // -UR7); bits 62/63 are text-inert on the UR form. Fail closed.
-                "PRMT" |
-                // F2FP (2026-11-04, PACK_AB lattice sweep on 0x23e with nvdisasm 13.1): bits
-                // 62/63/72 are text-inert, 73/74 are rejected, 75 = RELU, 76 = BF16, 77 =
-                // SATFINITE, 78 = MERGE_C, 79-81 = `???n`. The sign window therefore carries
-                // the family's type law, and a sign-tolerant match absorbed rejected words
-                // (bit 74) as the plain PACK_AB row. The plain row claims the inert bits
-                // explicitly (canonical t3-2026-11-04); everything else fails closed.
-                "F2FP" |
-                // MUFU (2026-11-04, tools/probes/re_sm120_mufu_ur.py): the function enum
-                // [77:74] and the half-type bits 72/73 sit in the sign window, so a
-                // sign-tolerant match printed INVALID6.F16 (RCP64H + F16) as `RCP.F16`,
-                // INVALID10 as `SQRT.BF16` and the rejected both-halves word as `-UR7`.
-                // Every legal (function, type) pair is a row; fail closed otherwise.
-                "MUFU" |
-                "BAR" | "S2R" | "S2UR" | "LDSM" | "LDGSTS" | "QMMA" |
-                // QADD4's measured signs are Ra@72/73 and Rc@83/84. Standard
-                // sign-fallback bits are text-inert and must not be absorbed.
-                "QADD4" |
-                // LDGMC / STSM (2026-11-07, session G run 5, re_sm120_rows.py --family memory): memory ops without
-                // sign-able operands; the multicast reduction's op / type law sits in the window. Fail closed.
-                "LDGMC" | "STSM" |
-                // IMMA (2026-11-06, tools/probes/re_sm120_imma.py, nvdisasm 13.1): the dense
-                // family's law sits in the window -- 72 = the sparse form, 73 / 74 the only legal
-                // ROW / COL layouts (`???1` / `???0` otherwise), 75 the shape, 76 / 78 the types,
-                // 77 / 79 INVALID3; a sign-tolerant match printed the bit-72 word as `-R24.ROW`
-                // and the bit-73 word as `|R24|.ROW`. Every legal (shape, A, B, SAT, UP) is a
-                // measured row; fail closed otherwise.
-                "IMMA" |
-                // HMMA / DMMA / OMMA (2026-11-07, session G run 5, tools/probes/re_sm120_rows.py --family tensor,
-                // nvdisasm 13.1): HMMA's shape sits in the window (75 = 1688 vs 1684 / 16816, 78 = `INVALID3`), the
-                // operand signs are measured fields (`-Ra` 72, `-Rb` 63; DMMA: `|Ra|` 73, `|Rb|` 62, `|Rc|` 74,
-                // `-Rc` 75) -- a sign-tolerant match printed the `HMMA.INVALID3.F16.BF16` word as the 1684 row.
-                // Every row of the three mnemonics is verified field by field; fail closed otherwise.
-                "HMMA" | "DMMA" | "OMMA" |
-                // IDP (2026-11-06, T-11, tools/probes/re_sm120_idp.py, nvdisasm 13.1 on the four
-                // targets): the family's law sits in the window -- 73 / 74 the signedness of the
-                // two types (`S8.U8` vs `U8.S8` vs the symmetric pairs), 75 `-Rc`, 72 text-inert;
-                // [77:76] the mode (4A / 2A.LO / 2A.HI, 10 illegal). A sign-tolerant match printed
-                // every mixed-type word as the `S8.S8` sibling (NEEDS 36). Every legal (mode, type,
-                // type) is a measured row on both operand shapes; fail closed otherwise.
-                "IDP" |
-                // USETMAXREG (2026-11-06, T-11, nvdisasm 13.1 on the four targets): bit 72 = DEALLOC,
-                // 73 = TRY_ALLOC, 74 = CTAPOOL (`???0` otherwise), 63 text-inert -- the form law sits
-                // in the window, so a sign-tolerant match printed the bit-63 DEALLOC word as
-                // `USETMAXREG.TRY_ALLOC.CTAPOOL UPT, 0x0`. Fail closed (the inert bit is unclaimed).
-                "USETMAXREG" |
-                // BUG-224: SYNCS carries neighbor-form law at b72
-                // (.IVALL/.WBALL), b73 (opaque enum), b91 (operandful
-                // SYNCS.CCTL.IV [R+UR]) — all inside/adjacent to the prio-3
-                // sign window (arb224 graft x3). The era row has no signed
-                // operands; without the arm, b72-set words silently rendered
-                // as the plain .IVALL sibling (+ junk neg field) instead of
-                // failing closed. Coverage gap for unwitnessed forms stands
-                // (222-class).
-                "SYNCS" |
-                // BUG-125: F2I carries its dst-type in bits [76:75][72] (fresh
-                // f32-imm form, F2I_R_FI) — the prio-3 sign-bit window {72..75}
-                // absorbed vendor-INVALID type indices 6/7 (nvdisasm `F2I.???6/
-                // ???7`) as the U32/S32 sibling. Fail closed instead.
-                "F2I" |
-                // BUG-308: F2IP sibling of the F2I arm. The prio-3 sign
-                // window on F2IP is selector/modifier law (hsel-H1 b72,
-                // .RELU b75, .NTZ b74; b62/b63/b73 vendor-inert) measured by
-                // arb308 x4 models. Corpus exposure ZERO (census308 x4 legs:
-                // no F2IP word at any sign-window distance from a row).
-                // Fail closed.
-                "F2IP" |
-                // BUG-126: USHF packs direction/sign/width/W in bits
-                // {76,73,74,75} — all inside the prio-3 window. Shows up as the
-                // lossy "!rsd[74:1]" path (R,U32 imm-form words absorbed by the
-                // R,U64 row). Fail closed; every legal combo is already a row.
-                "USHF" |
-                // SHF (2026-11-05, tools/probes/re_sm120_shf.py, nvdisasm 13.1): the vector
-                // funnel shift packs the same law — unsigned b73, 32-bit b74, W b75, right b76 —
-                // inside the window, and bit 72 is text-inert; a sign-tolerant match printed the
-                // b72 neighbour of `SHF.R.U32` as `SHF.R.W.U32 R2, -R4, ...`. Every legal
-                // (direction, type, W, HI) combination of the five forms is a measured row;
-                // fail closed otherwise.
-                "SHF" |
-                // ISETP / UISETP (2026-11-06, session G, tools/probes/re_sm120_isetp.py, nvdisasm 13.1):
-                // the family's law sits in the window -- 72 = `.EX`, 73 = signed, [75:74] the boolean
-                // (3 = `INVALID3`); a sign-tolerant match printed the INVALID3 word `ISETP.GE.INVALID3`
-                // as `ISETP.GE.XOR`. Every legal (comparison, boolean, type, EX) is a measured row on
-                // the ten keys; fail closed otherwise.
-                "ISETP" | "UISETP" |
-                // UIMNMX (2026-12-04, nvdisasm 13.1 -b SM120 / -b SM121): bits [74:73] select
-                // U32 / plain / U64 / S64 and bits 72 / 75 are text-inert; fail closed on the
-                // sign-tolerant fallback so inert bits never decode as ghost signed operands.
-                // UMEMSETS / UTMAPF (2026-12-04): uniform memory/prefetch ops with no signed
-                // register operands; fail closed on the sign-tolerant window.
-                "UIMNMX" | "UMEMSETS" | "UTMAPF" |
-                // FSETP / UFSETP (2026-11-06, session G, tools/probes/re_sm120_fsetp_dsetp.py and
-                // re_sm120_ufsetp.py, nvdisasm 13.1): the boolean [75:74] (3 = `INVALID3`) sits in the window
-                // next to the measured sign fields 72 / 73 / 62 / 63; a sign-tolerant match printed
-                // `FSETP.GT.INVALID3` as `FSETP.GT.XOR`. Every (comparison, boolean, FTZ) is a measured row
-                // on the three + two keys; fail closed otherwise (DSETP is in `sign_law_base` below for the
-                // same reason).
-                "FSETP" | "UFSETP" |
-                // LEA (2026-11-06, tools/probes/re_sm120_lea.py, nvdisasm 13.1 on SM120 / SM103 /
-                // SM100): the family packs .SX32 (b73) and .X (b74) inside the window and names
-                // its sign bits (72, 63) as `neg` / `inv` fields on every row; a sign-tolerant
-                // match let the `.X` row absorb a plain word whose text-inert carry-in bits
-                // [90:87] differ from nvcc's `!PT` (printed `LEA.X R4, R8, R10, 0x1, P2` for
-                // nvdisasm's `LEA R4, R8, R10, 0x1`). Every legal (form, HI, X, SX32, Pd)
-                // combination is a measured row; fail closed otherwise.
-                "LEA" |
-                // BUG-282: I2IP carries a real op-suffix law inside the Rc
-                // sign window (arb282 + arb276b, nvdisasm x4 models):
-                // b74=.SAT b75=.SATRELU on the 0x7239 4-op lattice;
-                // b74+b75 = vendor '.INVALID3'. The two legal suffixes are
-                // armed as strict full-key rows (canonical bug282 cut);
-                // without this arm the prio-3 sign window absorbed BOTH
-                // suffix forms (suffix silently dropped = wrong text,
-                // measured on pub pyo3-303bd1e) and the INVALID3 marker
-                // word (would print plain or mis-win a suffix row on the
-                // prio-3 tiebreak). Fail closed; corpus exposure of the
-                // whole family is measured ZERO (routex282 FULL 2,406-cubin
-                // battery, both legs; routex276 likewise).
-                "I2IP" |
-                // FP32 ALU (2026-11-07, session G, tools/probes/re_sm120_fp32_alu.py, nvdisasm 13.1): on the
-                // three-operand FADD / FMUL / FMNMX the C-slot sign bits 74 / 75 are text-inert (the
-                // fallback absorbed `FADD R4, R2, R3` with bit 74 set), FMUL's `.FMZ` 76 and FFMA's `|Rc|` 74 /
-                // `-Rc` 75 are law. Every legal (denormal mode, scale, rounding, SAT / FTZ, NAN, XORSIGN) x
-                // form is a measured row on the 14 keys; fail closed otherwise. The uniform twin (UFADD / UFMUL /
-                // UFFMA / UFSEL, tools/probes/re_sm120_ufp32_alu.py) carries the same law in the same bits.
-                "FADD" | "FMUL" | "FFMA" | "FMNMX" | "UFADD" | "UFMUL" | "UFFMA" | "UFSEL" |
-                // I2F / FRND (2026-11-07, session G, tools/probes/re_sm120_conv.py, nvdisasm 13.1): I2F's destination
-                // type [77:75] and FRND's text-inert bits 72-74 sit in the window (the fallback printed the `I2F.???0`
-                // glyph word as `I2F.F16` and FRND's bit-72 neighbour as `FRND R4, -R2`). Every legal (type, rounding,
-                // selector) state is a measured row; fail closed otherwise (F2I and MUFU are in the list above).
-                "I2F" | "FRND" |
-                // FSET / FSEL / FCHK (2026-11-07, session G, tools/probes/re_sm120_fset_fsel_fchk.py): FSET's boolean
-                // [75:74] (3 = INVALID3, printed as `.XOR` by the fallback) and the text-inert 74-79 of FSEL / FCHK sit in
-                // the window; every (comparison, boolean, FTZ) / FTZ / plain state is a measured row on the nine keys;
-                // fail closed otherwise.
-                "FSET" | "FSEL" | "FCHK" |
-                // BUG-283: MOVM.16 carries the vendor name-space law in bits
-                // [79:75] (arb283 G x4 models: [77:75] 0=16 / 1=U4TO8 /
-                // 5..7=INVALID5..7, [79:78] 0=MT88 / 1=M832 / 2=M864 /
-                // 3=INVALID3). b75 (= [77:75] value 1 = U4TO8 sibling lane)
-                // sits inside the prio-3 Rc sign window {62,63,72,73,74,75}
-                // and was absorbed as plain '16.MT88' = vendor-WRONG name
-                // (measured post-graft on the canonical-1beab0f tables: word
-                // 0x23a|(1<<75) decoded '@P0 MOVM.16.MT88 R0, R0'). The MT88
-                // lane itself is armed table-side (care [79:75]); the sibling
-                // lanes stay unclaimed coverage gaps (316-kand). Fail closed.
-                "MOVM");
-            // BUG-225: census-driven arm batch (cross-census prio-3 absorb,
-            // work/bug225). These bases have NO sign-able register operands
-            // (pure control/sync + tmem/tensor lanes: dests, UR/desc, preds,
-            // imms), yet the generic sign fallback absorbed their and_base
-            // neighbors — worst class silently (prio3_same_glypheq: the
-            // flipped bit never reaches the printed text, e.g. NANOSLEEP
-            // b62..75 absorbed text-invisible x3 tables). Corpus exposure is
-            // measured ZERO on all three tables (pass-2 census over the A/B
-            // 2014-corpus, 4.86M unique words x3): no real word relies on
-            // prio-3 for any of these bases, so the arm only closes silent
-            // absorption of unwitnessed neighbors (219/224 fail-closed
-            // doctrine). Bases with measured exposure (VOTE/VOTEU/
-            // USETMAXREG/FENCE) and plain-R-source ops with unknown sign
-            // law (BREV/FLO/PRMT/POPC/MOV-family) are intentionally NOT
-            // armed — 226/227 class with the full vendor-parity table in
-            // results/cubitfix/225.md.
-            let is_225_armed = matches!(base,
-                "NANOSLEEP" | "DEPBAR" | "LDGDEPBAR" | "ERRBAR" | "CGAERRBAR" |
-                "UCGABAR" | "UTCBAR" | "BPT" | "MEMBAR" | "ACQBULK" |
-                "ACQSHMINIT" | "ENDCOLLECTIVE" | "CCTL" | "YIELD" | "PREEXIT" |
-                "WARPSYNC" | "ELECT" | "MATCH" | "B2R" | "CS2R" | "CS2UR" |
-                "P2R" | "BREAK" | "BRX" | "CALL" | "BMOV" |
-                // PLOP3 (2026-11-06, session G, tools/probes/re_sm120_plop3_p2r_r2p.py): a pure predicate
-                // op -- no sign-able operand; the LUT's high bits [76:72] sit in the window and the inert
-                // bits 62 / 63 were absorbed by the fallback. Both forms are measured rows; fail closed.
-                // VIMNMX3 carries integer/packed type law at 72/73; its other sign-window bits are text-inert.
-                "PLOP3" | "VIMNMX3" |
-                // FENCE (2026-11-08, tools/probes/re_sm120_fence_view_async.py, nvdisasm 13.1): the async-proxy fence
-                // has no operand at all; its scope bit 72 sits in the window, and the fallback printed nvcc's
-                // `FENCE.VIEW.ASYNC.G` word as the `.S` row with a reserved-bit residue. Both scopes are measured rows
-                // with the guard as their only field (the donor `.T` row, illegal on SM120, is gone); fail closed.
-                "FENCE" |
-                // VOTE / VOTEU (2026-11-08, tools/probes/re_sm120_vote.py, nvdisasm 13.1): the vote's operands are a
-                // destination register and two predicates -- no sign-able source; its mode [73:72] sits in the
-                // window and the sign fallback absorbed the text-inert bits 62 / 63 / 74 / 75. Every (mode, form) of
-                // the two opcodes is a measured row with every live slot as a field; fail closed.
-                "VOTE" | "VOTEU" |
-                // USETMAXREG (2026-11-08, tools/probes/re_sm120_usetmaxreg.py, nvdisasm 13.1): a count immediate and a
-                // uniform predicate -- no sign-able operand; the operation [73:72] and the pool bit 74 sit in the window.
-                // Both rows are measured with every live slot as a field; fail closed.
-                "USETMAXREG" |
-                "UGETNEXTWORKID" | "UVIRTCOUNT" | "QSPC" | "RPCMOV" | "SHFL" |
-                "UBLKCP" | "UBLKPF" | "UBLKRED" | "R2P" | "R2UR" | "UP2UR" |
-                "LDTM" | "STTM" | "STAS" | "STSM" | "UTCCP" | "UTMALDG" |
-                "UTMAPF" | "UTMAREDG" | "UTMASTG" | "UTMACCTL" |
-                "UTMACMDFLUSH" | "UTCATOMSWS" | "UTCHMMA" | "UTCIMMA" |
-                "UTCQMMA" | "SULD");
-            if is_225_armed {
-                return None;
-            }
-            // Native BMSK has no source signs. Native DSETP already names
-            // every source-sign field and uses74/75 for boolean combine;
-            // the generic sign fallback must not absorb its INVALID3 enum.
-            // I2FP sign-like bits are inert or belong to datatype/rounding.
-            // UIADD3 names its source signs explicitly; bit74 selects X.
-            // Masking it would turn non-X ignored carry selectors into a
-            // spurious X instruction and change the decoded arithmetic.
-            // IMAD on SM120: the whole base since session T-20 (2026-11-08; the `.HI` groups since T-17) --
-            // the sign window carries no operand sign on IMAD (bit 72 compute-inert on sm_120 silicon, NEEDS 53;
-            // 62 / 63 text-inert, 73 = `.U32`, 74 = `.X`, 75 = the measured `-Rc` field), every row is measured or
-            // a T-3 / T-10 row with its fields: fail closed outside the masks.
-            let native_hi = table.target_sm() == 120 && base == "IMAD";
-            // DSETP: measured on sm120 (G, 2026-11-06), on sm121a (T-20, 2026-11-08, the same law on -b SM121) and on
-            // sm103a / sm100a (T-21, 2026-11-08, `re_sm120_fsetp_dsetp.py --arch SM103 / SM100`; NEEDS 58) -- every table
-            // now: the boolean [75:74] sits in the window and a sign-tolerant match printed the INVALID3 word as `.XOR`.
-            // VIMNMX on B300 carries packed16 type/modifier law in the same
-            // window; its source operands have no floating-point sign syntax.
-            // Without this arm the fallback renders U16x2/UR reuse refusals as U32.
-            let sign_law_base = (table.target_sm() == 120 && matches!(base, "BMSK" | "I2FP" | "UIADD3"))
-                || base == "DSETP"
-                || (matches!(table.target_sm(), 100 | 103) && base == "VIMNMX");
-            // (a row verified field by field names its sign bits as fields and fails closed on the rest: no fallback)
-            if !(is_memlike || native_hi || sign_law_base || row_probe) {
-                let sign_bits: u128 = (3u128 << 62) | (3u128 << 72) | (3u128 << 74);
-                let m2 = c.match_mask & !sign_bits;
-                if (code_clean & m2 & !guard_mask) == (c.and_base & m2 & !guard_mask) {
-                    return Some((c, 3u8));
-                }
-            }
-            None
-        }).collect();
+        }
 
-        // Disambiguation: prefer strict matches, then shorter key, then consistency score.
-        // For same InsKey: prefer LONGEST mod_group (most specific variant).
-        matches.sort_by_key(|(c, priority)| {
-            let score = key_field_consistency_score(&c.key, &c.mod_group, table);
-            let is_negative = score < 0;
-            // A modgroup that decodes modifiers via `opaque_mod` (raw bits printed as
-            // `?NAME`) is a generic LAST-RESORT fallback. Whenever a properly-named
-            // modgroup also matches (its signature bits agree), it must win — otherwise
-            // the match_mask popcount tiebreak can pick the opaque fallback and emit a
-            // non-re-encodable `?`-form (e.g. UISETP.?NE.?S32.?OR). Penalise opaque
-            // candidates so any concrete match outranks them.
-            let opaque_penalty: i32 = table.get(&c.key, &c.mod_group)
-                .map(|e| e.fields.iter().any(|f|
-                    matches!(f.extraction, crate::table::Extraction::OpaqueModifier)) as i32)
-                .unwrap_or(0);
-            // Descriptor-addressed GLOBAL memory keys (`_dARI`/`_dAI`) are MORE specific
-            // than the plain `_ARI`/`_AI` forms: the descriptor bytes also match the plain
-            // key (its mask ignores the descriptor slot), and the plain key, being shorter,
-            // would win the key-length tiebreak and silently drop the descriptor (e.g. SM120
-            // `LDG.E.U8 desc[UR][R]` mis-decoded as `LDG.E.U8 [R]`). Prefer the descriptor
-            // key when both match — but ONLY for global ops (LDG/STG/…): shared/local
-            // (LDS/LDL) and constant loads use plain addressing and have no descriptor form,
-            // so penalising their `_ARI` would wrongly steer them to a bogus descriptor key.
-            let is_global_mem = c.key.starts_with("LDG") || c.key.starts_with("STG")
-                || c.key.starts_with("LDGSTS") || c.key.starts_with("ATOMG")
-                || c.key.starts_with("REDG");
-            let plain_addr_penalty: i32 = if !is_global_mem
-                || c.key.contains("dARI") || c.key.contains("dAI") {
-                0
-            } else if c.key.contains("_ARI") || c.key.contains("_AI") {
-                1
-            } else {
-                0
+        if matches.is_empty() {
+            return Err(anyhow::anyhow!(
+                "no instruction matches code 0x{:032x} at opcode 0x{:04x}",
+                code_clean,
+                opcode_lo16
+            ));
+        }
+
+        let dbg = debug_decode_enabled();
+        let matched = if matches.len() == 1 && !dbg {
+            matches[0].0
+        } else {
+            let bra_p_active = ((code_clean >> 87) & 0x7) != 0x7 || ((code_clean >> 90) & 1) != 0;
+            let cand_nums = |c: &DecodeCandidate, priority: u8| -> [i64; 12] {
+                let is_negative = c.score < 0;
+                let bra_p_penalty: i32 = if c.is_bra_ii && bra_p_active { 5 } else { 0 };
+                let unexplained_var = ((code_clean ^ c.and_base) & c.free_var_mask).count_ones() as i32;
+                let field_ab_disagree = ((code_clean ^ c.and_base) & c.field_probe_mask).count_ones() as i32;
+                let neg_andbase_in_code = -(((c.and_base & code_clean).count_ones()) as i32);
+                [
+                    priority as i64,
+                    is_negative as i64,
+                    c.opaque_penalty as i64,
+                    c.plain_addr_penalty as i64,
+                    (c.undiscovered_penalty + bra_p_penalty) as i64,
+                    unexplained_var as i64,
+                    c.adjusted_len as i64,
+                    -c.score as i64,
+                    field_ab_disagree as i64,
+                    neg_andbase_in_code as i64,
+                    c.neg_popcount as i64,
+                    c.neg_mg_len as i64,
+                ]
             };
-            // Bonus for high-scoring keys (overrides key-length preference)
-            let bonus: i32 = if score >= 3 { 10 } else { 0 };
-            let adjusted_len = c.key.len() as i32 - bonus;
-            let neg_popcount = -(c.match_mask.count_ones() as i32);
-            // Tiebreak between same-key modgroups whose distinguishing modifier bits are
-            // NOT in match_mask (op baked only in and_base, e.g. REDUX MAX vs MIN, where
-            // MIN's signature is a subset of MAX's): prefer the candidate whose and_base
-            // signature bits are MAXIMALLY present in the code (the most-specific modifier
-            // match — what the encoder would have produced). Without this, the wrong
-            // modgroup can win an order-undefined tie (MAX decoded as MIN).
-            let neg_andbase_in_code = -(((c.and_base & code_clean).count_ones()) as i32);
-            // Prefer longer mod_groups (more specific match)
-            let neg_mg_len = -(c.mod_group.len() as i32);
-            // Penalize Phase-17-style underdiscovered operand keys (InsKey ends with _? or
-            // contains _?_). These entries have incomplete field coverage and should lose to
-            // fully-specified entries like _R, _II, _UR that cover all operand positions.
-            // Also penalize keys with excess operands (e.g. _II_II_UR suffix) when those
-            // extra fields have zero/default values in the instruction — these are
-            // over-specified entries that matched by coincidence.
-            let has_undiscovered = c.key.ends_with("_?")
-                || c.key.contains("_?_")
-                || c.key.contains("_II_?");
-            let has_excess_trailing = c.key.contains("_II_II_UR")
-                || c.key.contains("_II_UR")
-                || c.key.contains("_UR_II")
-                || c.key.contains("_II_II_?")
-                || c.key.contains("_R_II_?")
-                || c.key.contains("_P_II_II");
-            let undiscovered_penalty: i32 = if has_undiscovered { 50 }
-                                            else if has_excess_trailing { 30 }
-                                            else { 0 };
-            // BRA_P_* owns the branch predicate-operand slot [89:87]+neg@90
-            // (nvdisasm prints "@Pg BRA [!]Pn, target"). A plain BRA_II must not
-            // claim words carrying a real operand there — otherwise decode prints
-            // without Pn and the round-trip loses the bits. Corpus convention has
-            // PT (=7)+no-neg only for true plain BRAs.
-            let bra_p_penalty: i32 =
-                if c.key.starts_with("BRA_II")
-                    && (((code_clean >> 87) & 0x7) != 0x7 || ((code_clean >> 90) & 1) != 0) {
-                    5
-                } else { 0 };
-            // Unexplained-variance tiebreak: bits that are variable per the learned
-            // variable_mask but belong to NO declared field and differ between the
-            // code and this entry's and_base. The RIGHT mod_group explains all its
-            // set/clear bits via fields+constants and scores 0; a wrong sibling
-            // (e.g. LDC mg='64' on a 32-bit LDC word) must absorb its signature
-            // bits as unexplained variance and scores >0.
-            let unexplained_var: i32 = table.get(&c.key, &c.mod_group)
-                .map(|e| {
-                    let mut fm: u128 = 0;
-                    for f in &e.fields {
-                        fm |= if f.bits >= 128 { u128::MAX }
-                              else { ((1u128 << f.bits) - 1) << f.shift };
+            let mut keyed: Vec<(&DecodeCandidate, [i64; 12])> = matches
+                .into_iter()
+                .map(|(c, prio)| {
+                    let nums = cand_nums(c, prio);
+                    if dbg {
+                        eprintln!("CAND {:?} prio={:?} tup={:?}", (&c.key, &c.mod_group), prio, (&nums, &c.key, &c.mod_group));
                     }
-                    let free = e.variable_mask & !fm;
-                    ((code_clean ^ c.and_base) & free).count_ones() as i32
+                    (c, nums)
                 })
-                .unwrap_or(0);
-            // Family-hijack detector: bits claimed by this entry's FIELDS but NOT
-            // marked variable (constant in the training slice) that DISAGREE with
-            // and_base. Wide composite fields can swallow opcode/family
-            // discriminator bits (e.g. UTCHMMA's 17-bit gdesc_off spanning the
-            // byte9 H/Q/I family code): a sibling-family word then matches the
-            // entry's match_mask, and the pure popcount tiebreak picks the wrong
-            // family (UTCQMMA printed as UTCHMMA). The true entry explains those
-            // bits as constants and scores 0 here. Insertion point: after -score
-            // (key consistency), before neg_andbase_in_code — ties that previously
-            // fell to raw popcount.
-            let field_ab_disagree: i32 = table.get(&c.key, &c.mod_group)
-                .map(|e| {
-                    let mut fm: u128 = 0;
-                    for f in &e.fields {
-                        fm |= if f.bits >= 128 { u128::MAX }
-                              else { ((1u128 << f.bits) - 1) << f.shift };
-                    }
-                    let probe = fm & !e.variable_mask & !(0xFFFFFFFF_u128 << 96);
-                    ((code_clean ^ c.and_base) & probe).count_ones() as i32
-                })
-                .unwrap_or(0);
-            // Sort order: (priority, is_negative, undiscovered_penalty, ...) — match
-            // strength dominates: a strict (prio 0) candidate with a weak key-consistency
-            // score must still beat any relaxed/prio3 candidate (e.g. 6-op EX XSETP
-            // forms scoring 0 would otherwise hijack strict-matching 5-op words).
-            // neg_mg_len last: only tiebreaks between same key+popcount
-            // Terminal total-order tiebreak (BUG-068): (key, mod_group) is
-            // unique per table entry, so the ordering is a pure function of
-            // the table — independent of HashMap iteration order. Numerics
-            // are packed into [i64; 12] to stay under tuple-arity limits.
-            let nums: [i64; 12] = [*priority as i64, is_negative as i64, opaque_penalty as i64, plain_addr_penalty as i64, (undiscovered_penalty + bra_p_penalty) as i64, unexplained_var as i64, adjusted_len as i64, -score as i64, field_ab_disagree as i64, neg_andbase_in_code as i64, neg_popcount as i64, neg_mg_len as i64];
-            let tup = (nums, c.key.clone(), c.mod_group.clone());
-            if std::env::var_os("CUBIT_DEBUG_DECODE").is_some() {
-                eprintln!("CAND {:?} prio={:?} tup={:?}", (c.key.clone(), c.mod_group.clone()), priority, tup);
-            }
-            tup
-        });
-
-        let matches: Vec<&DecodeCandidate> = matches.into_iter().map(|(c, _)| c).collect();
-
-        // Additional check: if the best match has a variable output-predicate field,
-        // but the actual predicate value in the code is PT (7 = no real predicate),
-        // prefer the simpler key that has this predicate baked-in (no output-pred operand).
-        let matched = select_best_candidate(&matches, code_clean, table)
-            .ok_or_else(|| anyhow::anyhow!("no instruction matches code 0x{:032x} at opcode 0x{:04x}", code_clean, opcode_lo16))?;
+                .collect();
+            keyed.sort_by(|(ca, na), (cb, nb)| {
+                na.cmp(nb)
+                    .then_with(|| ca.key.cmp(&cb.key))
+                    .then_with(|| ca.mod_group.cmp(&cb.mod_group))
+            });
+            let ordered_matches: Vec<&DecodeCandidate> = keyed.into_iter().map(|(c, _)| c).collect();
+            select_best_candidate(&ordered_matches, code_clean, table)
+                .ok_or_else(|| anyhow::anyhow!("no instruction matches code 0x{:032x} at opcode 0x{:04x}", code_clean, opcode_lo16))?
+        };
 
         // Get the entry from the table
         let entry = table.get(&matched.key, &matched.mod_group)

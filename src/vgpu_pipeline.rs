@@ -19,12 +19,13 @@
 //!   `0x28`, `0x31`, `0x34`, `0x39`), newly inserted `EXIT` tracking, and optional `strip_capmerc`.
 
 use crate::cfg_flow::Cfg;
+use crate::decoder::DecodeIndex;
 use crate::dep_stall::{self, DepLatTable, Report as DepReport, SM103A_TABLE, SM120_TABLE};
 use crate::eiattr::{parse_cubin_metadata, EiFmt, EiRecord, KernelMeta, NvInfoSection};
 use crate::elf::CubinFile;
 use crate::ir::{ControlCode, Instruction, Operand};
 use crate::legality;
-use crate::pred_liveness::{backward_liveness, pred_xfer, XferMode};
+use crate::pred_liveness::{pred_xfer, XferMode};
 use crate::scheduling_pass::{self, SchedPassConfig};
 use crate::table::IsaTable;
 use object::read::elf::{ElfFile, FileHeader, SectionHeader as _};
@@ -421,6 +422,40 @@ pub fn decode_cubin_kernels(
     cubin_bytes: &[u8],
     table: &IsaTable,
 ) -> Result<Vec<DecodedKernel>, SfiError> {
+    let index = table.decode_index();
+    decode_cubin_kernels_with_index(cubin_bytes, table, &index)
+}
+
+/// Fast lossless binary -> IR cubin decoder reusing a caller-supplied pre-built [`DecodeIndex`],
+/// verifying strict 128-bit round-trip fidelity on every word.
+pub fn decode_cubin_kernels_with_index(
+    cubin_bytes: &[u8],
+    table: &IsaTable,
+    index: &DecodeIndex,
+) -> Result<Vec<DecodedKernel>, SfiError> {
+    decode_cubin_kernels_impl(cubin_bytes, table, index, true)
+}
+
+/// Fast decode-only binary -> IR cubin decoder reusing a caller-supplied pre-built [`DecodeIndex`].
+///
+/// Decodes every 128-bit word into structured [`Instruction`] IR preserving `ControlCode`,
+/// `hand_sched`, and `__raw__` / forbidden-glyph tracking without running per-word re-encode
+/// verification. Call [`check_strict_roundtrip`] or [`decode_cubin_kernels_with_index`] when
+/// full 128-bit re-encode round-trip proof is required.
+pub fn decode_cubin_kernels_only_with_index(
+    cubin_bytes: &[u8],
+    table: &IsaTable,
+    index: &DecodeIndex,
+) -> Result<Vec<DecodedKernel>, SfiError> {
+    decode_cubin_kernels_impl(cubin_bytes, table, index, false)
+}
+
+fn decode_cubin_kernels_impl(
+    cubin_bytes: &[u8],
+    table: &IsaTable,
+    index: &DecodeIndex,
+    verify_roundtrip: bool,
+) -> Result<Vec<DecodedKernel>, SfiError> {
     let file: ElfFile<'_, elf::FileHeader64<Endianness>> =
         ElfFile::parse(cubin_bytes).map_err(|e| SfiError::ElfError(format!("ELF parse failed: {e}")))?;
     let endian = file.endian();
@@ -441,205 +476,238 @@ pub fn decode_cubin_kernels(
     let metadata_map = parse_cubin_metadata(cubin_bytes)
         .map_err(|e| SfiError::ElfError(format!("parsing .nv.info metadata: {e:#}")))?;
     let global_regcounts = extract_global_regcounts(cubin_bytes);
-    let index = table.decode_index();
 
     let mut kernels = Vec::with_capacity(cubin.text_sections.len());
 
-    for (sec_idx, (sec_name, _off, size)) in cubin.text_sections.iter().enumerate() {
-        let code = cubin
-            .text_bytes(sec_idx)
-            .map_err(|e| SfiError::ElfError(format!("{e:#}")))?;
-        if code.len() % 16 != 0 {
-            return Err(SfiError::ElfError(format!(
-                "{sec_name}: size {} is not a multiple of 16 bytes (declared {size})",
-                code.len()
-            )));
-        }
+    scheduling_pass::with_env_free(|| -> Result<(), SfiError> {
+        for (sec_idx, (sec_name, _off, size)) in cubin.text_sections.iter().enumerate() {
+            let code = cubin
+                .text_bytes(sec_idx)
+                .map_err(|e| SfiError::ElfError(format!("{e:#}")))?;
+            if code.len() % 16 != 0 {
+                return Err(SfiError::ElfError(format!(
+                    "{sec_name}: size {} is not a multiple of 16 bytes (declared {size})",
+                    code.len()
+                )));
+            }
 
-        let kernel_name = sec_name.strip_prefix(".text.").unwrap_or(sec_name).to_string();
-        let meta = metadata_map.get(&kernel_name).cloned();
-        let regcount = meta
-            .as_ref()
-            .map(|m| m.regcount)
-            .filter(|&rc| rc > 0)
-            .or_else(|| global_regcounts.get(&kernel_name).copied())
-            .unwrap_or(0);
+            let kernel_name = sec_name.strip_prefix(".text.").unwrap_or(sec_name).to_string();
+            let meta = metadata_map.get(&kernel_name).cloned();
+            let regcount = meta
+                .as_ref()
+                .map(|m| m.regcount)
+                .filter(|&rc| rc > 0)
+                .or_else(|| global_regcounts.get(&kernel_name).copied())
+                .unwrap_or(0);
 
-        let total_words = code.len() / 16;
-        let mut insns = Vec::with_capacity(total_words);
-        let mut original_words = Vec::with_capacity(total_words);
-        let mut raw_words = Vec::new();
-        let mut rsd_words = Vec::new();
-        let mut non_exact_words = Vec::new();
-        let mut strict_exact_words = 0usize;
+            let total_words = code.len() / 16;
+            let mut insns = Vec::with_capacity(total_words);
+            let mut original_words = Vec::with_capacity(total_words);
+            let mut raw_words = Vec::new();
+            let mut rsd_words = Vec::new();
+            let mut non_exact_words = Vec::new();
+            let mut strict_exact_words = 0usize;
 
-        for (i, chunk) in code.chunks_exact(16).enumerate() {
-            let addr = (i * 16) as u32;
-            let word = u128::from_le_bytes(chunk.try_into().unwrap());
-            original_words.push(word);
-            let ctrl = crate::scheduling::decode_sched_upper32((word >> 96) as u32);
-            let prefix = crate::scheduling::format_control_code(&ctrl);
+            for (i, chunk) in code.chunks_exact(16).enumerate() {
+                let addr = (i * 16) as u32;
+                let word = u128::from_le_bytes(chunk.try_into().unwrap());
+                original_words.push(word);
+                let ctrl = crate::scheduling::decode_sched_upper32((word >> 96) as u32);
 
-            let decoded = match index.decode(word, addr, table) {
-                Ok(d) => d,
-                Err(e) => {
-                    raw_words.push((addr, word));
-                    non_exact_words.push(NonExactWord {
-                        offset: addr,
-                        word_hex: format!("0x{word:032x}"),
-                        stage: "decode".into(),
-                        reason: format!("{e:#}"),
-                        sass: None,
-                        decoded_key: None,
-                        decoded_mod_group: None,
-                        reencoded_hex: None,
-                        xor_hex: None,
-                    });
-                    insns.push(make_raw_instruction(addr, word, ctrl));
+                let decoded = match index.decode(word, addr, table) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        raw_words.push((addr, word));
+                        non_exact_words.push(NonExactWord {
+                            offset: addr,
+                            word_hex: format!("0x{word:032x}"),
+                            stage: "decode".into(),
+                            reason: format!("{e:#}"),
+                            sass: None,
+                            decoded_key: None,
+                            decoded_mod_group: None,
+                            reencoded_hex: None,
+                            xor_hex: None,
+                        });
+                        insns.push(make_raw_instruction(addr, word, ctrl));
+                        continue;
+                    }
+                };
+
+                let mnemonic = crate::printer::to_sass_lossless(&decoded);
+                let mut insn = match crate::parser::parse_sass(&mnemonic, addr) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        raw_words.push((addr, word));
+                        non_exact_words.push(NonExactWord {
+                            offset: addr,
+                            word_hex: format!("0x{word:032x}"),
+                            stage: "parse".into(),
+                            reason: format!("{e:#}"),
+                            sass: Some(mnemonic),
+                            decoded_key: Some(decoded.key),
+                            decoded_mod_group: Some(decoded.mod_group),
+                            reencoded_hex: None,
+                            xor_hex: None,
+                        });
+                        insns.push(make_raw_instruction(addr, word, ctrl));
+                        continue;
+                    }
+                };
+                insn.ctrl = ctrl;
+                insn.hand_sched = true;
+
+                let forbidden = has_forbidden_glyphs(&mnemonic);
+                if !verify_roundtrip {
+                    if forbidden {
+                        non_exact_words.push(NonExactWord {
+                            offset: addr,
+                            word_hex: format!("0x{word:032x}"),
+                            stage: "forbidden_glyph".into(),
+                            reason: "decoded text contains opaque `?`/`&` glyph".into(),
+                            sass: Some(mnemonic),
+                            decoded_key: Some(decoded.key),
+                            decoded_mod_group: Some(decoded.mod_group),
+                            reencoded_hex: None,
+                            xor_hex: None,
+                        });
+                    } else {
+                        strict_exact_words += 1;
+                    }
+                    insns.push(insn);
                     continue;
                 }
-            };
 
-            let mnemonic = crate::printer::to_sass_lossless(&decoded);
-            let line = format!("[{prefix}] {mnemonic}");
-            let mut insn = match crate::parse_cuasm_line(&line, addr) {
-                Ok(p) => p,
-                Err(e) => {
-                    raw_words.push((addr, word));
-                    non_exact_words.push(NonExactWord {
-                        offset: addr,
-                        word_hex: format!("0x{word:032x}"),
-                        stage: "parse".into(),
-                        reason: format!("{e:#}"),
-                        sass: Some(mnemonic),
-                        decoded_key: Some(decoded.key),
-                        decoded_mod_group: Some(decoded.mod_group),
-                        reencoded_hex: None,
-                        xor_hex: None,
-                    });
-                    insns.push(make_raw_instruction(addr, word, ctrl));
-                    continue;
-                }
-            };
-            insn.ctrl = ctrl;
-            insn.hand_sched = true;
-
-            let forbidden = has_forbidden_glyphs(&mnemonic);
-            let enc_first = scheduling_pass::with_env_free(|| {
-                crate::encoder::encode_instruction(&insn, table)
-            });
-            match enc_first {
-                Ok(reenc) if reenc == word && !forbidden => {
-                    strict_exact_words += 1;
-                    insns.push(insn);
-                }
-                Ok(reenc) if reenc == word && forbidden => {
-                    non_exact_words.push(NonExactWord {
-                        offset: addr,
-                        word_hex: format!("0x{word:032x}"),
-                        stage: "forbidden_glyph".into(),
-                        reason: "decoded text contains opaque `?`/`&` glyph".into(),
-                        sass: Some(mnemonic),
-                        decoded_key: Some(decoded.key),
-                        decoded_mod_group: Some(decoded.mod_group),
-                        reencoded_hex: Some(format!("0x{reenc:032x}")),
-                        xor_hex: Some(format!("0x{:032x}", reenc ^ word)),
-                    });
-                    insns.push(insn);
-                }
-                Ok(reenc) => {
-                    // Preserve lossless residue bits in `!rsd[...]` while flagging non-strict-exact.
-                    let rsd = compute_rsd_bits(word, reenc);
-                    let mut with_rsd = insn.clone();
-                    with_rsd.rsd = Some(rsd);
-                    let enc_rsd = scheduling_pass::with_env_free(|| {
-                        crate::encoder::encode_instruction(&with_rsd, table)
-                    });
-                    match enc_rsd {
-                        Ok(patched) if patched == word => {
-                            rsd_words.push((addr, word));
-                            non_exact_words.push(NonExactWord {
-                                offset: addr,
-                                word_hex: format!("0x{word:032x}"),
-                                stage: "rsd_residue".into(),
-                                reason: format!(
-                                    "re-encode differs in {} bit(s) without !rsd[...] overlay",
-                                    (reenc ^ word).count_ones()
-                                ),
-                                sass: Some(mnemonic),
-                                decoded_key: Some(decoded.key),
-                                decoded_mod_group: Some(decoded.mod_group),
-                                reencoded_hex: Some(format!("0x{reenc:032x}")),
-                                xor_hex: Some(format!("0x{:032x}", reenc ^ word)),
-                            });
-                            insns.push(with_rsd);
-                        }
-                        Ok(patched) => {
-                            raw_words.push((addr, word));
-                            non_exact_words.push(NonExactWord {
-                                offset: addr,
-                                word_hex: format!("0x{word:032x}"),
-                                stage: "mismatch".into(),
-                                reason: "re-encode mismatch even after !rsd[...] overlay".into(),
-                                sass: Some(mnemonic),
-                                decoded_key: Some(decoded.key),
-                                decoded_mod_group: Some(decoded.mod_group),
-                                reencoded_hex: Some(format!("0x{patched:032x}")),
-                                xor_hex: Some(format!("0x{:032x}", patched ^ word)),
-                            });
-                            insns.push(make_raw_instruction(addr, word, ctrl));
-                        }
-                        Err(e) => {
-                            raw_words.push((addr, word));
-                            non_exact_words.push(NonExactWord {
-                                offset: addr,
-                                word_hex: format!("0x{word:032x}"),
-                                stage: "encode".into(),
-                                reason: format!("{e:#}"),
-                                sass: Some(mnemonic),
-                                decoded_key: Some(decoded.key),
-                                decoded_mod_group: Some(decoded.mod_group),
-                                reencoded_hex: None,
-                                xor_hex: None,
-                            });
-                            insns.push(make_raw_instruction(addr, word, ctrl));
+                let enc_first = crate::encoder::encode_instruction(&insn, table);
+                match enc_first {
+                    Ok(reenc) if reenc == word && !forbidden => {
+                        strict_exact_words += 1;
+                        insns.push(insn);
+                    }
+                    Ok(reenc) if reenc == word && forbidden => {
+                        non_exact_words.push(NonExactWord {
+                            offset: addr,
+                            word_hex: format!("0x{word:032x}"),
+                            stage: "forbidden_glyph".into(),
+                            reason: "decoded text contains opaque `?`/`&` glyph".into(),
+                            sass: Some(mnemonic),
+                            decoded_key: Some(decoded.key),
+                            decoded_mod_group: Some(decoded.mod_group),
+                            reencoded_hex: Some(format!("0x{reenc:032x}")),
+                            xor_hex: Some(format!("0x{:032x}", reenc ^ word)),
+                        });
+                        insns.push(insn);
+                    }
+                    Ok(reenc) => {
+                        // Preserve lossless residue bits in `!rsd[...]` while flagging non-strict-exact.
+                        let rsd = compute_rsd_bits(word, reenc);
+                        let mut with_rsd = insn.clone();
+                        with_rsd.rsd = Some(rsd);
+                        let enc_rsd = crate::encoder::encode_instruction(&with_rsd, table);
+                        match enc_rsd {
+                            Ok(patched) if patched == word => {
+                                rsd_words.push((addr, word));
+                                non_exact_words.push(NonExactWord {
+                                    offset: addr,
+                                    word_hex: format!("0x{word:032x}"),
+                                    stage: "rsd_residue".into(),
+                                    reason: format!(
+                                        "re-encode differs in {} bit(s) without !rsd[...] overlay",
+                                        (reenc ^ word).count_ones()
+                                    ),
+                                    sass: Some(mnemonic),
+                                    decoded_key: Some(decoded.key),
+                                    decoded_mod_group: Some(decoded.mod_group),
+                                    reencoded_hex: Some(format!("0x{reenc:032x}")),
+                                    xor_hex: Some(format!("0x{:032x}", reenc ^ word)),
+                                });
+                                insns.push(with_rsd);
+                            }
+                            Ok(patched) => {
+                                raw_words.push((addr, word));
+                                non_exact_words.push(NonExactWord {
+                                    offset: addr,
+                                    word_hex: format!("0x{word:032x}"),
+                                    stage: "mismatch".into(),
+                                    reason: "re-encode mismatch even after !rsd[...] overlay".into(),
+                                    sass: Some(mnemonic),
+                                    decoded_key: Some(decoded.key),
+                                    decoded_mod_group: Some(decoded.mod_group),
+                                    reencoded_hex: Some(format!("0x{patched:032x}")),
+                                    xor_hex: Some(format!("0x{:032x}", patched ^ word)),
+                                });
+                                insns.push(make_raw_instruction(addr, word, ctrl));
+                            }
+                            Err(e) => {
+                                raw_words.push((addr, word));
+                                non_exact_words.push(NonExactWord {
+                                    offset: addr,
+                                    word_hex: format!("0x{word:032x}"),
+                                    stage: "encode".into(),
+                                    reason: format!("{e:#}"),
+                                    sass: Some(mnemonic),
+                                    decoded_key: Some(decoded.key),
+                                    decoded_mod_group: Some(decoded.mod_group),
+                                    reencoded_hex: None,
+                                    xor_hex: None,
+                                });
+                                insns.push(make_raw_instruction(addr, word, ctrl));
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    raw_words.push((addr, word));
-                    non_exact_words.push(NonExactWord {
-                        offset: addr,
-                        word_hex: format!("0x{word:032x}"),
-                        stage: "encode".into(),
-                        reason: format!("{e:#}"),
-                        sass: Some(mnemonic),
-                        decoded_key: Some(decoded.key),
-                        decoded_mod_group: Some(decoded.mod_group),
-                        reencoded_hex: None,
-                        xor_hex: None,
-                    });
-                    insns.push(make_raw_instruction(addr, word, ctrl));
+                    Err(e) => {
+                        raw_words.push((addr, word));
+                        non_exact_words.push(NonExactWord {
+                            offset: addr,
+                            word_hex: format!("0x{word:032x}"),
+                            stage: "encode".into(),
+                            reason: format!("{e:#}"),
+                            sass: Some(mnemonic),
+                            decoded_key: Some(decoded.key),
+                            decoded_mod_group: Some(decoded.mod_group),
+                            reencoded_hex: None,
+                            xor_hex: None,
+                        });
+                        insns.push(make_raw_instruction(addr, word, ctrl));
+                    }
                 }
             }
+
+            kernels.push(DecodedKernel {
+                section_name: sec_name.clone(),
+                kernel_name,
+                sm,
+                regcount,
+                meta,
+                insns,
+                original_words,
+                raw_words,
+                rsd_words,
+                strict_exact_words,
+                total_words,
+                non_exact_words,
+            });
         }
+        Ok(())
+    })?;
 
-        kernels.push(DecodedKernel {
-            section_name: sec_name.clone(),
-            kernel_name,
-            sm,
-            regcount,
-            meta,
-            insns,
-            original_words,
-            raw_words,
-            rsd_words,
-            strict_exact_words,
-            total_words,
-            non_exact_words,
-        });
+    Ok(kernels)
+}
+
+/// Decode all kernels in `cubin_bytes` using a pre-built [`DecodeIndex`] and enforce
+/// `cfg.fail_closed_on_raw` immediately.
+pub fn decode_cubin_kernels_with_index_and_config(
+    cubin_bytes: &[u8],
+    table: &IsaTable,
+    index: &DecodeIndex,
+    cfg: &PipelineConfig,
+) -> Result<Vec<DecodedKernel>, SfiError> {
+    let kernels = decode_cubin_kernels_with_index(cubin_bytes, table, index)?;
+    if cfg.fail_closed_on_raw {
+        for k in &kernels {
+            k.enforce_fail_closed(cfg)?;
+        }
     }
-
     Ok(kernels)
 }
 
@@ -649,13 +717,8 @@ pub fn decode_cubin_kernels_with_config(
     table: &IsaTable,
     cfg: &PipelineConfig,
 ) -> Result<Vec<DecodedKernel>, SfiError> {
-    let kernels = decode_cubin_kernels(cubin_bytes, table)?;
-    if cfg.fail_closed_on_raw {
-        for k in &kernels {
-            k.enforce_fail_closed(cfg)?;
-        }
-    }
-    Ok(kernels)
+    let index = table.decode_index();
+    decode_cubin_kernels_with_index_and_config(cubin_bytes, table, &index, cfg)
 }
 
 /// Re-encode every non-raw instruction of `kernel` and verify exact 128-bit equality against
@@ -1810,6 +1873,76 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
     Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true }
 }
 
+/// Fast 256-bit fixed-point backward liveness solver (`[u64; 4]` bitsets -> `BTreeSet<u8>`),
+/// mathematically identical to `pred_liveness::backward_liveness` for `u8` register/predicate IDs
+/// while avoiding heap allocations per fixpoint iteration.
+fn backward_liveness_bitset(
+    succ: &[Vec<usize>],
+    defs: &[BTreeSet<u8>],
+    uses: &[BTreeSet<u8>],
+) -> (Vec<BTreeSet<u8>>, Vec<BTreeSet<u8>>) {
+    let n = succ.len();
+    let to_bits = |s: &BTreeSet<u8>| -> [u64; 4] {
+        let mut b = [0u64; 4];
+        for &r in s {
+            b[(r >> 6) as usize] |= 1u64 << (r & 63);
+        }
+        b
+    };
+    let from_bits = |b: [u64; 4]| -> BTreeSet<u8> {
+        let mut s = BTreeSet::new();
+        for (word_idx, &mut_w) in b.iter().enumerate() {
+            let mut w = mut_w;
+            while w != 0 {
+                let tz = w.trailing_zeros() as u8;
+                s.insert((word_idx as u8) * 64 + tz);
+                w &= w - 1;
+            }
+        }
+        s
+    };
+
+    let def_bits: Vec<[u64; 4]> = defs.iter().map(to_bits).collect();
+    let use_bits: Vec<[u64; 4]> = uses.iter().map(to_bits).collect();
+    let mut live_in = vec![[0u64; 4]; n];
+    let mut live_out = vec![[0u64; 4]; n];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..n).rev() {
+            let mut out_b = [0u64; 4];
+            for &s in &succ[i] {
+                if s < n {
+                    let sin = live_in[s];
+                    out_b[0] |= sin[0];
+                    out_b[1] |= sin[1];
+                    out_b[2] |= sin[2];
+                    out_b[3] |= sin[3];
+                }
+            }
+            let db = def_bits[i];
+            let ub = use_bits[i];
+            let in_b = [
+                ub[0] | (out_b[0] & !db[0]),
+                ub[1] | (out_b[1] & !db[1]),
+                ub[2] | (out_b[2] & !db[2]),
+                ub[3] | (out_b[3] & !db[3]),
+            ];
+            if out_b != live_out[i] || in_b != live_in[i] {
+                live_out[i] = out_b;
+                live_in[i] = in_b;
+                changed = true;
+            }
+        }
+    }
+
+    (
+        live_in.into_iter().map(from_bits).collect(),
+        live_out.into_iter().map(from_bits).collect(),
+    )
+}
+
 /// Compute complete `sm_103a` liveness over `insns` using `table`'s own `operand_roles`
 /// aux section (never bundled SM120) and `cfg_flow::Cfg` control-flow edges.
 pub fn liveness_sm103a(insns: &[Instruction], table: &IsaTable) -> Sm103aLiveness {
@@ -1883,10 +2016,10 @@ pub fn liveness_sm103a(insns: &[Instruction], table: &IsaTable) -> Sm103aLivenes
         known.push(ok);
     }
 
-    let (rlive_in, rlive_out) = backward_liveness(&cfg.succ, &rdefs, &ruses);
-    let (ulive_in, ulive_out) = backward_liveness(&cfg.succ, &udefs, &uuses);
-    let (plive_in, plive_out) = backward_liveness(&cfg.succ, &pdefs, &puses);
-    let (uplive_in, uplive_out) = backward_liveness(&cfg.succ, &updefs, &upuses);
+    let (rlive_in, rlive_out) = backward_liveness_bitset(&cfg.succ, &rdefs, &ruses);
+    let (ulive_in, ulive_out) = backward_liveness_bitset(&cfg.succ, &udefs, &uuses);
+    let (plive_in, plive_out) = backward_liveness_bitset(&cfg.succ, &pdefs, &puses);
+    let (uplive_in, uplive_out) = backward_liveness_bitset(&cfg.succ, &updefs, &upuses);
 
     let plive = plive_in.into_iter().zip(plive_out).collect();
     let uplive = uplive_in.into_iter().zip(uplive_out).collect();

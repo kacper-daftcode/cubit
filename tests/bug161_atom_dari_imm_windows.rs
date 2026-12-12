@@ -166,12 +166,10 @@ fn t161_4_corpus_anchors_zero_imm_fixedpoint() {
         assert_eq!(imm, 0, "anchor carries imm 0");
         let d = dec(&idx, w, &t);
         assert!(!d.starts_with('?'), "decode must not be raw: {w:x}");
-        // BUG-080 keeps guarded atomics encode-closed; the guarded anchors
-        // (pred-set words) are decode-pins, the unguarded one round-trips.
-        if !d.starts_with('@') {
-            let re = enc(&t, &d);
-            assert_eq!(re, w, "anchor roundtrip: {w:x}");
-        }
+        // All four anchors (unguarded and guarded) round-trip bit-exact after
+        // A88 (2026-12-06 BUG-080 retirement).
+        let re = enc(&t, &d);
+        assert_eq!(re, w, "anchor roundtrip: {w:x}");
     }
     // Window-position decode pins on anchored words: flipping vendor-window
     // bits must move exactly the printed immediate (arbitration replay).
@@ -189,15 +187,19 @@ fn t161_4_corpus_anchors_zero_imm_fixedpoint() {
     assert!(dec(&idx, c1 | (1 << 62), &t).contains("[R2.64+-0x400000]"));
 }
 
-/// t161_5 (fail-closed): guarded non-EL REDG encode stays BUG-080
-/// fail-closed (the P_ rows patched here are decode-side citizens; their
-/// authored encode must keep ringing the bell, not mis-emit).
+/// t161_5: guarded non-EL REDG now encodes cleanly after A88 (2026-12-06
+/// BUG-080 retirement) while preserving A16 (`@UP0`) and BUG-078 odd-base
+/// fail-closed guards.
 #[test]
 fn t161_5_failclosed_encode_lanes() {
     let t = t103a();
-    let guarded = parse_sass("@P0 REDG.E.OR.STRONG.GPU desc[UR4][R6.64+0x20], R11", 0).expect("parse");
-    assert!(
-        encode_instruction(&guarded, &t).is_err(),
-        "guarded atomics encode must remain BUG-080 fail-closed"
-    );
+    let idx = DecodeIndex::build(&t);
+    let text = "@P0 REDG.E.OR.STRONG.GPU desc[UR4][R6.64+0x20], R11";
+    let w = enc(&t, text);
+    assert_eq!(imm_s24(w), 0x20);
+    assert_eq!(dec(&idx, w, &t), text);
+    let up = parse_sass("@UP0 REDG.E.OR.STRONG.GPU desc[UR4][R6.64+0x20], R11", 0).expect("parse");
+    assert!(encode_instruction(&up, &t).is_err(), "@UP0 REDG must remain refused (A16)");
+    let odd = parse_sass("@P0 REDG.E.OR.STRONG.GPU desc[UR4][R5.64+0x20], R11", 0).expect("parse");
+    assert!(encode_instruction(&odd, &t).is_err(), "odd 64-bit base must remain refused (BUG-078)");
 }
