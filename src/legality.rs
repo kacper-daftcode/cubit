@@ -45,8 +45,24 @@ pub(crate) fn check_typed(
     table: Option<&IsaTable>,
     dep_table: &DepLatTable,
 ) -> LegalityCheck {
+    check_typed_with_dep_verified(insns, table, dep_table, false)
+}
+
+/// Run the read-only legality checks, skipping redundant `dep_stall::check` ONLY when the caller
+/// formally verified `dep_stall::apply` exited with `unresolved.is_empty()` and no stall or
+/// scoreboard barrier (`write_bar`/`read_bar`/`wait_mask`) changed downward afterward.
+pub(crate) fn check_typed_with_dep_verified(
+    insns: &[Instruction],
+    table: Option<&IsaTable>,
+    dep_table: &DepLatTable,
+    dep_already_verified_monotone: bool,
+) -> LegalityCheck {
     let (rep, sb, store_paths) = sp::verify_scoreboard_findings_full(insns, table);
-    let viol = dep_stall::check(insns, dep_table);
+    let viol = if dep_already_verified_monotone {
+        Vec::new()
+    } else {
+        dep_stall::check(insns, dep_table)
+    };
     let blind = dep_stall::blind_spots(insns);
     LegalityCheck { rep, sb, store_paths, viol, blind }
 }

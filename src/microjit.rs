@@ -222,6 +222,7 @@ impl MicroJitCompiler {
 
         let (raw_sass, unpadded_bytes, insn_count, max_reg, max_ureg, regcount, legality_report, legality_ok) =
             with_schedule_config(sched_cfg, || -> Result<_> {
+                let mut dep_verified_monotone = false;
                 if !fully_frozen {
                     // 1. Primary scheduling pass (thread-safe explicit config, no global env/atomic races).
                     schedule_with_config(&mut insns, Some(&self.table), &sched_cfg);
@@ -260,6 +261,7 @@ impl MicroJitCompiler {
                     enforce_ret_controls(&mut insns);
 
                     // 5. Silicon dependency-latency legalisation — fail closed on unresolved deps.
+                    let mut post_apply_ctrl: Option<Vec<(u8, u8, u8, u8)>> = None;
                     if opts.dep_lat {
                         let rep = dep_stall::apply(&mut insns, &self.dep_table);
                         if !rep.unresolved.is_empty() {
@@ -275,6 +277,19 @@ impl MicroJitCompiler {
                                 details.join("; ")
                             );
                         }
+                        post_apply_ctrl = Some(
+                            insns
+                                .iter()
+                                .map(|i| {
+                                    (
+                                        i.ctrl.stall,
+                                        i.ctrl.write_bar,
+                                        i.ctrl.read_bar,
+                                        i.ctrl.wait_mask,
+                                    )
+                                })
+                                .collect(),
+                        );
                     }
 
                     // Operand-hold and reuse-flag settlement under sync_classes (mirrors cubit asm).
@@ -298,6 +313,20 @@ impl MicroJitCompiler {
 
                     // 7. Re-verify RET invariants (wait_mask = 0x3F, stall = 5, yield = 1, no >= 12 && yield).
                     enforce_ret_controls(&mut insns);
+
+                    // Monotonicity proof: `dep_stall::check` only checks `have >= need` where
+                    // `have` is the path sum of stalls and barrier-arm depends on `write_bar`/`read_bar`/`wait_mask`.
+                    // If `dep_stall::apply` exited with 0 unresolved violations and no stall decreased
+                    // nor any barrier changed afterward, re-running `dep_stall::check` is guaranteed empty.
+                    dep_verified_monotone = post_apply_ctrl.as_ref().is_some_and(|snap| {
+                        snap.len() == insns.len()
+                            && insns.iter().zip(snap.iter()).all(|(ins, &(s, wb, rb, wm))| {
+                                ins.ctrl.stall >= s
+                                    && ins.ctrl.write_bar == wb
+                                    && ins.ctrl.read_bar == rb
+                                    && ins.ctrl.wait_mask == wm
+                            })
+                    });
                 }
 
                 // Final safety check: no instruction may emit reserved OPEX stall >= 12 && yield (BUG-036 / L5-2).
@@ -363,7 +392,12 @@ impl MicroJitCompiler {
 
                 // 9. Legality check over scheduled instructions (typed fast path; full JSON on failure).
                 let (legality_report, legality_ok) = if opts.check_legality {
-                    let data = legality::check_typed(&insns, Some(&self.table), &self.dep_table);
+                    let data = legality::check_typed_with_dep_verified(
+                        &insns,
+                        Some(&self.table),
+                        &self.dep_table,
+                        dep_verified_monotone,
+                    );
                     let ok = evaluate_legality_ok_typed(&data, &insns, opts.sync_classes);
                     let rep = if ok {
                         serde_json::json!({
