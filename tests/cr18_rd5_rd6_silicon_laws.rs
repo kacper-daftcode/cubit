@@ -8,10 +8,11 @@ use cubit::{
     decoder::DecodeIndex,
     dep_stall::{self, DepLatTable},
     encoder::encode_instruction,
+    legality,
     parser::parse_sass,
     printer::to_sass_lossless,
     sass_file::parse_sass_file_str_strict,
-    sched::CostModel,
+    sched::{urf_distinct_64b_source_pairs, CostModel, Tier2CostHints},
     table::IsaTable,
 };
 use serde_json::Value;
@@ -89,6 +90,13 @@ fn cr18_r2ur_ignores_w0_b0_and_enforces_fixed_8c_10c_floors() {
             dep_stall::check(&fixed, &dt).is_empty(),
             "{spec}: DEP_VERIFY must be clean after dep_stall::apply"
         );
+
+        let rep = legality::report("r2ur_sb_test", &insns, None, &dt);
+        let hits = rep["r2ur_scoreboard_ignored"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{spec}: legality::report missing r2ur_scoreboard_ignored: {rep}"));
+        let idxs: Vec<u64> = hits.iter().filter_map(|h| h["at"].as_u64()).collect();
+        assert_eq!(idxs, vec![0, 2], "{spec}: both R2UR W0 sites must be flagged");
     }
 }
 
@@ -284,4 +292,194 @@ fn cr18_isa9_backfill_sm121a_and_sm100a_roundtrip() {
         assert!(encode_instruction(&parsed, &sm121a).is_err(), "sm121a must reject .RS `{rs_text}`");
         assert!(idx121a.decode(w103, 0, &sm121a).is_err(), "sm121a decode must reject .RS");
     }
+}
+
+#[test]
+fn cr18_single_64b_urf_read_port_cost_model_sm120_and_sm103a() {
+    let cm120 = CostModel::load(Path::new(COST120_PATH)).unwrap();
+    let cm103 = CostModel::load(Path::new(COST103_PATH)).unwrap();
+    let h120 = Tier2CostHints::sm120();
+    let h103 = Tier2CostHints::sm103a();
+
+    let cases = [
+        ("UMOV UR8, UR4", 1usize, 1.0, 1.0),
+        ("UIADD3 UR8, UPT, UPT, UR4, 0x1, URZ", 1usize, 1.0, 2.0),
+        ("UIADD3 UR8, UPT, UPT, UR4, UR5, URZ", 1usize, 1.0, 2.0),
+        ("UIADD3 UR8, UPT, UPT, UR4, UR9, URZ", 2usize, 2.0, 2.0),
+        ("UIADD3 UR8, UPT, UPT, UR4, UR9, UR14", 3usize, 3.0, 3.0),
+    ];
+
+    for (text, want_r64, want120, want103) in cases {
+        let ins = parse_sass(text, 0).unwrap();
+        assert_eq!(
+            urf_distinct_64b_source_pairs(&ins),
+            want_r64,
+            "r_64 mismatch for `{text}`"
+        );
+        let mut d120 = 0usize;
+        let mut d103 = 0usize;
+        let got120 = cm120.credit_of(&ins, &mut d120);
+        let got103 = cm103.effective_credit_of(&ins, &mut d103);
+        assert_eq!(d120, 0, "sm120 credit must not default for `{text}`");
+        assert_eq!(d103, 0, "sm103a credit must not default for `{text}`");
+        assert!(
+            (got120 - want120).abs() < 1e-9,
+            "sm120 credit_of(`{text}`): want {want120}, got {got120}"
+        );
+        assert!(
+            (got103 - want103).abs() < 1e-9,
+            "sm103a credit_of(`{text}`): want {want103}, got {got103}"
+        );
+        assert!(
+            (h120.urf_port_cy(&ins) - want120).abs() < 1e-9,
+            "sm120 Tier2CostHints::urf_port_cy(`{text}`)"
+        );
+        assert!(
+            (h103.urf_port_cy(&ins) - want103).abs() < 1e-9,
+            "sm103a Tier2CostHints::urf_port_cy(`{text}`)"
+        );
+    }
+
+    // Legacy CostModel fixture without `urf_64b_pair_read_port` stays backward-compatible.
+    let legacy = CostModel::from_str_json(
+        r#"{"arch":"sm_120","quantum_cy":4.0,"dep_link_latency_slots":4.0,"credits_default":1.0,"credits":{"UIADD3":1.0}}"#,
+    )
+    .unwrap();
+    assert!(legacy.urf_64b_pair_read_port.is_none());
+    let mut def = 0usize;
+    let ins3 = parse_sass("UIADD3 UR8, UPT, UPT, UR4, UR9, UR14", 0).unwrap();
+    assert!((legacy.credit_of(&ins3, &mut def) - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn cr18_bar_sync_defer_blocking_slip_past_and_b300_advisories() {
+    let dt120 = DepLatTable::from_spec("sm120", 120).unwrap();
+    let dt103 = DepLatTable::from_spec("sm103a", 103).unwrap();
+
+    // (a) BAR.SYNC.DEFER_BLOCKING -> CS2R slips past (HIGH severity)
+    let slip_src = "\
+.entry bar_slip
+    .reg R0-R15
+    .param u64 out
+    [B------:R-:W-:Y:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:Y:S01] CS2R R2, SR_CLOCKLO ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let slip_insns = parse_sass_file_str_strict(slip_src).unwrap().kernels[0].instructions.clone();
+    let rep_slip = legality::report("bar_slip", &slip_insns, None, &dt120);
+    let slips = rep_slip["bar_defer_blocking_slip_past"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected bar_defer_blocking_slip_past finding: {rep_slip}"));
+    assert_eq!(slips.len(), 1);
+    assert_eq!(slips[0]["severity"].as_str(), Some("high"));
+    assert_eq!(slips[0]["bar_at"].as_u64(), Some(0));
+    assert_eq!(slips[0]["slip_at"].as_u64(), Some(1));
+
+    // (b) MEMBAR.SC.CTA blocks before CS2R -> 0 slip-past (field omitted)
+    let membar_src = "\
+.entry bar_membar_ok
+    .reg R0-R15
+    .param u64 out
+    [B------:R-:W-:Y:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:Y:S01] MEMBAR.SC.CTA ;
+    [B------:R-:W-:Y:S01] CS2R R2, SR_CLOCKLO ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let membar_insns = parse_sass_file_str_strict(membar_src).unwrap().kernels[0].instructions.clone();
+    let rep_membar = legality::report("bar_membar_ok", &membar_insns, None, &dt120);
+    assert!(
+        rep_membar.get("bar_defer_blocking_slip_past").is_none(),
+        "MEMBAR.SC.CTA must block BAR.SYNC.DEFER_BLOCKING before CS2R: {rep_membar}"
+    );
+
+    // (c) WARPSYNC.ALL blocks before CS2UR -> 0 slip-past (field omitted)
+    let ws_src = "\
+.entry bar_warpsync_ok
+    .reg R0-R15
+    .param u64 out
+    [B------:R-:W-:Y:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:Y:S01] WARPSYNC.ALL ;
+    [B------:R-:W-:Y:S01] CS2UR UR6, SR_CLOCKLO ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let ws_insns = parse_sass_file_str_strict(ws_src).unwrap().kernels[0].instructions.clone();
+    let rep_ws = legality::report("bar_warpsync_ok", &ws_insns, None, &dt103);
+    assert!(
+        rep_ws.get("bar_defer_blocking_slip_past").is_none(),
+        "WARPSYNC.ALL must block BAR.SYNC.DEFER_BLOCKING before CS2UR: {rep_ws}"
+    );
+
+    // (d) 8x back-to-back STS.128 fires sm103a_sts128_throttle_bursts on sm_103a ONLY
+    let sts_src = "\
+.entry sts128_burst
+    .reg R0-R15
+    .param u64 out
+    [B------:R-:W-:Y:S01] STS.128 [R2+0x0], R4 ;
+    [B------:R-:W-:Y:S01] STS.128 [R2+0x10], R4 ;
+    [B------:R-:W-:Y:S01] STS.128 [R2+0x20], R4 ;
+    [B------:R-:W-:Y:S01] STS.128 [R2+0x30], R4 ;
+    [B------:R-:W-:Y:S01] STS.128 [R2+0x40], R4 ;
+    [B------:R-:W-:Y:S01] STS.128 [R2+0x50], R4 ;
+    [B------:R-:W-:Y:S01] STS.128 [R2+0x60], R4 ;
+    [B------:R-:W-:Y:S01] STS.128 [R2+0x70], R4 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let sts_insns = parse_sass_file_str_strict(sts_src).unwrap().kernels[0].instructions.clone();
+    let rep_sts_103 = legality::report("sts128_burst", &sts_insns, None, &dt103);
+    let bursts = rep_sts_103["sm103a_sts128_throttle_bursts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected sm103a_sts128_throttle_bursts on sm_103a: {rep_sts_103}"));
+    assert_eq!(bursts.len(), 1);
+    assert_eq!(bursts[0]["count"].as_u64(), Some(8));
+    let rep_sts_120 = legality::report("sts128_burst", &sts_insns, None, &dt120);
+    assert!(
+        rep_sts_120.get("sm103a_sts128_throttle_bursts").is_none(),
+        "sm103a_sts128_throttle_bursts must be absent on sm_120"
+    );
+
+    // (e) > 2048-insn kernel fires sm103a_icache_32kb_warning on sm_103a ONLY
+    let mut big_src = String::from(".entry big_icache\n    .reg R0-R7\n    .param u64 out\n");
+    for _ in 0..2050 {
+        big_src.push_str("    [B------:R-:W-:Y:S01] NOP ;\n");
+    }
+    big_src.push_str("    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    let big_insns = parse_sass_file_str_strict(&big_src).unwrap().kernels[0].instructions.clone();
+    let rep_big_103 = legality::report("big_icache", &big_insns, None, &dt103);
+    let ic = rep_big_103.get("sm103a_icache_32kb_warning").unwrap_or_else(|| {
+        panic!("expected sm103a_icache_32kb_warning on >32KB sm_103a kernel: {rep_big_103}")
+    });
+    assert!(ic["code_bytes"].as_u64().unwrap() > 32768);
+    assert_eq!(ic["l1_tpc_bytes"].as_u64(), Some(32768));
+    let rep_big_120 = legality::report("big_icache", &big_insns, None, &dt120);
+    assert!(
+        rep_big_120.get("sm103a_icache_32kb_warning").is_none(),
+        "sm103a_icache_32kb_warning must be absent on sm_120"
+    );
+
+    // (f) Coupled ALU chain (>= 4 ops) before first blocker emits info advisory
+    let alu_slip_src = "\
+.entry bar_alu_info
+    .reg R0-R15
+    .param u64 out
+    [B------:R-:W-:Y:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:Y:S01] FFMA R4, R2, R3, R4 ;
+    [B------:R-:W-:Y:S01] FFMA R5, R2, R3, R5 ;
+    [B------:R-:W-:Y:S01] FFMA R6, R2, R3, R6 ;
+    [B------:R-:W-:Y:S01] FFMA R7, R2, R3, R7 ;
+    [B------:R-:W-:Y:S01] FFMA R8, R2, R3, R8 ;
+    [B------:R-:W0:Y:S01] LDS R9, [R2] ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let alu_insns = parse_sass_file_str_strict(alu_slip_src).unwrap().kernels[0].instructions.clone();
+    let info_hits = legality::bar_defer_blocking_slip_past(&alu_insns);
+    assert_eq!(info_hits.len(), 1);
+    assert_eq!(info_hits[0].severity, "info");
+    assert_eq!(info_hits[0].coupled_ops_before_block, 5);
+    assert!(legality::sm103a_icache_32kb_warning(&big_insns).is_some());
+    assert_eq!(legality::sm103a_sts128_throttle_bursts(&sts_insns).len(), 1);
 }

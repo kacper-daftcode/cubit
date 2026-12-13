@@ -22,6 +22,7 @@ fn cost() -> CostModel {
         dep_latency_cy: None,
         dep_latency_default_cy: None,
         anti_pairing: Vec::new(),
+        urf_64b_pair_read_port: None,
     }
 }
 

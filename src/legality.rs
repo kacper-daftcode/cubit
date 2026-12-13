@@ -142,8 +142,212 @@ pub fn report(kernel: &str, insns: &[Instruction], table: Option<&IsaTable>, dep
                 }))
                 .collect::<Vec<_>>());
         }
+        let bursts = sm103a_sts128_throttle_bursts(insns);
+        if !bursts.is_empty() {
+            line["sm103a_sts128_throttle_bursts"] = json!(bursts
+                .into_iter()
+                .map(|b| json!({
+                    "start": b.start,
+                    "end": b.end,
+                    "count": b.count,
+                    "note": "sm_103a 7/8 (112 B/cy, 4.571 cy/op) STS.128/STSM.x4 throttle; split to 2x STS.64 / 2x STSM.x2 for +13.9..15.7% epilogue speedup",
+                }))
+                .collect::<Vec<_>>());
+        }
+        if let Some(icache_warn) = sm103a_icache_32kb_warning(insns) {
+            line["sm103a_icache_32kb_warning"] = icache_warn;
+        }
+    }
+    let r2ur_sb = r2ur_scoreboard_ignored(insns);
+    if !r2ur_sb.is_empty() {
+        line["r2ur_scoreboard_ignored"] = json!(r2ur_sb
+            .into_iter()
+            .map(|i| json!({
+                "at": i,
+                "write_bar": insns[i].ctrl.write_bar,
+                "text": text(insns, i),
+                "note": "R2UR ignores hardware W0..W5/B0..B5 scoreboards on Blackwell silicon; enforce fixed stall floor >=8c (UDP), >=10c (Vec), >=12-13c (Stage-0)",
+            }))
+            .collect::<Vec<_>>());
+    }
+    let bar_slips = bar_defer_blocking_slip_past(insns);
+    if !bar_slips.is_empty() {
+        line["bar_defer_blocking_slip_past"] = json!(bar_slips
+            .into_iter()
+            .map(|f| json!({
+                "severity": f.severity,
+                "bar_at": f.bar_at,
+                "slip_at": f.slip_at,
+                "coupled_ops_before_block": f.coupled_ops_before_block,
+                "bar_text": text(insns, f.bar_at),
+                "slip_text": f.slip_at.map(|j| text(insns, j)),
+                "note": f.note,
+            }))
+            .collect::<Vec<_>>());
     }
     line
+}
+
+/// Indices of `R2UR` instructions carrying a hardware write barrier (`write_bar != 7`).
+/// On Blackwell silicon (`sm_120` & `sm_103a`), `R2UR` ignores `W0..W5`/`B0..B5` scoreboards.
+pub fn r2ur_scoreboard_ignored(insns: &[Instruction]) -> Vec<usize> {
+    insns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, insn)| {
+            if insn.opcode == "R2UR" && insn.ctrl.write_bar != 7 {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// One read-only `BAR.SYNC.DEFER_BLOCKING` slip-past advisory finding (RD5 #017).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarSlipFinding {
+    pub severity: &'static str,
+    pub bar_at: usize,
+    pub slip_at: Option<usize>,
+    pub coupled_ops_before_block: usize,
+    pub note: &'static str,
+}
+
+fn is_mio_or_cbu_barrier_blocker(op: &str) -> bool {
+    matches!(
+        op,
+        // mio_pipe blockers
+        "LDS" | "STS" | "LDSM" | "STSM" | "LDG" | "STG" | "LDL" | "STL" | "LD" | "ST"
+            | "LDGSTS" | "MEMBAR" | "FENCE" | "SHFL" | "ATOM" | "ATOMG" | "ATOMS" | "RED"
+            | "REDG" | "UTMALDG" | "UTMASTG" | "UTMAREDG" | "UTMAPF" | "SYNCS" | "ARRIVES"
+            | "LDTM" | "STTM"
+            // cbu_pipe blockers
+            | "BRA" | "BRX" | "BRXU" | "WARPSYNC" | "NANOSLEEP" | "BAR" | "BSYNC" | "BSSY"
+            | "CALL" | "RET" | "EXIT" | "YIELD"
+    )
+}
+
+fn is_coupled_slip_alu(op: &str) -> bool {
+    matches!(op, "FFMA" | "FADD" | "IADD3" | "IMAD" | "UIADD3" | "MOV")
+}
+
+/// Detect coupled-pipe timing reads (`CS2R` / `CS2UR`, severity `"high"`) or long
+/// coupled ALU chains (`>= 4` ops, severity `"info"`) that slip past an open
+/// `BAR.SYNC.DEFER_BLOCKING` before the first `mio_pipe` or `cbu_pipe` blocker.
+pub fn bar_defer_blocking_slip_past(insns: &[Instruction]) -> Vec<BarSlipFinding> {
+    let mut out = Vec::new();
+    for (i, ins) in insns.iter().enumerate() {
+        if !ins.opcode_full.starts_with("BAR.SYNC.DEFER_BLOCKING") {
+            continue;
+        }
+        let mut coupled_alu = 0usize;
+        let mut flagged_high = false;
+        for (j, succ) in insns.iter().enumerate().skip(i + 1) {
+            let op = succ.opcode.as_str();
+            if is_mio_or_cbu_barrier_blocker(op) {
+                break;
+            }
+            if matches!(op, "CS2R" | "CS2UR") {
+                out.push(BarSlipFinding {
+                    severity: "high",
+                    bar_at: i,
+                    slip_at: Some(j),
+                    coupled_ops_before_block: coupled_alu,
+                    note: "CS2R/CS2UR slips past BAR.SYNC.DEFER_BLOCKING (-50,048 ns); insert MEMBAR.SC.CTA or WARPSYNC.ALL before timing read",
+                });
+                flagged_high = true;
+            } else if is_coupled_slip_alu(op) {
+                coupled_alu += 1;
+            }
+        }
+        if !flagged_high && coupled_alu >= 4 {
+            out.push(BarSlipFinding {
+                severity: "info",
+                bar_at: i,
+                slip_at: None,
+                coupled_ops_before_block: coupled_alu,
+                note: "Coupled-pipe ALU ops execute before BAR.SYNC.DEFER_BLOCKING blocks at the first mio_pipe/cbu_pipe instruction",
+            });
+        }
+    }
+    out
+}
+
+/// One contiguous `sm_103a` `STS.128` / `STSM.*.4` burst finding (`>= 4` stores).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StsBurstFinding {
+    pub start: usize,
+    pub end: usize,
+    pub count: usize,
+}
+
+fn is_sts128_or_stsm4(ins: &Instruction) -> bool {
+    (ins.opcode == "STS" && ins.modifiers.iter().any(|m| m == ".128"))
+        || (ins.opcode == "STSM" && ins.modifiers.iter().any(|m| m == ".4"))
+}
+
+fn is_non_aliasing_addr_alu(op: &str) -> bool {
+    matches!(
+        op,
+        "IADD3" | "IADD" | "IMAD" | "LEA" | "LOP3" | "MOV" | "SHF" | "UIADD3" | "ULEA" | "UIMAD" | "UMOV" | "NOP"
+    )
+}
+
+/// Detect contiguous runs of `>= 4` `STS.128` / `STSM.*.4` stores on `sm_103a`
+/// (ignoring up to 2 intervening non-aliasing address-calc ALU instructions).
+pub fn sm103a_sts128_throttle_bursts(insns: &[Instruction]) -> Vec<StsBurstFinding> {
+    let mut out = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+    let mut run_count: usize = 0;
+    let mut gap_alu: usize = 0;
+
+    let flush = |start: &mut Option<usize>, end: usize, count: &mut usize, out: &mut Vec<StsBurstFinding>| {
+        if let Some(s) = *start {
+            if *count >= 4 {
+                out.push(StsBurstFinding {
+                    start: s,
+                    end,
+                    count: *count,
+                });
+            }
+        }
+        *start = None;
+        *count = 0;
+    };
+
+    for (i, ins) in insns.iter().enumerate() {
+        if is_sts128_or_stsm4(ins) {
+            if run_start.is_none() {
+                run_start = Some(i);
+            }
+            run_end = i;
+            run_count += 1;
+            gap_alu = 0;
+        } else if run_start.is_some() && is_non_aliasing_addr_alu(ins.opcode.as_str()) && gap_alu < 2 {
+            gap_alu += 1;
+        } else {
+            flush(&mut run_start, run_end, &mut run_count, &mut out);
+            gap_alu = 0;
+        }
+    }
+    flush(&mut run_start, run_end, &mut run_count, &mut out);
+    out
+}
+
+/// Read-only `sm_103a` 32 KB/TPC L1 I$ advisory when a kernel exceeds `32,768` code bytes.
+pub fn sm103a_icache_32kb_warning(insns: &[Instruction]) -> Option<Value> {
+    let code_bytes = insns.len() * 16;
+    if code_bytes > 32_768 {
+        Some(json!({
+            "code_bytes": code_bytes,
+            "l1_tpc_bytes": 32768,
+            "note": "Exceeds sm_103a 32 KB/TPC L1 I$ (halved vs SM120 64 KB); low-occupancy (W=4..8) warp-spec (+7-46%) and branchy state machines (+14-64%) suffer real regressions",
+        }))
+    } else {
+        None
+    }
 }
 
 /// Indices of `FFMA2`/`FMUL2`/`FADD2` instructions that carry an operand `.reuse` flag while

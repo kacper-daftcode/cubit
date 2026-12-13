@@ -4,6 +4,12 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-13 (Single 64-bit-pair URF read port cost model & 4 read-only RD5–RD6 silicon verifier advisories, A117)
+
+- **Model Blackwell's single 64-bit-pair URF read port in `src/sched.rs` and surface 4 read-only RD5–RD6 silicon verifier advisories in `src/legality.rs` with zero ELF byte changes** (`src/sched.rs`, `src/legality.rs`, `tests/cr18_rd5_rd6_silicon_laws.rs`, `docs/KNOWN_ISSUES.md` A117):
+  1. **Rule 2 — Single 64-bit-pair URF read port (`src/sched.rs`):** adds backward-compatible `#[serde(default)] pub urf_64b_pair_read_port: Option<UrfPortModel>` on `CostModel`, `urf_distinct_64b_source_pairs()`, `effective_credit_of()` (`max(II_ALU, r_64)` on UDP ALU/MOV when enabled; legacy fixtures unchanged), and `Tier2CostHints::urf_port_cy()`.
+  2. **Rule 3 — Read-only silicon verifier advisories (`src/legality.rs`):** emits `r2ur_scoreboard_ignored` (any `R2UR` with `write_bar != 7`), `bar_defer_blocking_slip_past` (high-severity `CS2R`/`CS2UR` and info-severity `>= 4` coupled ALU ops before the first `mio_pipe`/`cbu_pipe` blocker), `sm103a_sts128_throttle_bursts` (`>= 4` back-to-back `STS.128`/`STSM.*.4` on `sm_103a`), and `sm103a_icache_32kb_warning` (`> 32,768` code bytes on `sm_103a`) inside `legality::report()`, omitting all 4 fields when clean.
+
 ## Unreleased — 2026-12-13 (`isa9` `8b2e3d70ce74` sync + RD5–RD6 `cost`/`dep_latency` tables + P0 `R2UR` `left_to_its_barrier` soundness fix, A116)
 
 - **Vendor `blackwell-isa` `8b2e3d70ce74` (`isa9`), update `cost_{sm103a,sm120}.json` & `dep_latency_{sm103a,sm120}.json` with RD5–RD6 silicon laws, and close the P0 `R2UR` `W0/B0` soundness bypass in `src/dep_stall.rs`** (`tables/sm*.json.gz`, `tables/SOURCE.json`, `tables/cost_sm103a.json`, `tables/cost_sm120.json`, `tables/dep_latency_sm103a.json`, `tables/dep_latency_sm120.json`, `tools/stallfloor/gen_dep_latency.py`, `src/dep_stall.rs`, `tests/cr18_rd5_rd6_silicon_laws.rs`, `docs/KNOWN_ISSUES.md` A116):
