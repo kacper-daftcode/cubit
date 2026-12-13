@@ -4259,14 +4259,9 @@ pub fn reorder_unfrozen_blocks(
                     .map(|(k, &old)| {
                         let mut ins = block[old].clone();
                         ins.addr = orig_addrs[k];
-                        // Clear stale `.reuse` flags on instructions inside a reordered block.
-                        for o in &mut ins.operands {
-                            if let crate::ir::Operand::Reg { reuse, .. }
-                            | crate::ir::Operand::UReg { reuse, .. } = o
-                            {
-                                *reuse = false;
-                            }
-                        }
+                        // Clear stale `.reuse` flags (and covert `!rsd[122..=124]` reuse residue)
+                        // on instructions inside a reordered block.
+                        crate::sync_class::drop_reuse(&mut ins);
                         ins
                     })
                     .collect();

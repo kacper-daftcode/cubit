@@ -209,6 +209,18 @@ pub fn ordered_event(insn: &Instruction) -> bool {
 /// `scheduling_pass::MEASURED_SHARED_SETS` by its forms, and for two guarded loads of one form
 /// the allocator batches, each under a predicate of its own.
 pub fn may_fly_together(insns: &[Instruction], set: &[usize], a: usize, b: usize) -> bool {
+    // CR17-R1: Same-pipe vector global loads (`LDG.*` / `LD.*`, any width `.E`/`.E.64`/`.E.128`
+    // and guarded or unguarded) share the SM120 global LSU counter scoreboard cleanly in front
+    // of a single wait (matching `scheduling_pass.rs:7815-7820` and ptxas software-pipelined
+    // prefetch waves). Strictly NEVER admits uniform loads (`LDCU`/`ULDC`/`S2UR`), shared/const
+    // loads (`LDS`/`LDSM`/`LDC`), atomics (`ATOMG`), or `hand_sched` words.
+    if set.iter().all(|&k| {
+        !insns[k].hand_sched
+            && matches!(insns[k].opcode.as_str(), "LDG" | "LD")
+            && sp::batch_form(&insns[k])
+    }) {
+        return true;
+    }
     let guard = |k: usize| insns[k].guard.as_ref().filter(|g| g.pred < 7).map(|g| (g.uniform, g.pred));
     let forms: Vec<&str> = set.iter().map(|&k| insns[k].opcode_full.as_str()).collect();
     if set.iter().all(|&k| guard(k).is_none() && !insns[k].hand_sched) && sp::MEASURED_SHARED_SETS.contains(&forms.as_slice()) {
@@ -1138,11 +1150,19 @@ pub fn apply(insns: &mut [Instruction], c: &Cfg, written: &[Written], mode: Drai
         }
         let Some((z, p, q)) = new_set else { break };
         let sb = arm.who[p].1;
-        // the waits that part `a` from `b` in front of `z`: those in front of the word of `b`
-        // first -- the wait that drained the older result before the younger was issued --, the
-        // wait of that word itself where there is none
+        // the waits that part `a` from `b` in front of `z`: when `a` is already pending at `b`'s
+        // own setter word, restore the nearest removed wait(s) in front of `b` first (the wait
+        // that actually drained the older result before the younger was issued, rather than a
+        // later unrelated wait behind `b` on a loop back-edge), then fall back to `z`.
         let part = |a: usize, b: usize| -> Option<Vec<usize>> {
-            [Some(arm.who[b].0), None].into_iter().find_map(|skip| {
+            let wb = arm.who[b].0;
+            if st.reached[wb] && st.has(wb, a) {
+                let (found, own) = nearest(c, &arm, &st, &cur, &off, wb, a, None);
+                if !own && !found.is_empty() {
+                    return Some(found);
+                }
+            }
+            [Some(wb), None].into_iter().find_map(|skip| {
                 let (found, own) = nearest(c, &arm, &st, &cur, &off, z, a, skip);
                 (!own && !found.is_empty()).then_some(found)
             })

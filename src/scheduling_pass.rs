@@ -2493,6 +2493,30 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
             }
         }
     }
+    // `IMNMX[.U64|.S64] P0, P1, Rd, Ra, Rb, Pin0, Pin1` / `UIMNMX[.U64|.S64] UP0, UP1, URd, ...`:
+    // operand 2 is the register destination (`Rd:Rd+1` for 64-bit forms).
+    if matches!(op, "IMNMX" | "UIMNMX") {
+        let is64 = insn.opcode_full.split('.').any(|m| matches!(m, "64" | "U64" | "S64"));
+        match insn.operands.get(2) {
+            Some(Operand::Reg { num, .. }) if *num < 255 => {
+                let k0 = (false, *num as u16);
+                if !out.contains(&k0) { out.push(k0); }
+                if is64 && *num < 254 {
+                    let k1 = (false, *num as u16 + 1);
+                    if !out.contains(&k1) { out.push(k1); }
+                }
+            }
+            Some(Operand::UReg { num, is_zero, .. }) if !*is_zero && *num < 255 => {
+                let k0 = (true, *num as u16);
+                if !out.contains(&k0) { out.push(k0); }
+                if is64 && *num < 254 {
+                    let k1 = (true, *num as u16 + 1);
+                    if !out.contains(&k1) { out.push(k1); }
+                }
+            }
+            _ => {}
+        }
+    }
     // Pred outputs for ISETP, LEA, IADD3, UISETP, UPLOP3, UIADD3, ULEA, VOTE, VOTEU, ULOP3, etc.
     // ISETP: operand 0 = P0 (primary result), operand 1 = PT (secondary)
     // IADD3: operand 1 = carry pred, operand 2 = overflow pred
@@ -2610,8 +2634,13 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     let ldtm_2dest = op == "LDTM"
         && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
         && matches!(insn.operands.get(1), Some(Operand::Reg { .. }));
+    let imnmx_2p_rd = matches!(op, "IMNMX" | "UIMNMX")
+        && matches!(insn.operands.first(), Some(Operand::Pred { .. } | Operand::UPred { .. }))
+        && matches!(insn.operands.get(1), Some(Operand::Pred { .. } | Operand::UPred { .. }))
+        && matches!(insn.operands.get(2), Some(Operand::Reg { .. } | Operand::UReg { .. }));
     let start = if is_store(op) || is_reduction(op) || op == "BAR" { 0 }
         else if let Some(rd) = atom_rd_index(insn) { rd + 1 }
+        else if imnmx_2p_rd { 3 }
         else if shfl_pd_rd || r2ur_pd_urd || ufsetp_2up || ldtm_2dest
             || (insn.opcode_full.contains(".256")
                 && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
@@ -6807,7 +6836,12 @@ fn reallocate_barriers_in(
             continue;
         }
         let late: Vec<u8> = late_operands(idx);
-        if late.is_empty() { continue; }
+        let store_urs: Vec<(bool, u16)> = if sync_on && cfg.is_some() && insn_is_store(&insns[idx], table) {
+            crate::sync_class::store_uniform_operands(&insns[idx])
+        } else {
+            Vec::new()
+        };
+        if late.is_empty() && store_urs.is_empty() { continue; }
         if !insn_can_set_write_bar(&insns[idx], table) { continue; } // rb shares the same field encoding
         let opk: Vec<u16> = late.iter().map(|&r| rk(false, r as u16)).collect();
         // Protect BOTH the within-iteration (fall-through) and the loop-carried
@@ -6825,7 +6859,9 @@ fn reallocate_barriers_in(
                 vec![(idx, e)]
             }
             Some(c) => {
-                let (w, on) = if sm10x_mode_a && insn_is_store(&insns[idx], table) {
+                let (mut w, mut on) = if opk.is_empty() {
+                    (Vec::new(), Vec::new())
+                } else if sm10x_mode_a && insn_is_store(&insns[idx], table) {
                     c.first_overwriters_with_loop_stop(
                         &writes,
                         idx,
@@ -6842,13 +6878,129 @@ fn reallocate_barriers_in(
                 } else {
                     c.first_overwriters_ex(&writes, idx, &opk, &raw_stop[idx], rb_early, skip_immutable_rb)
                 };
+                // CR17-P1 (`A114`): protect store descriptor / uniform base registers
+                // (`STG.E.* desc[URn]`, `STS [R+URn]`) against non-straight-line CFG WAR
+                // overwriters (`< STORE_UNIFORM_OPERAND_HOLD` issue cycles across a loop
+                // back-edge or conditional branch, where straight-line `hold_operands` does
+                // not reach; e.g. `silu_and_mul.so` `STG.E.128 desc[UR8]` -> `R2UR UR8`).
+                if !store_urs.is_empty() {
+                    let opk_ur: Vec<u16> = store_urs.iter().map(|&(_, u)| rk(true, u)).collect();
+                    let (ur_w, ur_on) = c.first_overwriters_ex(&writes, idx, &opk_ur, &raw_stop[idx], None, true);
+                    let hold = crate::sync_class::STORE_UNIFORM_OPERAND_HOLD as u32;
+                    // CR17-P1: use post-`settle_recycle_drains` lower-bound stalls so Pass-1
+                    // recycle-drain `S08` words (`DRAIN_WORDS` / `SHFL`/`MUFU` settled back to
+                    // table stalls) never mask a `< 7 cy` store-UR WAR across a branch!
+                    let mem_tbl = mem_stall_from_table();
+                    let eff_stall = |k: usize| -> u32 {
+                        let mut st = insns[k].ctrl.stall;
+                        if mem_tbl && !insns[k].hand_sched {
+                            if matches!(insns[k].opcode.as_str(), "SHFL" | "MUFU") && st >= 8 {
+                                st = 1;
+                            }
+                            DRAIN_WORDS.with(|d| {
+                                let list = d.borrow();
+                                if !list.is_empty() {
+                                    for (word, ordinal, base, drained) in list.iter() {
+                                        if insns[k].ctrl.stall == *drained
+                                            && same_word(&insns[k], word)
+                                            && insns[..k]
+                                                .iter()
+                                                .filter(|x| same_word(x, word))
+                                                .count()
+                                                == *ordinal
+                                        {
+                                            st = st.min(*base);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        st as u32
+                    };
+                    let mut ur_need_w: Vec<usize> = Vec::new();
+                    for &ow in &ur_w {
+                        if w.contains(&ow) {
+                            continue;
+                        }
+                        let op_ow = insns[ow].opcode.as_str();
+                        let slow = is_long_latency(op_ow)
+                            || insns[ow].ctrl.write_bar != 7
+                            || crate::sync_class::classify(&insns[ow]).is_some();
+                        if slow {
+                            continue;
+                        }
+                        // Straight-line overwriters within `hold_operands`'s window are already
+                        // held at `>= STORE_UNIFORM_OPERAND_HOLD` cycles without a `:R` wait.
+                        let straight_window = ow > idx
+                            && ow - idx <= 12
+                            && (idx..ow).all(|k| {
+                                c.succ[k].len() == 1
+                                    && c.succ[k][0] == k + 1
+                                    && !is_cfg_break_op(insns[k].opcode.as_str())
+                            });
+                        if straight_window {
+                            continue;
+                        }
+                        // Bounded shortest-path check (< 7 issue cycles on an unwaited CFG path).
+                        let mut best_d: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+                        let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>> =
+                            std::collections::BinaryHeap::new();
+                        let d0 = eff_stall(idx);
+                        if d0 < hold {
+                            for &s in &c.succ[idx] {
+                                if best_d.get(&s).is_none_or(|&prev| d0 < prev) {
+                                    best_d.insert(s, d0);
+                                    heap.push(std::cmp::Reverse((d0, s)));
+                                }
+                            }
+                        }
+                        let mut short_path = false;
+                        while let Some(std::cmp::Reverse((d, u))) = heap.pop() {
+                            if d > best_d[&u] || d >= hold {
+                                continue;
+                            }
+                            if u == ow {
+                                short_path = true;
+                                break;
+                            }
+                            if w.contains(&u) && !guarded[u] {
+                                continue;
+                            }
+                            let d2 = d + eff_stall(u);
+                            if d2 < hold {
+                                for &s in &c.succ[u] {
+                                    if best_d.get(&s).is_none_or(|&prev| d2 < prev) {
+                                        best_d.insert(s, d2);
+                                        heap.push(std::cmp::Reverse((d2, s)));
+                                    }
+                                }
+                            }
+                        }
+                        if short_path {
+                            ur_need_w.push(ow);
+                        }
+                    }
+                    if !ur_need_w.is_empty() {
+                        for ow in ur_need_w {
+                            if !w.contains(&ow) {
+                                w.push(ow);
+                            }
+                        }
+                        w.sort_unstable();
+                        on.extend(ur_on);
+                        on.sort_unstable();
+                        on.dedup();
+                    }
+                }
                 waiters = w;
                 crate::cfg_flow::runs(&on)
             }
             None => {
-                for (ow, _w) in war_overwriter(&writes, &flow, idx, &opk, &raw_stop[idx], rb_early, ltop[idx], lback[idx], &edges, n, skip_immutable_rb) {
-                    if !waiters.contains(&ow) {
-                        waiters.push(ow);
+                if !opk.is_empty() {
+                    for (ow, _w) in war_overwriter(&writes, &flow, idx, &opk, &raw_stop[idx], rb_early, ltop[idx], lback[idx], &edges, n, skip_immutable_rb) {
+                        if !waiters.contains(&ow) {
+                            waiters.push(ow);
+                        }
                     }
                 }
                 Vec::new()
@@ -7479,7 +7631,14 @@ fn reallocate_barriers_in(
             let mut late_u = late_operands(s_u);
             late_u.sort_unstable();
             late_u.dedup();
-            let late_keys_u: Vec<u16> = late_u.iter().map(|&r| rk(false, r as u16)).collect();
+            let mut late_keys_u: Vec<u16> = late_u.iter().map(|&r| rk(false, r as u16)).collect();
+            let urs_u = crate::sync_class::store_uniform_operands(&insns[s_u]);
+            for &(_, u_reg) in &urs_u {
+                let k = rk(true, u_reg);
+                if !late_keys_u.contains(&k) {
+                    late_keys_u.push(k);
+                }
+            }
             let cover_v = uncovered_sts
                 .iter()
                 .copied()
@@ -7513,7 +7672,9 @@ fn reallocate_barriers_in(
                     let mut addr_v = store_addr_gprs(&insns[s_v]);
                     addr_v.sort_unstable();
                     addr_v.dedup();
-                    if addr_v != addr_u {
+                    if addr_v != addr_u
+                        || crate::sync_class::store_uniform_operands(&insns[s_v]) != urs_u
+                    {
                         return false;
                     }
                     !uses[u].waiters.iter().any(|&w| w > s_u && w <= s_v)

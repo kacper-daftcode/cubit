@@ -1846,6 +1846,14 @@ fn schedule_directive_kernel_post(
         }
     }
 
+    if sk.sync_classes && !sk.fully_frozen {
+        for ins in sk.insns.iter_mut().filter(|x| !x.hand_sched) {
+            if !(1..=2).contains(&ins.ctrl.stall) || !ins.ctrl.yield_flag {
+                crate::sync_class::drop_reuse(ins);
+            }
+        }
+    }
+
     Ok(())
 }
 

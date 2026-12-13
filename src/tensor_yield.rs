@@ -279,13 +279,9 @@ fn is_hmma_alu_word(w: &Instruction) -> bool {
     !has_reuse
 }
 
-/// Drop `.reuse` flags on every register operand of `w` (SM120 OPEX forbids `.reuse` with `Y=0`).
+/// Drop `.reuse` flags (and covert `!rsd[122..=124]` reuse residue bits) on `w` (SM120 OPEX forbids `.reuse` with `Y=0`).
 fn clear_reuse(w: &mut Instruction) {
-    for op in &mut w.operands {
-        if let Operand::Reg { reuse, .. } | Operand::UReg { reuse, .. } = op {
-            *reuse = false;
-        }
-    }
+    crate::sync_class::drop_reuse(w);
 }
 
 /// `CUBIT_TENSOR_YIELD=hmma` on a finished schedule: set `Y=1` on warp tensor instructions

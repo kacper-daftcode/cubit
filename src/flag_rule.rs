@@ -512,18 +512,10 @@ pub fn evaluate_with_options(
     out
 }
 
-/// Drop `.reuse` flags on every register operand of `insn`; returns `true` if at least one mark was dropped.
+/// Drop `.reuse` flags (and covert `!rsd[122..=124]` reuse residue bits) on `insn`;
+/// returns `true` if at least one mark or residue bit was dropped.
 fn drop_reuse(insn: &mut Instruction) -> bool {
-    let mut dropped = false;
-    for op in &mut insn.operands {
-        if let Operand::Reg { reuse, .. } | Operand::UReg { reuse, .. } = op {
-            if *reuse {
-                *reuse = false;
-                dropped = true;
-            }
-        }
-    }
-    dropped
+    crate::sync_class::drop_reuse(insn)
 }
 
 /// Apply the flag rule in place to every non-frozen (`!hand_sched`) instruction in `insns`.

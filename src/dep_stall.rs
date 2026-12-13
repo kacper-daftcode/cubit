@@ -1119,7 +1119,7 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
         .any(|m| matches!(m, "64" | "S64" | "U64" | "F64"));
     let is_wide_64_op = matches!(
         op,
-        "IADD" | "MOV" | "UMOV" | "SEL" | "USEL" | "UIADD3" | "I2F" | "ISETP" | "UISETP" | "UIMNMX"
+        "IADD" | "MOV" | "UMOV" | "SEL" | "USEL" | "UIADD3" | "I2F" | "ISETP" | "UISETP" | "IMNMX" | "UIMNMX"
     ) && has_64_mod;
     let is_wide_addend_op = cons.modifiers.iter().any(|m| m == ".WIDE");
     let wide_addend_pos: Option<usize> = if is_wide_addend_op {
@@ -2341,6 +2341,9 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
         let mem_like = sp::is_long_latency(op) || sp::is_store(op) || sp::is_warp_mma(op) || sp::is_control_flow(op) || op == "BAR";
         if ins.ctrl.stall >= 12 || (binding[i] && ins.ctrl.stall >= 3 && !mem_like) {
             ins.ctrl.yield_flag = false;
+            if !crate::sync_class::enabled() {
+                crate::sync_class::drop_reuse(ins);
+            }
         }
     }
     // CUBIT_SYNC_CLASSES: a requirement between two hand-scheduled instructions that nothing
