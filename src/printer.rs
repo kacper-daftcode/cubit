@@ -46,7 +46,7 @@ pub(crate) fn guard_is_uniform_family(key: &str) -> bool {
 /// here: vendor never prints UR.reuse at all (BUG-226d pop-census), the
 /// table-taught explicit UR reuse field pins its own authored spelling
 /// (tests/bug144 t144_4) and has zero corpus exposure either direction.
-fn reuse_print_visible(raw: u128) -> bool {
+pub(crate) fn reuse_print_visible(raw: u128) -> bool {
     (raw >> 109) & 1 != 0
 }
 
@@ -1121,7 +1121,7 @@ fn mod_priority(m: &str) -> u8 {
     }
 }
 
-fn format_opcode(base: &str, mod_group: &str, key: &str) -> String {
+pub(crate) fn format_opcode(base: &str, mod_group: &str, key: &str) -> String {
     if mod_group.is_empty() {
         return base.to_string();
     }
@@ -2266,7 +2266,7 @@ fn is_hfma_ins(ins_key: &str) -> bool {
 }
 
 /// Floating-point instructions where neg modifier on src registers is meaningful.
-fn is_fp_ins(ins_key: &str) -> bool {
+pub(crate) fn is_fp_ins(ins_key: &str) -> bool {
     let op = ins_key.split('_').next().unwrap_or("");
     matches!(
         op,
@@ -2296,7 +2296,7 @@ fn is_fp_ins(ins_key: &str) -> bool {
 /// Standard register bit positions by token index (most instructions).
 /// For P-prefix InsKeys (first operand is a predicate), register tokens start at tok=2
 /// but map to the SAME physical bit positions as tok=1,2,3,4 in non-prefix instructions.
-fn reg_bits_for_tok(tok: i32, ins_key: &str) -> (u32, u32) {
+pub(crate) fn reg_bits_for_tok(tok: i32, ins_key: &str) -> (u32, u32) {
     // Detect P-prefix: if first operand type is P or UP, registers shift
     let (_, op_types) = parse_ins_key(ins_key);
     let p_prefix = op_types
@@ -2315,7 +2315,7 @@ fn reg_bits_for_tok(tok: i32, ins_key: &str) -> (u32, u32) {
 }
 
 /// Neg bit positions for Ra/Rb/Rc (used when field is baked into and_base).
-fn neg_bit_for_tok(tok: i32, _ins_key: &str) -> Option<u32> {
+pub(crate) fn neg_bit_for_tok(tok: i32, _ins_key: &str) -> Option<u32> {
     match tok {
         2 => Some(72),
         3 => Some(73),
@@ -4745,6 +4745,15 @@ static SYSREG_NAMES: &[(u32, &str)] = &[
     (0xff, "SRZ"),
 ];
 
+pub(crate) fn sysreg_name_from_id(id: u32) -> String {
+    for (code, name) in SYSREG_NAMES {
+        if *code == id {
+            return (*name).to_string();
+        }
+    }
+    format!("SR{id}")
+}
+
 fn format_sysreg(fields: &[&DecodedField], raw: u128) -> String {
     // Most reliable: read bits [79:72] of the raw instruction directly.
     // For S2R and S2UR, the full sysreg ID is always encoded in this byte.
@@ -4796,7 +4805,7 @@ fn format_barrier(fields: &[&DecodedField]) -> String {
 
 // ── float formatting ──────────────────────────────────────────────────────────
 
-fn half_to_f32_bits(hf: u16) -> u32 {
+pub(crate) fn half_to_f32_bits(hf: u16) -> u32 {
     let sign = (hf >> 15) as u32;
     let exp = ((hf >> 10) & 0x1f) as u32;
     let mant = (hf & 0x3ff) as u32;

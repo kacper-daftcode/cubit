@@ -11,7 +11,44 @@ use crate::ir::{Instruction, Operand};
 use crate::scheduling;
 use crate::table::{Extraction, Field, IsaTable, QADD4_RA_SELECTORS, QADD4_RC_SELECTORS, QMUL4_SELECTORS};
 use anyhow::{Context, Result};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
+
+#[inline]
+fn debug_lookup_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CUBIT_DEBUG_LOOKUP").is_some())
+}
+
+#[inline]
+fn debug_encode_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CUBIT_DEBUG_ENCODE").is_some())
+}
+
+#[inline]
+fn debug_encdbg_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CUBIT_ENCDBG").is_some())
+}
+
+/// Zero-allocation equivalent of `GUARD_PREFIX_RE.replace(t, "")` (`^@!?\w+\s+`).
+#[inline]
+fn strip_guard_prefix(t: &str) -> &str {
+    if let Some(rest) = t.strip_prefix('@') {
+        let rest = rest.strip_prefix('!').unwrap_or(rest);
+        let word_end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if word_end > 0 {
+            let after_word = &rest[word_end..];
+            let trimmed = after_word.trim_start();
+            if trimmed.len() < after_word.len() {
+                return trimmed;
+            }
+        }
+    }
+    t
+}
 
 // These raw-text scrapers are called repeatedly for each instruction and
 // operand suffix. Compile the fixed patterns once; every match and every
@@ -180,13 +217,27 @@ fn sysreg_id(name: &str) -> Option<u64> {
 /// E.g. "HMMA.16816.F32 R16, R8, R12, RZ" → "HMMA.16816.F32_R_R_R_R"
 fn full_key(insn: &Instruction) -> String {
     // Strip ?N opaque modifier parts from the opcode (e.g. "ISETP.EQ.AND.?6.?0" → "ISETP.EQ.AND")
-    let clean_opcode: String = insn
-        .opcode_full
-        .split('.')
-        .filter(|p| !p.is_empty() && !p.starts_with('?'))
-        .collect::<Vec<_>>()
-        .join(".");
-    let mut key = clean_opcode;
+    let mut key = String::with_capacity(insn.opcode_full.len() + insn.operands.len() * 4);
+    if !insn.opcode_full.contains('?')
+        && !insn.opcode_full.contains("..")
+        && !insn.opcode_full.starts_with('.')
+        && !insn.opcode_full.ends_with('.')
+    {
+        key.push_str(&insn.opcode_full);
+    } else {
+        let mut first = true;
+        for p in insn
+            .opcode_full
+            .split('.')
+            .filter(|p| !p.is_empty() && !p.starts_with('?'))
+        {
+            if !first {
+                key.push('.');
+            }
+            key.push_str(p);
+            first = false;
+        }
+    }
     for op in &insn.operands {
         key.push('_');
         key.push_str(crate::parser::operand_type_label_pub(op));
@@ -312,6 +363,18 @@ fn zero_payload_junk(
     // Branch targets (and other fixup-owned payloads) are encoded by
     // apply_branch_encoding; and_base bits there are placeholders by design.
     if BRANCH_OPS.iter().any(|&o| insn.opcode == o) {
+        return None;
+    }
+    // Fast path: check FIRST whether any operand carries an uncovered default
+    // payload (`Imm32(0) | Imm64(0) | UReg { is_zero: true, .. }`) before
+    // allocating a HashMap or scanning sibling mod_groups.
+    let has_uncovered_default = insn.operands.iter().enumerate().any(|(oi, op)| {
+        matches!(
+            op,
+            Operand::Imm32(0) | Operand::Imm64(0) | Operand::UReg { is_zero: true, .. }
+        ) && !entry.fields.iter().any(|f| f.token_idx == (oi + 1) as i32)
+    });
+    if !has_uncovered_default {
         return None;
     }
     let ike = table.entries.get(key)?;
@@ -702,37 +765,64 @@ fn entry_matches_operands(
 /// the parser produced a truncated/garbage index. Scan raw_text (the IR alone
 /// cannot tell `PT` from literal `P7`) and refuse with a clear message.
 fn check_pred_literal_errata(insn: &Instruction) -> Result<()> {
-    use std::sync::LazyLock;
-    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        // Candidate: optional guard-marker/'!', optional U, 'P', digits.
-        // (Delimiter checks are done in code — the regex crate has no
-        // lookahead.) Labels like `P8_loop` and opcodes like `R2P` are
-        // rejected by the boundary tests below.
-        regex::Regex::new(r"!?(?:UP|P)[0-9]+").unwrap()
-    });
+    // Exact zero-allocation byte scan equivalent to `r"!?(?:UP|P)[0-9]+"` with
+    // left boundary (start / whitespace / ',' / '@' / '!') and right boundary
+    // (end / non-[A-Za-z0-9_]). Labels like `P8_loop` and opcodes like `R2P`
+    // are rejected by the boundary tests below.
     let bytes = insn.raw_text.as_bytes();
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    for m in RE.find_iter(&insn.raw_text) {
-        // Left boundary: start / whitespace / ',' / '@' / '!'. Right boundary:
-        // whitespace / ',' / ';' / ']' / ')' / '+' / end.
-        let left_ok =
-            m.start() == 0 || matches!(bytes[m.start() - 1], b' ' | b'\t' | b',' | b'@' | b'!');
-        let right_ok = m.end() == insn.raw_text.len() || !is_ident(bytes[m.end()]);
-        if !left_ok || !right_ok {
-            continue;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'P' {
+            let digits_start = i + 1;
+            let mut end = digits_start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > digits_start {
+                let right_ok = end == bytes.len() || !is_ident(bytes[end]);
+                if right_ok {
+                    let tok_start = if i >= 1 && bytes[i - 1] == b'U' {
+                        i - 1
+                    } else {
+                        i
+                    };
+                    let m_start = if tok_start >= 1 && bytes[tok_start - 1] == b'!' {
+                        tok_start - 1
+                    } else {
+                        tok_start
+                    };
+                    let left_ok = m_start == 0
+                        || matches!(bytes[m_start - 1], b' ' | b'\t' | b',' | b'@' | b'!');
+                    if left_ok {
+                        let mut n: u32 = 0;
+                        let mut overflow = false;
+                        for &d in &bytes[digits_start..end] {
+                            match n
+                                .checked_mul(10)
+                                .and_then(|x| x.checked_add((d - b'0') as u32))
+                            {
+                                Some(v) => n = v,
+                                None => {
+                                    overflow = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !overflow && n >= 7 {
+                            let tok = &insn.raw_text[tok_start..end];
+                            anyhow::bail!(
+                                "invalid predicate literal `{tok}` in {:?}: predicate space is P0..P6                  plus PT (always-true). Predicate index 7 *is* PT — writing `{tok}` used                  to alias to PT silently, firing on ALL lanes (BUG-004). Use PT (or a real                  predicate P0..P6).",
+                                insn.raw_text.trim()
+                            );
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
         }
-        let digits_start = insn.raw_text[m.start()..]
-            .find(|c: char| c.is_ascii_digit())
-            .map(|i| i + m.start())
-            .unwrap_or(m.end());
-        let n: u32 = insn.raw_text[digits_start..m.end()].parse().unwrap_or(0);
-        if n >= 7 {
-            let tok = insn.raw_text[m.start()..m.end()].trim_start_matches('!');
-            anyhow::bail!(
-                "invalid predicate literal `{tok}` in {:?}: predicate space is P0..P6                  plus PT (always-true). Predicate index 7 *is* PT — writing `{tok}` used                  to alias to PT silently, firing on ALL lanes (BUG-004). Use PT (or a real                  predicate P0..P6).",
-                insn.raw_text.trim()
-            );
-        }
+        i += 1;
     }
     // IR-level belt: operand/guard predicate indices >= 8 can also arrive via
     // programmatic IR construction (no raw_text token to catch them).
@@ -936,7 +1026,7 @@ fn verify_mod_group_retained(
     requested_mg: &str,
     selected_mg: &str,
 ) -> Result<()> {
-    let idx = table.decode_index();
+    let idx = table.decode_index_ref();
     let decoded = idx.decode(out, insn.addr, table).with_context(|| {
         format!(
             "encoded word does not decode back under this table              (requested mod-group {requested_mg:?} fell back to row              {selected_mg:?}; insn: {})",
@@ -2384,15 +2474,14 @@ fn raw_op_tokens(raw: &str) -> Vec<String> {
         t
     };
     let t = t.trim().trim_end_matches(';').trim();
-    let t = GUARD_PREFIX_RE.replace(t, "");
-    let parts: Vec<&str> = t.splitn(2, char::is_whitespace).collect();
-    if parts.len() < 2 {
+    let t = strip_guard_prefix(t);
+    let Some((_, ops_slice)) = t.split_once(char::is_whitespace) else {
         return Vec::new();
-    }
+    };
     let mut tokens = Vec::new();
     let mut depth = 0;
     let mut cur = String::new();
-    for ch in parts[1].chars() {
+    for ch in ops_slice.chars() {
         match ch {
             '[' | '(' => {
                 depth += 1;
@@ -2469,7 +2558,9 @@ fn check_fp32x2_suffixes(
     entry: &crate::table::ModGroupEntry,
     ef_flags: u32,
 ) -> Result<()> {
-    if !crate::table::is_sm103a_encoding_family(ef_flags) {
+    if !matches!(insn.opcode.as_str(), "FADD2" | "FMUL2" | "FFMA2")
+        || !crate::table::is_sm103a_encoding_family(ef_flags)
+    {
         return Ok(());
     }
     let base = entry.and_base;
@@ -2577,6 +2668,20 @@ fn check_fp32x2_suffixes(
 fn check_operand_suffixes(insn: &Instruction, entry: &crate::table::ModGroupEntry, b300: bool) -> Result<()> {
     if matches!(fit_lint_mode(), FitLintMode::Allow) {
         return Ok(());
+    }
+    // Fast path: if the operand slice after the mnemonic contains no '.',
+    // no bare-register operand can carry any suffix segment.
+    {
+        let t = insn.raw_text.trim();
+        let t = if let Some(pos) = t.find('&') { &t[..pos] } else { t };
+        let t = t.trim().trim_end_matches(';').trim();
+        let t = strip_guard_prefix(t);
+        let Some((_, ops_slice)) = t.split_once(char::is_whitespace) else {
+            return Ok(());
+        };
+        if !ops_slice.contains('.') {
+            return Ok(());
+        }
     }
     // (b) family vendor-default / row-carried notations without fields
     let hsetp_default = insn.key.starts_with("HSETP");
@@ -2887,10 +2992,11 @@ fn encode_instruction_inner(
             anyhow::bail!("RPCMOV requires one general register and the explicit Rpc.LO operand");
         }
     }
+    let errata_enabled = std::env::var_os("CUBIT_DISABLE_ERRATA").is_none();
     // Fail-closed operand errata (parser-level admission can't error here: the
     // .sass file reader silently drops lines whose parse fails — so the encoder
     // is the last place that can refuse a bad instruction noisily).
-    if std::env::var_os("CUBIT_DISABLE_ERRATA").is_none() {
+    if errata_enabled {
         check_pred_literal_errata(insn)?;
         check_mma_reg_alignment(insn)?;
         check_uplop3_lut_lattice(insn)?;
@@ -2903,7 +3009,28 @@ fn encode_instruction_inner(
         check_wide_mem_reg_align_sm103(insn, table)?;
         check_imad_wide_odd_pair(insn, table)?;
     }
-    let mod_group = crate::table::extract_mod_group(&insn.raw_text);
+    let mod_group = {
+        let t = insn.raw_text.trim();
+        let t = if let Some(pos) = t.find('&') { &t[..pos] } else { t };
+        let t = t.trim().trim_end_matches(';').trim();
+        let t = if t.starts_with('@') {
+            t.split_whitespace()
+                .nth(1)
+                .map(|rest| {
+                    let idx = t.find(rest).unwrap_or(0);
+                    &t[idx..]
+                })
+                .unwrap_or(t)
+        } else {
+            t
+        };
+        let mnemonic = t.split_whitespace().next().unwrap_or("");
+        if !mnemonic.contains('.') {
+            String::new()
+        } else {
+            crate::table::extract_mod_group(&insn.raw_text)
+        }
+    };
 
     // BUG-191: authored `REDUX.ADD.U32` IS the vendor `REDUX.SUM` word.
     // Triple evidence (results/cubitfix/191.md): ptxas lowers
@@ -2979,20 +3106,6 @@ fn encode_instruction_inner(
     // continues — a wrong-signature entry (e.g. register-form fields under an
     // immediate-form key from a bad harvest) must never silently encode garbage.
     let fk = full_key(insn);
-    // BUG-460 (encoder width-select): an address spelled `[Rn.64+URm(+off)]`
-    // asks for the 64-bit ARURI form (BUG-454 donor rows `..._ARURI64_R`;
-    // vendor law b90: `.64` iff b90=1, arb454 x4 AGREE). operand_type_label
-    // is suffix-blind, so the primary derivation below types the same operand
-    // `_ARURI_R` — pre-fix every `.64` text minted the U32-shape word (b90=0)
-    // with a silent .64 -> .U32 render drift on roundtrip (triage460: 20/20
-    // x4 legs), and `[RZ.64+URx]` slid past the BUG-452 claim_forbid refuse
-    // (it sits on the ARURI64 rows — this is the guard's full encode-side
-    // reach the 452 arm deferred to this fix). ARURI64-shaped candidates go
-    // at HIGHEST priority; the plain `_ARURI` chain below stays as the
-    // fallback for legs/ops without ARURI64 rows. The fit itself stays
-    // fail-closed (entry_matches_operands); the 454-era desc+PT flattening
-    // is untouched (suffix-None operand).
-    let mut candidates: Vec<(String, String)> = Vec::new();
     // BUG-461 (mint-side policy, kontynuacja BUG-452): adres '.64' ARURI
     // (wiersze ARURI64) z baza R255/RZ dekoduje sie vendorem jako
     // zdegradowany glif '[???255.64+UR..]' (triage461: nvdisasm 13.3.73
@@ -3014,319 +3127,290 @@ fn encode_instruction_inner(
             insn.raw_text
         );
     }
-    // 2026-11-07 (session G, batch 14, tools/probes/re_sm120_redg.py): the `.64` uniform-indexed address names the
-    // `_ARURI64` row family; when that key exists for the mnemonic but has no row for the text's modifier group
-    // (`REDG.ADD.EL.STRONG.GPU [R2.64+UR4], R6` -- the `.64` base without `.E` is the vendor's `REDG.???0` glyph
-    // plane; the measured `REDG_ARURI64_R` carries the `.E` groups only), the plain `_ARURI` chain below must not
-    // mint the U32 word for a `.64` text. Remembered here, checked once the winning candidate is known.
-    let mut aruri64_key_present: Option<String> = None;
-    if insn.operands.iter().any(|op| {
-        matches!(op,
-        Operand::Addr { base_reg: Some(_), ur_reg: Some(_),
-                        base_reg_suffix: Some(sfx), .. } if sfx == "64")
-    }) {
-        let sig64: String = insn
-            .operands
-            .iter()
-            .map(|op| match op {
-                Operand::Addr {
-                    base_reg: Some(_),
-                    ur_reg: Some(_),
-                    base_reg_suffix: Some(sfx),
-                    ..
-                } if sfx == "64" => "_ARURI64".to_string(),
-                _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
-            })
-            .collect();
-        let clean_opcode: String = insn
-            .opcode_full
-            .split('.')
-            .filter(|p| !p.is_empty() && !p.starts_with('?'))
-            .collect::<Vec<_>>()
-            .join(".");
-        candidates.push((format!("{clean_opcode}{sig64}"), mod_group.clone()));
-        candidates.push((format!("{}{sig64}", insn.opcode), mod_group.clone()));
-        candidates.push((format!("{clean_opcode}{sig64}"), String::new()));
-        candidates.push((format!("{}{sig64}", insn.opcode), String::new()));
-        let plain64 = format!("{}{sig64}", clean_opcode.split('.').next().unwrap_or(""));
-        if table.entries.contains_key(&plain64) {
-            aruri64_key_present = Some(plain64);
-        }
-    }
-    candidates.extend([
-        (fk.clone(), mod_group.clone()),
-        (insn.key.clone(), mod_group.clone()),
-        (fk.clone(), String::new()),
-        // base key without mods: the harvest keeps some modified forms under the base
-        // key with the "" group (e.g. IMAD.U32 with a UR source = the MOV idiom; ktest sass
-        // 2026-08-05: (IMAD_R_R_R_UR, "U32") REJ by kind, (fk,"") absent).
-        (insn.key.clone(), String::new()),
-        (format!("{fk}_?"), String::new()),
-    ]);
-    // UBLKCP: the two address-space letters are an ORDERED pair -- destination, then source
-    // (`UBLKCP.S.G` = the bulk load global -> shared, `UBLKCP.G.S` = the bulk store shared ->
-    // global; direction code [74:73] = 0 .G.G, 1 .S.G, 2 .G.S, 3 .S.S -- nvdisasm 13.1, 2026-11-08,
-    // tools/probes/re_sm120_ublkcp_dir.py). A mod-group name is the sorted modifier set, so the
-    // plain key's `G,S` group (the load) would also answer a `.G.S` text: a silent wrong-direction
-    // encode (nvcc's `cp.async.bulk.global.shared::cta` store minted as the load). The store and
-    // the shared -> shared form live on dotted keys (`UBLKCP.G.S_...`, `UBLKCP.S.S_...`, like
-    // `F2F.BF16.F32_R_R` next to `F2F.F32.F64_R_R`): for those spellings only the dotted keys may
-    // serve, and a table without the row refuses the text instead of minting the other direction.
-    if insn.opcode == "UBLKCP" {
-        let spaces: Vec<&str> = insn
-            .modifiers
-            .iter()
-            .map(|m| m.trim_start_matches('.'))
-            .filter(|m| *m == "G" || *m == "S")
-            .collect();
-        if spaces == ["G", "S"] || spaces == ["S", "S"] {
-            let dotted = format!("UBLKCP.{}.{}", spaces[0], spaces[1]);
-            candidates.retain(|(k, _)| k.starts_with(&dotted));
-            if !candidates.iter().any(|(k, g)| table.entries.get(k).is_some_and(|e| e.mod_groups.contains_key(g))) {
-                anyhow::bail!(
-                    "encode error at {}: {dotted} (the bulk copy {}) has no measured row in this table; the \
-                     sorted modifier group would select the UBLKCP.S.G word (the load) -- refused",
-                    insn.raw_text.trim(),
-                    if spaces[0] == "G" { "shared -> global, the TMA bulk store" } else { "shared -> shared" }
-                );
-            }
-        }
-    }
-    // cuobjdump prints SM120 LDGSTS.128 as `LDGSTS.E.128`, while the harvested
-    // table records the same encoding under the more explicit cache-policy group.
-    if insn.opcode == "LDGSTS" && mod_group == "128,E" {
-        candidates.push((insn.key.clone(), "128,BYPASS,E,LTC128B".to_string()));
-    }
-    // BUG-028: trailing immediates with DEFAULT (zero) payload are invisible to
-    // nvdisasm renders and carry no table field, so the harvested sig space
-    // only knows the short form (QMMA.SP.16864.***_R_R_R_R_R_II). For text
-    // that spells the zero tail out (`..., 0x0, 0x0`), try collapsed-sig
-    // candidates after the exact forms. entry_matches_operands still
-    // fail-closes on a nonzero trailing immediate.
-    let n_drop = insn
-        .operands
-        .iter()
-        .rev()
-        .take_while(|o| matches!(o, Operand::Imm32(0) | Operand::Imm64(0)))
-        .count();
-    if n_drop > 0 && n_drop < insn.operands.len() {
-        let clean_opcode: String = insn
-            .opcode_full
-            .split('.')
-            .filter(|part| !part.is_empty() && !part.starts_with('?'))
-            .collect::<Vec<_>>()
-            .join(".");
-        // Try every collapse level (drop 1, 2, ...): text like `..., 0x0, 0x0`
-        // must first try the harvested single-imm sig before shorter forms.
-        for d in 1..=n_drop {
-            let sig: String = insn.operands[..insn.operands.len() - d]
-                .iter()
-                .map(|op| format!("_{}", crate::parser::operand_type_label_pub(op)))
-                .collect();
-            let fk_c = format!("{clean_opcode}{sig}");
-            let k_c = format!("{}{}", insn.opcode, sig);
-            candidates.push((fk_c.clone(), mod_group.clone()));
-            candidates.push((k_c.clone(), mod_group.clone()));
-            candidates.push((fk_c, String::new()));
-            candidates.push((k_c, String::new()));
-        }
-    }
-    // BUG-179: an address spelled `[R+URZ+imm]` types as ARURI, but rows
-    // whose uniform window is a BAKED URZ sink carry no UR field and live
-    // under the ARI keys (sm103a ATOMS_R_ARI::"32,INC,POPC": 478/478 corpus
-    // anchors `ATOMS.POPC.INC.32 RZ, [R0+URZ+0x3c]`). Derive ARI-shaped
-    // candidates as a last resort; entry_matches_operands validates the sink
-    // structurally per winning entry (urz_sink_baked) and stays fail-closed
-    // for real-UR payloads.
-    if insn.operands.iter().any(|op| {
+
+    let has_aruri64 = insn.operands.iter().any(|op| {
         matches!(
             op,
             Operand::Addr {
-                ur_reg: Some(255),
-                ..
-            }
-        )
-    }) {
-        let ari_sig: String = insn
-            .operands
-            .iter()
-            .map(|op| match op {
-                Operand::Addr {
-                    ur_reg: Some(255), ..
-                } => "_ARI".to_string(),
-                _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
-            })
-            .collect();
-        let clean_opcode: String = insn
-            .opcode_full
-            .split('.')
-            .filter(|p| !p.is_empty() && !p.starts_with('?'))
-            .collect::<Vec<_>>()
-            .join(".");
-        let fk_ari = format!("{clean_opcode}{ari_sig}");
-        let k_ari = format!("{}{}", insn.opcode, ari_sig);
-        candidates.push((fk_ari, mod_group.clone()));
-        candidates.push((k_ari, mod_group.clone()));
-    }
-    // BUG-398: `c[b][UR+off]` types as cAURI post-398 (parser), but the
-    // legacy legs (sm100a/103a/120) carry the UR index under the _cAI key
-    // (sub_ur1 field, BUG-151 family) and have no _cAURI row; sm121a has
-    // the dedicated LDCU_UR_cAURI row instead. Append cAI-shaped fallback
-    // candidates so text mints encode on every leg; entry_matches_operands
-    // keeps the fit fail-closed (SubUR only accepts ConstMem, Cm16/17Off
-    // likewise).
-    if insn.operands.iter().any(|op| {
-        matches!(
-            op,
-            Operand::ConstMem {
+                base_reg: Some(_),
                 ur_reg: Some(_),
-                base_reg: None,
+                base_reg_suffix: Some(sfx),
                 ..
-            }
+            } if sfx == "64"
         )
-    }) {
-        let cai_sig: String = insn
+    });
+
+    // Zero-allocation fast path: when neither ARURI64 nor UBLKCP precedes
+    // `(fk, mod_group)` in the candidate chain, try `(fk, mod_group)` directly
+    // before allocating `candidates: Vec<(String, String)>`.
+    let mut aruri64_key_present: Option<String> = None;
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    let mut entry = Option::<&crate::table::ModGroupEntry>::None;
+    let mut selected_mg: &str = "";
+    let mut selected_key: &str = "";
+
+    if !has_aruri64 && insn.opcode != "UBLKCP" {
+        if let Some(e) = table.get(fk.as_str(), mod_group.as_str()) {
+            if entry_matches_operands(insn, e).is_ok()
+                && check_fp32x2_suffixes(insn, e, table.ef_flags).is_ok()
+                && zero_payload_junk(insn, fk.as_str(), e, table).is_none()
+            {
+                entry = Some(e);
+                selected_mg = mod_group.as_str();
+                selected_key = fk.as_str();
+            }
+        }
+    }
+
+    if entry.is_none() {
+        // BUG-460 (encoder width-select): ARURI64-shaped candidates go at HIGHEST priority.
+        if has_aruri64 {
+            let sig64: String = insn
+                .operands
+                .iter()
+                .map(|op| match op {
+                    Operand::Addr {
+                        base_reg: Some(_),
+                        ur_reg: Some(_),
+                        base_reg_suffix: Some(sfx),
+                        ..
+                    } if sfx == "64" => "_ARURI64".to_string(),
+                    _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
+                })
+                .collect();
+            let clean_opcode: String = insn
+                .opcode_full
+                .split('.')
+                .filter(|p| !p.is_empty() && !p.starts_with('?'))
+                .collect::<Vec<_>>()
+                .join(".");
+            candidates.push((format!("{clean_opcode}{sig64}"), mod_group.clone()));
+            candidates.push((format!("{}{sig64}", insn.opcode), mod_group.clone()));
+            candidates.push((format!("{clean_opcode}{sig64}"), String::new()));
+            candidates.push((format!("{}{sig64}", insn.opcode), String::new()));
+            let plain64 = format!("{}{sig64}", clean_opcode.split('.').next().unwrap_or(""));
+            if table.entries.contains_key(&plain64) {
+                aruri64_key_present = Some(plain64);
+            }
+        }
+        candidates.extend([
+            (fk.clone(), mod_group.clone()),
+            (insn.key.clone(), mod_group.clone()),
+            (fk.clone(), String::new()),
+            // base key without mods: the harvest keeps some modified forms under the base
+            // key with the "" group (e.g. IMAD.U32 with a UR source = the MOV idiom; ktest sass
+            // 2026-08-05: (IMAD_R_R_R_UR, "U32") REJ by kind, (fk,"") absent).
+            (insn.key.clone(), String::new()),
+            (format!("{fk}_?"), String::new()),
+        ]);
+        // UBLKCP: the two address-space letters are an ORDERED pair -- destination, then source.
+        if insn.opcode == "UBLKCP" {
+            let spaces: Vec<&str> = insn
+                .modifiers
+                .iter()
+                .map(|m| m.trim_start_matches('.'))
+                .filter(|m| *m == "G" || *m == "S")
+                .collect();
+            if spaces == ["G", "S"] || spaces == ["S", "S"] {
+                let dotted = format!("UBLKCP.{}.{}", spaces[0], spaces[1]);
+                candidates.retain(|(k, _)| k.starts_with(&dotted));
+                if !candidates.iter().any(|(k, g)| table.entries.get(k).is_some_and(|e| e.mod_groups.contains_key(g))) {
+                    anyhow::bail!(
+                        "encode error at {}: {dotted} (the bulk copy {}) has no measured row in this table; the \
+                         sorted modifier group would select the UBLKCP.S.G word (the load) -- refused",
+                        insn.raw_text.trim(),
+                        if spaces[0] == "G" { "shared -> global, the TMA bulk store" } else { "shared -> shared" }
+                    );
+                }
+            }
+        }
+        // cuobjdump prints SM120 LDGSTS.128 as `LDGSTS.E.128`, while the harvested
+        // table records the same encoding under the more explicit cache-policy group.
+        if insn.opcode == "LDGSTS" && mod_group == "128,E" {
+            candidates.push((insn.key.clone(), "128,BYPASS,E,LTC128B".to_string()));
+        }
+        // BUG-028: trailing immediates with DEFAULT (zero) payload.
+        let n_drop = insn
             .operands
             .iter()
-            .map(|op| match op {
+            .rev()
+            .take_while(|o| matches!(o, Operand::Imm32(0) | Operand::Imm64(0)))
+            .count();
+        if n_drop > 0 && n_drop < insn.operands.len() {
+            let clean_opcode: String = insn
+                .opcode_full
+                .split('.')
+                .filter(|part| !part.is_empty() && !part.starts_with('?'))
+                .collect::<Vec<_>>()
+                .join(".");
+            for d in 1..=n_drop {
+                let sig: String = insn.operands[..insn.operands.len() - d]
+                    .iter()
+                    .map(|op| format!("_{}", crate::parser::operand_type_label_pub(op)))
+                    .collect();
+                let fk_c = format!("{clean_opcode}{sig}");
+                let k_c = format!("{}{}", insn.opcode, sig);
+                candidates.push((fk_c.clone(), mod_group.clone()));
+                candidates.push((k_c.clone(), mod_group.clone()));
+                candidates.push((fk_c, String::new()));
+                candidates.push((k_c, String::new()));
+            }
+        }
+        // BUG-179: `[R+URZ+imm]` -> ARI fallback.
+        if insn.operands.iter().any(|op| {
+            matches!(
+                op,
+                Operand::Addr {
+                    ur_reg: Some(255),
+                    ..
+                }
+            )
+        }) {
+            let ari_sig: String = insn
+                .operands
+                .iter()
+                .map(|op| match op {
+                    Operand::Addr {
+                        ur_reg: Some(255), ..
+                    } => "_ARI".to_string(),
+                    _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
+                })
+                .collect();
+            let clean_opcode: String = insn
+                .opcode_full
+                .split('.')
+                .filter(|p| !p.is_empty() && !p.starts_with('?'))
+                .collect::<Vec<_>>()
+                .join(".");
+            let fk_ari = format!("{clean_opcode}{ari_sig}");
+            let k_ari = format!("{}{}", insn.opcode, ari_sig);
+            candidates.push((fk_ari, mod_group.clone()));
+            candidates.push((k_ari, mod_group.clone()));
+        }
+        // BUG-398: `c[b][UR+off]` -> cAI fallback.
+        if insn.operands.iter().any(|op| {
+            matches!(
+                op,
                 Operand::ConstMem {
                     ur_reg: Some(_),
                     base_reg: None,
                     ..
-                } => "_cAI".to_string(),
-                _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
-            })
-            .collect();
-        let clean_opcode: String = insn
-            .opcode_full
-            .split('.')
-            .filter(|p| !p.is_empty() && !p.starts_with('?'))
-            .collect::<Vec<_>>()
-            .join(".");
-        let fk_cai = format!("{clean_opcode}{cai_sig}");
-        let k_cai = format!("{}{}", insn.opcode, cai_sig);
-        candidates.push((fk_cai.clone(), mod_group.clone()));
-        candidates.push((k_cai.clone(), mod_group.clone()));
-        candidates.push((fk_cai, String::new()));
-        candidates.push((k_cai, String::new()));
-    }
-    // BUG-448: bare "[URm(+off)]" / "[URZ(+off)]" (vendor base-RZ-elided
-    // rendering on the EFL2.256 NA family, arb448 x4) types as _AURI
-    // (base_reg None, parser.rs operand_type_label). The plain-ARURI table
-    // rows key on _ARURI and default the base slot to RZ=255 at fill time;
-    // append ARURI-shaped fallback candidates (BUG-398 cAI pattern).
-    // Priority stays with the primary _AURI derivation: uniform-only rows
-    // (ATOMS sm120 "[URn+off]" BUG-181) match first, and entry fits stay
-    // fail-closed, so this only widens acceptance where an ARURI row is
-    // genuinely reachable; every legacy family keeps its former behavior
-    // on explicit "[RZ.U32+URm]" text (unchanged spelling, same word).
-    if insn.operands.iter().any(|op| {
-        matches!(
-            op,
-            Operand::Addr {
-                ur_reg: Some(_),
-                base_reg: None,
-                ..
-            }
-        )
-    }) {
-        let clean_opcode: String = insn
-            .opcode_full
-            .split('.')
-            .filter(|p| !p.is_empty() && !p.starts_with('?'))
-            .collect::<Vec<_>>()
-            .join(".");
-        // BUG-464: elided-base text '[URm(+off)]' on the plain (nNA) EFL2.256
-        // ARURI64 family (decode prints exactly this form for base==255;
-        // arb464c C1 x4 -- '[UR38]', '[URZ]', '[UR38+0x40020]') mints the
-        // .64 word (b75=1) -- najpierw `_ARURI64`, dopiero POTEM `_ARURI`
-        // jak fallback (NA rows 448 / 466-celle / 474-U32-rows). Slowa mintuja
-        // baze=255 przez op_sub_reg RZ-default; vendor x4 akceptuje je
-        // (frame {b75,b84,b91}). BUG-474: blizniaki `_ARURI` (b75=0) calej
-        // rodziny teraz istnieja w tabelach, ale obietnica mintu pre-474
-        // ('[URm]' -> slowo b75=1, 464-arm) zostaje utrzymana: `_ARURI64`
-        // zawsze wygrywa jako pierwszy, `_ARURI` = fallback-tylko (EF*L2
-        // U32 encode z tekstu elidowanego = NOENTRY-standing, jak ENCTAIL
-        // 469; explicit '[Rn.U32+URm]' mintuje wiersz `_ARURI` osobna
-        // sciezka klucza). Skutek uboczny zasiegu-scalonego: elide-mint
-        // cel 466 (LDG/STG.E.EL.ELL2.256.STRONG.GPU, x3) przechodzi z
-        // wiersza b75=0 na rownowazne slowo b75=1 (oba vendor-legal, ten
-        // sam druk po dekodzie; pins 466 = base-255 + decode-circle, stoja).
-        let aruri64_sig: String = insn
-            .operands
-            .iter()
-            .map(|op| match op {
+                }
+            )
+        }) {
+            let cai_sig: String = insn
+                .operands
+                .iter()
+                .map(|op| match op {
+                    Operand::ConstMem {
+                        ur_reg: Some(_),
+                        base_reg: None,
+                        ..
+                    } => "_cAI".to_string(),
+                    _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
+                })
+                .collect();
+            let clean_opcode: String = insn
+                .opcode_full
+                .split('.')
+                .filter(|p| !p.is_empty() && !p.starts_with('?'))
+                .collect::<Vec<_>>()
+                .join(".");
+            let fk_cai = format!("{clean_opcode}{cai_sig}");
+            let k_cai = format!("{}{}", insn.opcode, cai_sig);
+            candidates.push((fk_cai.clone(), mod_group.clone()));
+            candidates.push((k_cai.clone(), mod_group.clone()));
+            candidates.push((fk_cai, String::new()));
+            candidates.push((k_cai, String::new()));
+        }
+        // BUG-448 / BUG-464: bare "[URm(+off)]" -> ARURI64 / ARURI fallback.
+        if insn.operands.iter().any(|op| {
+            matches!(
+                op,
                 Operand::Addr {
                     ur_reg: Some(_),
                     base_reg: None,
                     ..
-                } => "_ARURI64".to_string(),
-                _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
-            })
-            .collect();
-        let fk_a64 = format!("{clean_opcode}{aruri64_sig}");
-        let k_a64 = format!("{}{}", insn.opcode, aruri64_sig);
-        candidates.push((fk_a64.clone(), mod_group.clone()));
-        candidates.push((k_a64.clone(), mod_group.clone()));
-        candidates.push((fk_a64, String::new()));
-        candidates.push((k_a64, String::new()));
-        let aruri_sig: String = insn
-            .operands
-            .iter()
-            .map(|op| match op {
-                Operand::Addr {
-                    ur_reg: Some(_),
-                    base_reg: None,
-                    ..
-                } => "_ARURI".to_string(),
-                _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
-            })
-            .collect();
-        let fk_aruri = format!("{clean_opcode}{aruri_sig}");
-        let k_aruri = format!("{}{}", insn.opcode, aruri_sig);
-        candidates.push((fk_aruri.clone(), mod_group.clone()));
-        candidates.push((k_aruri.clone(), mod_group.clone()));
-        candidates.push((fk_aruri, String::new()));
-        candidates.push((k_aruri, String::new()));
-    }
-    candidates.dedup();
+                }
+            )
+        }) {
+            let clean_opcode: String = insn
+                .opcode_full
+                .split('.')
+                .filter(|p| !p.is_empty() && !p.starts_with('?'))
+                .collect::<Vec<_>>()
+                .join(".");
+            let aruri64_sig: String = insn
+                .operands
+                .iter()
+                .map(|op| match op {
+                    Operand::Addr {
+                        ur_reg: Some(_),
+                        base_reg: None,
+                        ..
+                    } => "_ARURI64".to_string(),
+                    _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
+                })
+                .collect();
+            let fk_a64 = format!("{clean_opcode}{aruri64_sig}");
+            let k_a64 = format!("{}{}", insn.opcode, aruri64_sig);
+            candidates.push((fk_a64.clone(), mod_group.clone()));
+            candidates.push((k_a64.clone(), mod_group.clone()));
+            candidates.push((fk_a64, String::new()));
+            candidates.push((k_a64, String::new()));
+            let aruri_sig: String = insn
+                .operands
+                .iter()
+                .map(|op| match op {
+                    Operand::Addr {
+                        ur_reg: Some(_),
+                        base_reg: None,
+                        ..
+                    } => "_ARURI".to_string(),
+                    _ => format!("_{}", crate::parser::operand_type_label_pub(op)),
+                })
+                .collect();
+            let fk_aruri = format!("{clean_opcode}{aruri_sig}");
+            let k_aruri = format!("{}{}", insn.opcode, aruri_sig);
+            candidates.push((fk_aruri.clone(), mod_group.clone()));
+            candidates.push((k_aruri.clone(), mod_group.clone()));
+            candidates.push((fk_aruri, String::new()));
+            candidates.push((k_aruri, String::new()));
+        }
+        candidates.dedup();
 
-    let mut attempts: Vec<String> = Vec::new();
-    let mut entry = Option::<&crate::table::ModGroupEntry>::None;
-    // BUG-132: remember which mod-group the winning candidate carries so the
-    // post-encode check can tell an exact-cover match from a "" fallback.
-    let mut selected_mg = String::new();
-    // A16: the key the word is minted from, for the guard-class check below.
-    let mut selected_key = String::new();
-    for (k, mg) in &candidates {
-        match table.get(k, mg) {
-            Some(e) => match entry_matches_operands(insn, e) {
-                Ok(()) => {
-                    if let Err(why) = check_fp32x2_suffixes(insn, e, table.ef_flags) {
-                        attempts.push(format!("({k}, \"{mg}\") REJECTED: {why}"));
-                        continue;
-                    }
-                    // BUG-071 guard: default-payload operand (imm 0 / URZ) on a
-                    // token the entry has no field for must not ride an entry
-                    // whose and_base carries junk in a sibling-proven imm/ureg
-                    // window for that token (harvest artefact: FADD 0x0 -> 1.0,
-                    // FMUL.FTZ 0x0 -> 0.5, FADD URZ -> UR15). Reject so the
-                    // chain either finds a well-formed sibling or fails loudly.
-                    if let Some(why) = zero_payload_junk(insn, k, e, table) {
-                        attempts.push(format!("({k}, \"{mg}\") REJECTED: {why}"));
-                        continue;
-                    }
+        for (k, mg) in &candidates {
+            if let Some(e) = table.get(k, mg) {
+                if entry_matches_operands(insn, e).is_ok()
+                    && check_fp32x2_suffixes(insn, e, table.ef_flags).is_ok()
+                    && zero_payload_junk(insn, k, e, table).is_none()
+                {
                     entry = Some(e);
-                    selected_mg = mg.clone();
-                    selected_key = k.clone();
+                    selected_mg = mg.as_str();
+                    selected_key = k.as_str();
                     break;
                 }
-                Err(why) => attempts.push(format!("({k}, \"{mg}\") REJECTED: {why}")),
-            },
-            None => attempts.push(format!("({k}, \"{mg}\") not in table")),
+            }
         }
     }
     let entry = entry.with_context(|| {
+        // Build diagnostic attempts list ONLY on lookup failure.
+        let mut attempts: Vec<String> = Vec::with_capacity(candidates.len());
+        for (k, mg) in &candidates {
+            match table.get(k, mg) {
+                Some(e) => match entry_matches_operands(insn, e) {
+                    Ok(()) => {
+                        if let Err(why) = check_fp32x2_suffixes(insn, e, table.ef_flags) {
+                            attempts.push(format!("({k}, \"{mg}\") REJECTED: {why}"));
+                        } else if let Some(why) = zero_payload_junk(insn, k, e, table) {
+                            attempts.push(format!("({k}, \"{mg}\") REJECTED: {why}"));
+                        }
+                    }
+                    Err(why) => attempts.push(format!("({k}, \"{mg}\") REJECTED: {why}")),
+                },
+                None => attempts.push(format!("({k}, \"{mg}\") not in table")),
+            }
+        }
         let mut msg = format!(
             "no operand-compatible table entry; attempted keys: [{}]",
             attempts.join("; "));
@@ -3380,7 +3464,7 @@ fn encode_instruction_inner(
     // BUG-002 guard: IMAD.HI text must never ride an entry that does not
     // encode the HI modifier (silicon: such words are IMAD.WIDE.U32 and
     // clobber Rd+1).
-    if std::env::var_os("CUBIT_DISABLE_ERRATA").is_none() {
+    if errata_enabled {
         check_imad_hi_erratum(insn, table, entry)?;
     }
     check_native_imad_hi_modifiers(insn, table, entry)?;
@@ -3393,7 +3477,7 @@ fn encode_instruction_inner(
     // names `@!UP2 SYNCS.EXCH.64 ...`, and the init ran under an uninitialised UP2. Refuse the
     // mismatch with the family named; `@PT` / `@UPT` read no register and stay interchangeable.
     if let Some(g) = &insn.guard {
-        let family_uniform = crate::printer::guard_is_uniform_family(&selected_key);
+        let family_uniform = crate::printer::guard_is_uniform_family(selected_key);
         if g.pred != 7 && g.uniform != family_uniform {
             let (written, wanted) = if g.uniform { ("UP", "P") } else { ("P", "UP") };
             anyhow::bail!(
@@ -3438,7 +3522,7 @@ fn encode_instruction_inner(
     // BUG-272: bare-register operand suffixes the winning row cannot consume
     // must fail closed instead of being silently dropped (see the gate).
     check_operand_suffixes(insn, entry, crate::table::is_sm103a_encoding_family(table.ef_flags))?;
-    if std::env::var("CUBIT_DEBUG_LOOKUP").is_ok() {
+    if debug_lookup_enabled() {
         eprintln!(
             "[lookup] fk={} key={} mod_group={:?} -> fields={:?}",
             fk,
@@ -3713,7 +3797,7 @@ fn encode_instruction_inner(
     // `-Rb` / `|Rb|` would assemble to the unsigned word -- the silent sign-drop the LEA / I2I / I2IP arms refuse.
     // 2026-11-09 (session T-25): on the other tables the rule follows the row -- a measured IMAD row (`row_probe`) refuses the
     // sign it has no field for, exactly as on sm120; a harvest row keeps the generic window until its measurement.
-    if std::env::var_os("CUBIT_DEBUG_ENCODE").is_some() {
+    if debug_encode_enabled() {
         eprintln!("DBG entry key={} mg={} row_probe={} fields={}", selected_key, selected_mg, entry.row_probe, entry.fields.len());
     }
     if insn.opcode == "IMAD" && (table.target_sm() == 120 || entry.row_probe) {
@@ -4330,20 +4414,16 @@ fn encode_instruction_inner(
     // values from the epoch table.
     let epoch_upper32_static = table
         .epoch_upper32(&insn.key)
-        .or_else(|| {
-            let fk = full_key(insn);
-            table.epoch_upper32(&fk)
-        })
+        .or_else(|| table.epoch_upper32(&fk))
         .unwrap_or(0x000fc200);
     let epoch_upper32_default: u32 = 0x000fc200;
 
     let hi64 = (code >> 64) as u64;
     let current_upper32 = (hi64 >> 32) as u32;
 
-    let ctrl_class = table.ctrl_class(&insn.key).or_else(|| {
-        let fk = full_key(insn);
-        table.ctrl_class(&fk)
-    });
+    let ctrl_class = table
+        .ctrl_class(&insn.key)
+        .or_else(|| table.ctrl_class(&fk));
 
     use crate::ctrl_class::CtrlClass;
     let is_fully_static = matches!(
@@ -4393,7 +4473,7 @@ fn encode_instruction_inner(
 
     let lo64 = code as u64;
     let lo32_hi = hi64 as u32;
-    if std::env::var("CUBIT_ENCDBG").is_ok() {
+    if debug_encdbg_enabled() {
         let sched_encoded = scheduling::encode_sched_upper32(&insn.ctrl);
         eprintln!("[encoder] {} static={is_fully_static} sched=0x{sched_encoded:08x} final=0x{final_upper32:08x} ctrl.wait=0x{:02x} ctrl.wbar={}",
                   insn.opcode, insn.ctrl.wait_mask, insn.ctrl.write_bar);
@@ -4419,7 +4499,7 @@ fn encode_instruction_inner(
     // lacks a negation encoding must not silently degrade to the non-negated
     // predicate. Runs after the full pipeline; skipped for __raw__ (no
     // operands) and for the internal flipped-variant re-encodes.
-    if run_errata_checks && std::env::var_os("CUBIT_DISABLE_ERRATA").is_none() {
+    if run_errata_checks && errata_enabled {
         check_pred_neg_encoded(insn, table, out)?;
     }
     // BUG-132 (fail-closed): silent modifier drop. The lookup chain falls
@@ -4442,11 +4522,13 @@ fn encode_instruction_inner(
     // the shape, e.g. LDGSTS "128,E" -> "128,BYPASS,E,LTC128B"), but never
     // silently LESS. Runs after the full pipeline so the `!rsd` overlay is
     // visible to the decoder.
+    let mut bug132_decoded = false;
     if run_errata_checks
-        && std::env::var_os("CUBIT_DISABLE_ERRATA").is_none()
+        && errata_enabled
         && selected_mg != mod_group
     {
-        verify_mod_group_retained(insn, table, out, &mod_group, &selected_mg)?;
+        verify_mod_group_retained(insn, table, out, &mod_group, selected_mg)?;
+        bug132_decoded = true;
     }
     // BUG-303 verify-strictness (fail-closed): the encoder must never emit a
     // word its own decode REJECTS. Pre-fix the leniency window was real:
@@ -4467,7 +4549,8 @@ fn encode_instruction_inner(
     // other byte-production gates. Intentional raw words belong in
     // explicit __raw__0x... lines (BUG-043 doctrine), which bypass encode.
     if run_errata_checks
-        && std::env::var_os("CUBIT_DISABLE_ERRATA").is_none()
+        && errata_enabled
+        && !bug132_decoded
         && matches!(fit_lint_mode(), FitLintMode::Hard)
         && insn.rsd.as_ref().map(|v| v.is_empty()).unwrap_or(true)
     {
@@ -4476,8 +4559,8 @@ fn encode_instruction_inner(
         // era junk words verbatim through the overlay, e.g. bit0=1 on the
         // sm120 LDG.E.LTC128B.128 scout frame -- retained byte-exact by
         // design). The gate guards ENGINE minting only.
-        let idx = table.decode_index();
-        if idx.decode(out, insn.addr, table).is_err() {
+        let idx = table.decode_index_ref();
+        if !idx.can_decode(out, table) {
             anyhow::bail!(
                 "BUG-303: encoded word fails own decode (encoder emitted a \
                  word the strict decoder rejects; refusing to hand out an \
@@ -5000,7 +5083,53 @@ fn aggregate_fit_audit(
     entry: &crate::table::ModGroupEntry,
     table: &IsaTable,
 ) -> Result<()> {
-    use std::collections::BTreeMap;
+    const DUMMY_PIECE: FitPiece = FitPiece {
+        norm: 0,
+        bits: 0,
+        shift: 0,
+        signed: false,
+    };
+    struct SmallPieces {
+        inline: [FitPiece; 4],
+        len: usize,
+        overflow: Vec<FitPiece>,
+    }
+    impl SmallPieces {
+        #[inline]
+        fn new(first: FitPiece) -> Self {
+            let mut inline = [DUMMY_PIECE; 4];
+            inline[0] = first;
+            Self {
+                inline,
+                len: 1,
+                overflow: Vec::new(),
+            }
+        }
+        #[inline]
+        fn push(&mut self, p: FitPiece) {
+            if self.overflow.is_empty() {
+                if self.len < 4 {
+                    self.inline[self.len] = p;
+                    self.len += 1;
+                } else {
+                    self.overflow = Vec::with_capacity(8);
+                    self.overflow.extend_from_slice(&self.inline);
+                    self.overflow.push(p);
+                }
+            } else {
+                self.overflow.push(p);
+            }
+        }
+        #[inline]
+        fn as_slice(&self) -> &[FitPiece] {
+            if self.overflow.is_empty() {
+                &self.inline[..self.len]
+            } else {
+                &self.overflow
+            }
+        }
+    }
+
     let sm103a = table.ef_flags == 0x0600_6702;
     let ws_family = crate::table::is_sm103a_encoding_family(table.ef_flags);
     // Raw-address LDG/STG on the legacy-rebuild path: the address operand's
@@ -5033,7 +5162,15 @@ fn aggregate_fit_audit(
                 .any(|f| f.token_idx == tok && ext_encodes_imm(&f.extraction))
         });
 
-    let mut doms: BTreeMap<FitDom, Vec<FitPiece>> = BTreeMap::new();
+    // Stack-backed domain array (zero heap allocations for <= 16 scalar domains
+    // with <= 4 pieces each, covering 100% of normal instructions; spills cleanly
+    // to a Vec if an exotic instruction exceeds 16 domains).
+    const INLINE_DOMS: usize = 16;
+    let mut inline_doms: [Option<(FitDom, SmallPieces)>; INLINE_DOMS] =
+        std::array::from_fn(|_| None);
+    let mut inline_len: usize = 0;
+    let mut overflow_doms: Vec<(FitDom, SmallPieces)> = Vec::new();
+
     for field in &entry.fields {
         if field.token_idx <= 0 {
             continue; // token 0 = guard slot, never operand payload
@@ -5056,13 +5193,42 @@ fn aggregate_fit_audit(
         let Some((dom, piece)) = fit_piece(field.token_idx, field) else {
             continue;
         };
-        doms.entry(dom).or_default().push(piece);
+        if overflow_doms.is_empty() {
+            if let Some(slot) = inline_doms[..inline_len]
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|(d, _)| *d == dom))
+            {
+                slot.as_mut().unwrap().1.push(piece);
+            } else if inline_len < INLINE_DOMS {
+                inline_doms[inline_len] = Some((dom, SmallPieces::new(piece)));
+                inline_len += 1;
+            } else {
+                overflow_doms = Vec::with_capacity(INLINE_DOMS * 2);
+                for slot in &mut inline_doms {
+                    if let Some(item) = slot.take() {
+                        overflow_doms.push(item);
+                    }
+                }
+                overflow_doms.push((dom, SmallPieces::new(piece)));
+            }
+        } else if let Some((_, pieces)) = overflow_doms.iter_mut().find(|(d, _)| *d == dom) {
+            pieces.push(piece);
+        } else {
+            overflow_doms.push((dom, SmallPieces::new(piece)));
+        }
     }
 
-    for (dom, pieces) in &doms {
+    // Preserve exact BTreeMap<FitDom, _> deterministic Ord iteration order.
+    if overflow_doms.is_empty() {
+        inline_doms[..inline_len].sort_by(|a, b| a.as_ref().unwrap().0.cmp(&b.as_ref().unwrap().0));
+    } else {
+        overflow_doms.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    let check_dom = |dom: &FitDom, pieces: &[FitPiece]| -> Result<()> {
         let tok = fit_dom_token(dom);
         if fit_fixup_owned(insn, tok, ws_family, table.ef_flags) {
-            continue;
+            return Ok(());
         }
         let v = fit_dom_value(insn, dom);
         let mut u: u128 = 0;
@@ -5073,12 +5239,12 @@ fn aggregate_fit_audit(
         }
         // (a) exact union cover
         if v as u128 & !u == 0 {
-            continue;
+            return Ok(());
         }
         let top = pieces.iter().map(|p| p.norm + p.bits).max().unwrap_or(0);
         // (d) narrow sentinels
         if fit_sentinel(insn, dom, v, u, top, pieces) {
-            continue;
+            return Ok(());
         }
         // signed leg: the value must be reconstructible from the union bits
         // below the top of the highest signed window via sign extension.
@@ -5098,13 +5264,13 @@ fn aggregate_fit_audit(
                     covered as i128
                 };
                 if recon == target {
-                    continue;
+                    return Ok(());
                 }
             }
         }
         // (b) and_base-carried constants at a single alignment
         if fit_and_base_carried(entry, pieces, v, u, fit_dom_width(dom)) {
-            continue;
+            return Ok(());
         }
         let width = fit_dom_width(dom);
         let lost = (v as u128) & !u & ((1u128 << width) - 1);
@@ -5131,12 +5297,24 @@ fn aggregate_fit_audit(
             if fit_lint_mode() == FitLintMode::Warn {
                 eprintln!("[fit-lint] (rsd-overlay) {msg}");
             }
-            continue;
+            return Ok(());
         }
         match fit_lint_mode() {
             FitLintMode::Hard => return Err(anyhow::anyhow!(msg)),
             FitLintMode::Warn => eprintln!("[fit-lint] {msg}"),
             FitLintMode::Allow => {} // internal fidelity probes (disassembler)
+        }
+        Ok(())
+    };
+
+    if overflow_doms.is_empty() {
+        for slot in &inline_doms[..inline_len] {
+            let (dom, pieces) = slot.as_ref().unwrap();
+            check_dom(dom, pieces.as_slice())?;
+        }
+    } else {
+        for (dom, pieces) in &overflow_doms {
+            check_dom(dom, pieces.as_slice())?;
         }
     }
     Ok(())

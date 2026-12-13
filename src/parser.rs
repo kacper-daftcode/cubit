@@ -70,13 +70,13 @@ fn parse_register(s: &str) -> Option<Operand> {
     let s = s.trim_start_matches('~');
 
     // Strip .reuse wherever it sits in the modifier chain (R5.reuse,
-    // |R18|.reuse, R132.reuse.ROW)
-    let (owned, reuse) = if s.contains(".reuse") {
-        (s.replace(".reuse", ""), true)
+    // |R18|.reuse, R132.reuse.ROW) without allocating when .reuse is absent.
+    let (cleaned, reuse) = if s.contains(".reuse") {
+        (std::borrow::Cow::Owned(s.replace(".reuse", "")), true)
     } else {
-        (s.to_string(), false)
+        (std::borrow::Cow::Borrowed(s), false)
     };
-    let s = owned.as_str();
+    let s = cleaned.as_ref();
 
     // abs wrapper may carry an operand-modifier chain AFTER the closing bar
     // ("|R56|.F32x2.HI_LO" — BUG-234 t4 FFMA2 abs); previously the bars were
@@ -407,38 +407,42 @@ fn parse_single_operand(s: &str, is_float_context: bool) -> Operand {
     }
 
     // Constant memory: c[0x0][0x37c]
-    if let Some(caps) = RE_CMEM.captures(s) {
-        let bank = u16::from_str_radix(
-            caps.name("Bank").unwrap().as_str().trim_start_matches("0x"),
-            16,
-        ).unwrap_or(0);
-        let inner = caps.name("Inner").unwrap().as_str();
-        if let Some(Operand::Addr { base_reg, ur_reg, offset, .. }) =
-            parse_address(&format!("[{inner}]"))
-        {
-            return Operand::ConstMem { bank, base_reg, ur_reg, offset };
+    if s.starts_with("c[") {
+        if let Some(caps) = RE_CMEM.captures(s) {
+            let bank = u16::from_str_radix(
+                caps.name("Bank").unwrap().as_str().trim_start_matches("0x"),
+                16,
+            ).unwrap_or(0);
+            let inner = caps.name("Inner").unwrap().as_str();
+            if let Some(Operand::Addr { base_reg, ur_reg, offset, .. }) =
+                parse_address(&format!("[{inner}]"))
+            {
+                return Operand::ConstMem { bank, base_reg, ur_reg, offset };
+            }
         }
     }
 
     // Descriptor: desc[UR4][R2+0x8]
-    if let Some(caps) = RE_DESC.captures(s) {
-        let ur_str = caps.name("UR").unwrap().as_str();
-        // URZ is the zero uniform register. Vendor law for the 8-bit
-        // descriptor window is 0xFF (BUG-160 decode-side fix; nvdisasm
-        // 13.3.73 probes: 255 renders desc[URZ], 63 renders the real UR63).
-        // Preserve that semantic distinction in the IR; narrow table fields
-        // already handle truncation of the architectural zero sentinel. A
-        // historical residue-bearing source must not redefine URZ as UR63.
-        let ur_idx = if ur_str == "URZ" {
-            255
-        } else {
-            ur_str.strip_prefix("UR").and_then(|n| n.parse::<u8>().ok()).unwrap_or(0)
-        };
-        let inner = caps.name("Inner").unwrap().as_str();
-        if let Some(Operand::Addr { base_reg, base_reg_suffix, offset, .. }) =
-            parse_address(&format!("[{inner}]"))
-        {
-            return Operand::Desc { ur_idx, base_reg, base_reg_suffix, offset };
+    if s.starts_with("desc[") {
+        if let Some(caps) = RE_DESC.captures(s) {
+            let ur_str = caps.name("UR").unwrap().as_str();
+            // URZ is the zero uniform register. Vendor law for the 8-bit
+            // descriptor window is 0xFF (BUG-160 decode-side fix; nvdisasm
+            // 13.3.73 probes: 255 renders desc[URZ], 63 renders the real UR63).
+            // Preserve that semantic distinction in the IR; narrow table fields
+            // already handle truncation of the architectural zero sentinel. A
+            // historical residue-bearing source must not redefine URZ as UR63.
+            let ur_idx = if ur_str == "URZ" {
+                255
+            } else {
+                ur_str.strip_prefix("UR").and_then(|n| n.parse::<u8>().ok()).unwrap_or(0)
+            };
+            let inner = caps.name("Inner").unwrap().as_str();
+            if let Some(Operand::Addr { base_reg, base_reg_suffix, offset, .. }) =
+                parse_address(&format!("[{inner}]"))
+            {
+                return Operand::Desc { ur_idx, base_reg, base_reg_suffix, offset };
+            }
         }
     }
 
@@ -600,21 +604,25 @@ pub fn parse_sass(text: &str, addr: u32) -> Result<Instruction> {
     // filters '?' parts from table keys in full_key and scrapes their values
     // from raw_text for opaque fields).
     let text_clean = text.trim().trim_end_matches(';').trim();
-    static ANNOTATION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[?&]\S+").unwrap());
-    let text_clean = ANNOTATION_RE.replace_all(text_clean, "").to_string();
+    let text_clean: std::borrow::Cow<'_, str> = if text_clean.contains('?') || text_clean.contains('&') {
+        static ANNOTATION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[?&]\S+").unwrap());
+        ANNOTATION_RE.replace_all(text_clean, "")
+    } else {
+        std::borrow::Cow::Borrowed(text_clean)
+    };
     // Bit-residue annotations from `disassemble` (fidelity markers): !rsd[...]
     // carries bits the nvdisasm-compatible text cannot express. Extracted here,
     // applied verbatim by the encoder overlay at the very end of encoding.
     let mut rsd: Option<Vec<(u8, u8)>> = None;
-    let text_clean = if let Some(pos) = text_clean.find("!rsd[") {
+    let text_clean: std::borrow::Cow<'_, str> = if let Some(pos) = text_clean.find("!rsd[") {
         if let Some(end) = text_clean[pos..].find(']') {
             let body = &text_clean[pos + 5..pos + end];
             let v = parse_rsd_annotations(body);
             if !v.is_empty() { rsd = Some(v); }
-            let mut t2 = String::new();
+            let mut t2 = String::with_capacity(text_clean.len());
             t2.push_str(&text_clean[..pos]);
             t2.push_str(&text_clean[pos + end + 1..]);
-            t2.trim().to_string()
+            std::borrow::Cow::Owned(t2.trim().to_string())
         } else { text_clean }
     } else { text_clean };
 
@@ -623,27 +631,60 @@ pub fn parse_sass(text: &str, addr: u32) -> Result<Instruction> {
     // field). RE_INS does not match such a line, and the lenient
     // multi-parser used to drop the whole instruction from the stream
     // under rc=0. Reject explicitly so every caller reports the real cause.
-    static RE_DOUBLE_PRED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^@!?U?P\w+\s+@!?U?P\w+").unwrap()
-    });
-    if RE_DOUBLE_PRED.is_match(&text_clean) {
-        anyhow::bail!(
-            "multiple guard predicates on one instruction are not encodable \
-             (SASS has a single guard field): {text:?}"
-        );
+    if text_clean.starts_with('@') {
+        static RE_DOUBLE_PRED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^@!?U?P\w+\s+@!?U?P\w+").unwrap()
+        });
+        if RE_DOUBLE_PRED.is_match(&text_clean) {
+            anyhow::bail!(
+                "multiple guard predicates on one instruction are not encodable \
+                 (SASS has a single guard field): {text:?}"
+            );
+        }
     }
 
-    let caps = RE_INS
-        .captures(&text_clean)
-        .with_context(|| format!("unrecognized SASS: {text:?}"))?;
+    // Fast-path ASCII split for unguarded instructions (avoids RE_INS engine on the hot path);
+    // falls back to RE_INS for guarded or non-ASCII lines.
+    let (pred_str, op_slice, ops_raw): (&str, &str, &str) =
+        if !text_clean.starts_with('@') && text_clean.is_ascii() {
+            let bytes = text_clean.as_bytes();
+            let mut op_end = 0usize;
+            while op_end < bytes.len() {
+                let b = bytes[op_end];
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'?' | b',') {
+                    op_end += 1;
+                } else {
+                    break;
+                }
+            }
+            if op_end > 0 {
+                ("", &text_clean[..op_end], &text_clean[op_end..])
+            } else {
+                let caps = RE_INS
+                    .captures(&text_clean)
+                    .with_context(|| format!("unrecognized SASS: {text:?}"))?;
+                (
+                    caps.name("Pred").map_or("", |m| m.as_str()).trim(),
+                    caps.name("Op").unwrap().as_str(),
+                    caps.name("Operands").map_or("", |m| m.as_str()),
+                )
+            }
+        } else {
+            let caps = RE_INS
+                .captures(&text_clean)
+                .with_context(|| format!("unrecognized SASS: {text:?}"))?;
+            (
+                caps.name("Pred").map_or("", |m| m.as_str()).trim(),
+                caps.name("Op").unwrap().as_str(),
+                caps.name("Operands").map_or("", |m| m.as_str()),
+            )
+        };
 
-    let pred_str = caps.name("Pred").map_or("", |m| m.as_str()).trim().to_string();
-    let mut op_full = caps.name("Op").unwrap().as_str().to_string();
-    let operands_str = caps.name("Operands").map_or("", |m| m.as_str()).to_string();
+    let mut op_full = op_slice.to_string();
 
     // Parse predicate guard
     let guard = if !pred_str.is_empty() {
-        parse_guard(&pred_str).0
+        parse_guard(pred_str).0
     } else {
         None
     };
@@ -651,14 +692,17 @@ pub fn parse_sass(text: &str, addr: u32) -> Result<Instruction> {
     // Split opcode into base + modifiers; BUG-383: comma-joined multi-mods
     // (`.F32,FMZ`) normalize to the same per-modifier list as dot-joined ones
     // (`.F32.FMZ`), so downstream modifier scans see a canonical shape.
-    let op_parts: Vec<&str> = op_full.split('.').collect();
-    let base_op = op_parts[0].to_string();
-    let mut modifiers: Vec<String> = op_parts[1..]
-        .iter()
-        .flat_map(|s| s.split(','))
-        .filter(|s| !s.is_empty())
-        .map(|s| format!(".{s}"))
-        .collect();
+    let (base_op, mut modifiers) = if let Some((head, tail)) = op_slice.split_once('.') {
+        let mods: Vec<String> = tail
+            .split('.')
+            .flat_map(|s| s.split(','))
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(".{s}"))
+            .collect();
+        (head.to_string(), mods)
+    } else {
+        (op_slice.to_string(), Vec::new())
+    };
 
     // Determine if this is a float-context opcode
     let is_float = FLOAT_OPCODES.iter().any(|f| base_op == *f);
@@ -668,50 +712,51 @@ pub fn parse_sass(text: &str, addr: u32) -> Result<Instruction> {
         "BRA", "BRX", "BRXU", "CALL", "JMP", "JMX", "JMXU", "RET",
         "BSSY", "SSY", "CAL", "PRET", "PBK",
     ];
-    let mut operands_str = operands_str.trim().to_string();
-    if BRANCH_OPS.contains(&base_op.as_str()) {
-        // "R20 0x60" → "R20, 0x60"  (space between reg and target)
-        // Also handles: "UR8 -0x144b0" and negative offsets
-        static RE_BRANCH_SPACE: LazyLock<Regex> = LazyLock::new(|| {
-            // `RZ` / `URZ` too (`BRX RZ 0x100`, `RET.REL URZ 0x110` -- nvdisasm 13.1, 2026-11-06), and a label
-            // in the target slot (the frozen path emits `RET.ABS.NODEC R20 L_0` once it resolves the target).
-            Regex::new(r"(U?R(?:\d+|Z))\s+(-?0x[0-9a-fA-F]+|-?\d+|[A-Za-z_.$][\w.$]*)$").unwrap()
-        });
-        operands_str = RE_BRANCH_SPACE.replace(&operands_str, "$1, $2").to_string();
-    }
+    let ops_trimmed = ops_raw.trim();
+    let operands_cow: std::borrow::Cow<'_, str> =
+        if !ops_trimmed.is_empty() && BRANCH_OPS.contains(&base_op.as_str()) {
+            // "R20 0x60" → "R20, 0x60"  (space between reg and target)
+            // Also handles: "UR8 -0x144b0" and negative offsets
+            static RE_BRANCH_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+                // `RZ` / `URZ` too (`BRX RZ 0x100`, `RET.REL URZ 0x110` -- nvdisasm 13.1, 2026-11-06), and a label
+                // in the target slot (the frozen path emits `RET.ABS.NODEC R20 L_0` once it resolves the target).
+                Regex::new(r"(U?R(?:\d+|Z))\s+(-?0x[0-9a-fA-F]+|-?\d+|[A-Za-z_.$][\w.$]*)$").unwrap()
+            });
+            RE_BRANCH_SPACE.replace(ops_trimmed, "$1, $2")
+        } else {
+            std::borrow::Cow::Borrowed(ops_trimmed)
+        };
 
     // Parse operands
-    let operands_str = operands_str.trim();
+    let operands_str = operands_cow.trim();
     let mut operands = Vec::new();
     // BUG-484: a legacy input spelling rewritten to the vendor text (see below).
     let mut raw_text_override: Option<String> = None;
     if !operands_str.is_empty() {
-        // Split by comma, respecting brackets
-        let mut depth = 0;
-        let mut current = String::new();
-        let mut tokens = Vec::new();
-        for ch in operands_str.chars() {
-            match ch {
-                '[' | '(' | '{' => { depth += 1; current.push(ch); }
-                ']' | ')' | '}' => { depth -= 1; current.push(ch); }
-                ',' if depth == 0 => {
-                    tokens.push(current.trim().to_string());
-                    current.clear();
+        let is_hadd2_h1h1a =
+            base_op == "HADD2" && modifiers.iter().any(|m| m == ".H1H1A");
+        if is_hadd2_h1h1a {
+            // Split by comma, respecting brackets (needs mutable tokens for BUG-484 rewrite)
+            let mut depth = 0i32;
+            let mut start = 0usize;
+            let mut tokens: Vec<String> = Vec::new();
+            for (idx, ch) in operands_str.char_indices() {
+                match ch {
+                    '[' | '(' | '{' => depth += 1,
+                    ']' | ')' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        tokens.push(operands_str[start..idx].trim().to_string());
+                        start = idx + 1;
+                    }
+                    _ => {}
                 }
-                _ => current.push(ch),
             }
-        }
-        if !current.trim().is_empty() {
-            tokens.push(current.trim().to_string());
-        }
+            let tail = operands_str[start..].trim();
+            if !tail.is_empty() {
+                tokens.push(tail.to_string());
+            }
 
-        // BUG-484: the legacy input spelling `HADD2.H1H1A Rd, Ra, Rb` (cubit's own
-        // mnemonic-suffix row of 2026-08-08, blackwell-isa 8f773da, retired at the
-        // O2 cut 4340cdf without an alias) means the vendor's `HADD2 Rd, Ra.H1_H1, Rb`
-        // — the fp16 half-selector on Ra, which nvdisasm 13.1 prints exactly so and
-        // the plain `HADD2_R_R_R` row encodes (shipped `exl3-wave-m8/k1_m8{,g}` words,
-        // `tests/bug484_hadd2_h1h1a_spelling.rs`). Accepted on input only; never printed.
-        if base_op == "HADD2" && modifiers.iter().any(|m| m == ".H1H1A") {
+            // BUG-484: legacy input spelling `HADD2.H1H1A Rd, Ra, Rb` -> `HADD2 Rd, Ra.H1_H1, Rb`.
             static RE_PLAIN_REG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^R\d+$").unwrap());
             match tokens.get(1) {
                 Some(ra) if RE_PLAIN_REG.is_match(ra) => {
@@ -724,28 +769,59 @@ pub fn parse_sass(text: &str, addr: u32) -> Result<Instruction> {
             modifiers.retain(|m| m.as_str() != ".H1H1A");
             op_full = base_op.clone();
             for m in &modifiers { op_full.push_str(m); }
-            // The encoder reads the requested modifier group from `raw_text`: carry the
-            // vendor spelling there as well (`HADD2.H1H1A R16, R16, R16` → `HADD2 R16, R16.H1_H1, R16`).
             static RE_H1H1A_RA: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r"^(\s*(?:@!?U?P\w+\s+)?HADD2\S*\s+[^,]+,\s*)(R\d+)(\s*,)").unwrap()
             });
             let t = text.replacen(".H1H1A", "", 1);
             raw_text_override = Some(RE_H1H1A_RA.replace(&t, "${1}${2}.H1_H1${3}").to_string());
-        }
 
-        for tok in &tokens {
-            let op = parse_single_operand(tok, is_float);
-            // BUG-073: parse_address is strict (fold-or-fail); a bracketed
-            // token that fell through to Label means the address was rejected.
-            // Surface the real cause loudly instead of a generic encode miss.
-            if tok.starts_with('[') {
-                if let Operand::Label(_) = &op {
-                    anyhow::bail!(
-                        "unencodable memory address {tok:?}: every bracket component must classify once (base reg / UR / immediate); immediates fold, unknown or duplicate components are rejected"
-                    );
+            for tok in &tokens {
+                let op = parse_single_operand(tok, is_float);
+                if tok.starts_with('[') {
+                    if let Operand::Label(_) = &op {
+                        anyhow::bail!(
+                            "unencodable memory address {tok:?}: every bracket component must classify once (base reg / UR / immediate); immediates fold, unknown or duplicate components are rejected"
+                        );
+                    }
+                }
+                operands.push(op);
+            }
+        } else {
+            // Zero-allocation bracket-aware comma split directly over &str slices.
+            let mut depth = 0i32;
+            let mut start = 0usize;
+            for (idx, ch) in operands_str.char_indices() {
+                match ch {
+                    '[' | '(' | '{' => depth += 1,
+                    ']' | ')' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        let tok = operands_str[start..idx].trim();
+                        let op = parse_single_operand(tok, is_float);
+                        if tok.starts_with('[') {
+                            if let Operand::Label(_) = &op {
+                                anyhow::bail!(
+                                    "unencodable memory address {tok:?}: every bracket component must classify once (base reg / UR / immediate); immediates fold, unknown or duplicate components are rejected"
+                                );
+                            }
+                        }
+                        operands.push(op);
+                        start = idx + 1;
+                    }
+                    _ => {}
                 }
             }
-            operands.push(op);
+            let tail = operands_str[start..].trim();
+            if !tail.is_empty() {
+                let op = parse_single_operand(tail, is_float);
+                if tail.starts_with('[') {
+                    if let Operand::Label(_) = &op {
+                        anyhow::bail!(
+                            "unencodable memory address {tail:?}: every bracket component must classify once (base reg / UR / immediate); immediates fold, unknown or duplicate components are rejected"
+                        );
+                    }
+                }
+                operands.push(op);
+            }
         }
     }
 
@@ -830,9 +906,15 @@ fn parse_multi_sass_impl(
                         else { raw_line };
         for seg in nocomment.split(';') {
             // Strip /*addr*/ prefix (sasskit disassemble format)
-            static RE_ADDR: std::sync::LazyLock<regex::Regex> =
-                std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*/\*[0-9a-f]+\*/\s*").unwrap());
-            let line = RE_ADDR.replace(seg.trim(), "");
+            let seg_trim = seg.trim();
+            if seg_trim.is_empty() { continue; }
+            let line: std::borrow::Cow<'_, str> = if seg_trim.starts_with("/*") {
+                static RE_ADDR: std::sync::LazyLock<regex::Regex> =
+                    std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*/\*[0-9a-f]+\*/\s*").unwrap());
+                RE_ADDR.replace(seg_trim, "")
+            } else {
+                std::borrow::Cow::Borrowed(seg_trim)
+            };
             let line = line.trim();
             if line.is_empty() { continue; }
 
@@ -954,15 +1036,16 @@ pub fn resolve_labels(stmts: Vec<Statement>, base_addr: u32) -> Vec<Instruction>
 /// Parse a cuasm line: `[B------:R-:W-:-:S01] SASS ;`
 pub fn parse_cuasm_line(line: &str, addr: u32) -> Result<Instruction> {
     let line = line.trim();
-    if let Some(caps) = RE_TEXT_LINE.captures(line) {
-        let cc_str = caps.name("CC").unwrap().as_str();
-        let asm_str = caps.name("Asm").unwrap().as_str();
-        let ctrl = parse_control_code(cc_str)?;
-        let mut insn = parse_sass(asm_str, addr)?;
-        insn.ctrl = ctrl;
-        insn.hand_sched = true; // freeze: scheduler + drain pass must not touch this
-        Ok(insn)
-    } else {
-        parse_sass(line, addr)
+    if line.starts_with('[') {
+        if let Some(caps) = RE_TEXT_LINE.captures(line) {
+            let cc_str = caps.name("CC").unwrap().as_str();
+            let asm_str = caps.name("Asm").unwrap().as_str();
+            let ctrl = parse_control_code(cc_str)?;
+            let mut insn = parse_sass(asm_str, addr)?;
+            insn.ctrl = ctrl;
+            insn.hand_sched = true; // freeze: scheduler + drain pass must not touch this
+            return Ok(insn);
+        }
     }
+    parse_sass(line, addr)
 }
