@@ -46,6 +46,92 @@ pub(crate) const KEY_BAR: u16 = 700; // the six scoreboards: set by a write / re
 pub(crate) const CAP: u8 = 63;
 const MAX_STALL: u8 = 15;
 
+const ROLE_STAR: u8 = 0; // "*"
+const ROLE_G: u8 = 1; // "g"
+const ROLE_GC: u8 = 2; // "gc"
+const ROLE_P: u8 = 3; // "p"
+const ROLE_R_BASE: u8 = 16; // r<pos>  (0..32)
+const ROLE_RH_BASE: u8 = 48; // r<pos>h (0..32)
+const ROLE_A_BASE: u8 = 80; // a<pos>  (0..32)
+const ROLE_AH_BASE: u8 = 112; // a<pos>h (0..32)
+const ROLE_U_BASE: u8 = 144; // u<pos>  (0..32)
+const ROLE_CUSTOM_BASE: u8 = 176;
+const UNKNOWN_CLASS: u16 = u16::MAX;
+const UNKNOWN_ROLE: u8 = u8::MAX;
+
+#[inline]
+fn parse_standard_role(s: &str) -> Option<u8> {
+    match s {
+        "*" => Some(ROLE_STAR),
+        "g" => Some(ROLE_G),
+        "gc" => Some(ROLE_GC),
+        "p" => Some(ROLE_P),
+        _ => {
+            let b = s.as_bytes();
+            if b.len() < 2 {
+                return None;
+            }
+            let (prefix, rest) = (b[0], &s[1..]);
+            let (is_high, digits) = if let Some(d) = rest.strip_suffix('h') {
+                (true, d)
+            } else {
+                (false, rest)
+            };
+            let pos: u8 = digits.parse().ok()?;
+            if pos >= 32 {
+                return None;
+            }
+            match (prefix, is_high) {
+                (b'r', false) => Some(ROLE_R_BASE + pos),
+                (b'r', true) => Some(ROLE_RH_BASE + pos),
+                (b'a', false) => Some(ROLE_A_BASE + pos),
+                (b'a', true) => Some(ROLE_AH_BASE + pos),
+                (b'u', false) => Some(ROLE_U_BASE + pos),
+                _ => None,
+            }
+        }
+    }
+}
+
+#[inline]
+fn role_low(id: u8) -> Option<u8> {
+    if (ROLE_RH_BASE..ROLE_RH_BASE + 32).contains(&id)
+        || (ROLE_AH_BASE..ROLE_AH_BASE + 32).contains(&id)
+    {
+        Some(id - 32)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn role_plain(id: u8) -> u8 {
+    role_low(id).unwrap_or(id)
+}
+
+fn role_to_string(id: u8) -> String {
+    match id {
+        ROLE_STAR => "*".to_string(),
+        ROLE_G => "g".to_string(),
+        ROLE_GC => "gc".to_string(),
+        ROLE_P => "p".to_string(),
+        x if (ROLE_R_BASE..ROLE_R_BASE + 32).contains(&x) => format!("r{}", x - ROLE_R_BASE),
+        x if (ROLE_RH_BASE..ROLE_RH_BASE + 32).contains(&x) => format!("r{}h", x - ROLE_RH_BASE),
+        x if (ROLE_A_BASE..ROLE_A_BASE + 32).contains(&x) => format!("a{}", x - ROLE_A_BASE),
+        x if (ROLE_AH_BASE..ROLE_AH_BASE + 32).contains(&x) => format!("a{}h", x - ROLE_AH_BASE),
+        x if (ROLE_U_BASE..ROLE_U_BASE + 32).contains(&x) => format!("u{}", x - ROLE_U_BASE),
+        _ => "*".to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProducerFormFast {
+    producer_id: u16,
+    without: Vec<String>,
+    l: u8,
+    except: Vec<(u16, u8)>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct CellJson {
     producer: String,
@@ -167,9 +253,11 @@ pub struct DepLatTable {
     cells: HashMap<(String, String, String), u8>,
     any_role: HashMap<(String, String), u8>,
     /// Cells of the readers of an upper result register (`result_high.cells`), same key.
+    #[cfg_attr(not(test), allow(dead_code))]
     cells_high: HashMap<(String, String, String), u8>,
     /// The producers whose upper result register is priced apart, and the floor of such a
     /// reader where no `cells_high` entry names it.
+    #[cfg_attr(not(test), allow(dead_code))]
     result_high: Option<(HashSet<String>, u8)>,
     /// The producer forms whose result is never read closer than their own number
     /// (`producer_forms`; empty for a table without the section).
@@ -213,6 +301,21 @@ pub struct DepLatTable {
     /// non-`URZ` source 3) at ptxas's census minimum `2` (silicon floor `1 | 1`), leaving
     /// `USHF.L.U32`, 2-source `ULOP3.LUT`, and non-in-place forms at `defaults.uniform` (13).
     pub uniform_forms: bool,
+    // ── Interned zero-allocation lookup tables (built once at table load) ──
+    class_ids: HashMap<String, u16>,
+    custom_roles: HashMap<String, u8>,
+    cells_fast: HashMap<(u16, u16, u8), u8>,
+    any_role_fast: HashMap<(u16, u16), u8>,
+    cells_high_fast: HashMap<(u16, u16, u8), u8>,
+    result_high_ids: Option<(Vec<u16>, u8)>,
+    mma_class_ids: Vec<u16>,
+    producer_forms_fast: Vec<ProducerFormFast>,
+    resource_pairs_fast: HashMap<(usize, u16, u16), u8>,
+    max_cell_l: u8,
+    max_cell_high_l: u8,
+    max_prod_form_l: u8,
+    max_res_non_mma: u8,
+    max_res_all: u8,
 }
 
 /// The bundled sm_120 table (ptxas census + silicon floors; see its `provenance`).
@@ -220,12 +323,38 @@ pub const SM120_TABLE: &str = include_str!("../tables/dep_latency_sm120.json");
 /// The bundled sm_103a table (B300 silicon K4-L + K4-L2 + K4-L3 stall floors; see its `provenance`).
 pub const SM103A_TABLE: &str = include_str!("../tables/dep_latency_sm103a.json");
 
+fn intern_class(map: &mut HashMap<String, u16>, name: &str) -> u16 {
+    if let Some(&id) = map.get(name) {
+        return id;
+    }
+    let id = map.len() as u16;
+    map.insert(name.to_string(), id);
+    id
+}
+
+fn intern_role(custom: &mut HashMap<String, u8>, role: &str) -> u8 {
+    if let Some(id) = parse_standard_role(role) {
+        return id;
+    }
+    if let Some(&id) = custom.get(role) {
+        return id;
+    }
+    let next = ROLE_CUSTOM_BASE.saturating_add(custom.len() as u8).min(UNKNOWN_ROLE - 1);
+    custom.insert(role.to_string(), next);
+    next
+}
+
 impl DepLatTable {
     pub fn from_json(text: &str) -> anyhow::Result<Self> {
         let j: TableJson = serde_json::from_str(text)?;
         let mut cells = HashMap::new();
         let mut any_role: HashMap<(String, String), u8> = HashMap::new();
         let mut measured = HashSet::new();
+        let mut class_ids: HashMap<String, u16> = HashMap::new();
+        let mut custom_roles: HashMap<String, u8> = HashMap::new();
+        let mut cells_fast: HashMap<(u16, u16, u8), u8> = HashMap::with_capacity(j.cells.len());
+        let mut any_role_fast: HashMap<(u16, u16), u8> = HashMap::new();
+        let mut max_cell_l: u8 = 0;
         for c in &j.cells {
             if c.silicon.is_some() {
                 measured.insert((c.producer.clone(), c.consumer.clone(), c.role.clone()));
@@ -233,10 +362,67 @@ impl DepLatTable {
             cells.insert((c.producer.clone(), c.consumer.clone(), c.role.clone()), c.l);
             let e = any_role.entry((c.producer.clone(), c.consumer.clone())).or_insert(0);
             *e = (*e).max(c.l);
+            let pid = intern_class(&mut class_ids, &c.producer);
+            let cid = intern_class(&mut class_ids, &c.consumer);
+            let rid = intern_role(&mut custom_roles, &c.role);
+            cells_fast.insert((pid, cid, rid), c.l);
+            let ef = any_role_fast.entry((pid, cid)).or_insert(0);
+            *ef = (*ef).max(c.l);
+            max_cell_l = max_cell_l.max(c.l);
         }
         let mut cells_high = HashMap::new();
+        let mut cells_high_fast = HashMap::new();
+        let mut max_cell_high_l: u8 = 0;
         for c in j.result_high.iter().flat_map(|r| r.cells.iter()) {
             cells_high.insert((c.producer.clone(), c.consumer.clone(), c.role.clone()), c.l);
+            let pid = intern_class(&mut class_ids, &c.producer);
+            let cid = intern_class(&mut class_ids, &c.consumer);
+            let rid = intern_role(&mut custom_roles, &c.role);
+            cells_high_fast.insert((pid, cid, rid), c.l);
+            max_cell_high_l = max_cell_high_l.max(c.l);
+        }
+        let result_high_ids = j.result_high.as_ref().map(|r| {
+            max_cell_high_l = max_cell_high_l.max(r.floor);
+            let ids = r.producers.iter().map(|p| intern_class(&mut class_ids, p)).collect();
+            (ids, r.floor)
+        });
+        let mma_class_ids: Vec<u16> = j.mma.classes.iter().map(|c| intern_class(&mut class_ids, c)).collect();
+        let mut max_prod_form_l: u8 = 0;
+        let producer_forms_fast: Vec<ProducerFormFast> = j
+            .producer_forms
+            .iter()
+            .map(|f| {
+                max_prod_form_l = max_prod_form_l.max(f.l);
+                ProducerFormFast {
+                    producer_id: intern_class(&mut class_ids, &f.producer),
+                    without: f.without.clone(),
+                    l: f.l,
+                    except: f
+                        .except
+                        .iter()
+                        .map(|e| (intern_class(&mut class_ids, &e.consumer), intern_role(&mut custom_roles, &e.role)))
+                        .collect(),
+                }
+            })
+            .collect();
+        let mut max_res_non_mma: u8 = 0;
+        let mut max_res_all: u8 = 0;
+        for r in &j.resources {
+            let mut rmax = r.spacing.unwrap_or(0);
+            if let Some(by) = &r.spacing_by_first {
+                for &v in by.values() {
+                    rmax = rmax.max(v);
+                }
+            }
+            if let Some(then) = &r.then {
+                for &v in then.values() {
+                    rmax = rmax.max(v);
+                }
+            }
+            max_res_all = max_res_all.max(rmax);
+            if r.name != "mma" {
+                max_res_non_mma = max_res_non_mma.max(rmax);
+            }
         }
         Ok(Self {
             arch: j.arch,
@@ -259,6 +445,20 @@ impl DepLatTable {
             measured,
             rows: None,
             uniform_forms: false,
+            class_ids,
+            custom_roles,
+            cells_fast,
+            any_role_fast,
+            cells_high_fast,
+            result_high_ids,
+            mma_class_ids,
+            producer_forms_fast,
+            resource_pairs_fast: HashMap::new(),
+            max_cell_l,
+            max_cell_high_l,
+            max_prod_form_l,
+            max_res_non_mma,
+            max_res_all,
         })
     }
 
@@ -286,6 +486,20 @@ impl DepLatTable {
             measured: HashSet::new(),
             rows: None,
             uniform_forms: false,
+            class_ids: HashMap::new(),
+            custom_roles: HashMap::new(),
+            cells_fast: HashMap::new(),
+            any_role_fast: HashMap::new(),
+            cells_high_fast: HashMap::new(),
+            result_high_ids: None,
+            mma_class_ids: Vec::new(),
+            producer_forms_fast: Vec::new(),
+            resource_pairs_fast: HashMap::new(),
+            max_cell_l: 0,
+            max_cell_high_l: 0,
+            max_prod_form_l: 0,
+            max_res_non_mma: 0,
+            max_res_all: 0,
         }
     }
 
@@ -296,6 +510,8 @@ impl DepLatTable {
     /// keeping every SM120 MMA distance legal.
     pub fn mma_and_barriers_sm120(arm_cycles: u8) -> Self {
         let mma_classes = vec!["HMMA".into(), "QMMA".into(), "IMMA".into(), "DMMA".into()];
+        let mut class_ids = HashMap::new();
+        let mma_class_ids: Vec<u16> = mma_classes.iter().map(|c: &String| intern_class(&mut class_ids, c)).collect();
         Self {
             arch: "sm_120".into(),
             cells: HashMap::new(),
@@ -327,6 +543,20 @@ impl DepLatTable {
             measured: HashSet::new(),
             rows: None,
             uniform_forms: false,
+            class_ids,
+            custom_roles: HashMap::new(),
+            cells_fast: HashMap::new(),
+            any_role_fast: HashMap::new(),
+            cells_high_fast: HashMap::new(),
+            result_high_ids: None,
+            mma_class_ids,
+            producer_forms_fast: Vec::new(),
+            resource_pairs_fast: HashMap::new(),
+            max_cell_l: 0,
+            max_cell_high_l: 0,
+            max_prod_form_l: 0,
+            max_res_non_mma: 0,
+            max_res_all: 16,
         }
     }
 
@@ -505,10 +735,17 @@ impl DepLatTable {
     pub(crate) fn lower_cell(&mut self, producer: &str, consumer: &str, role: &str, l: u8) {
         let key = |r: &str| (producer.to_string(), consumer.to_string(), r.to_string());
         if let Some(today) = self.cells.get(&key(role)).copied() {
+            let pid = intern_class(&mut self.class_ids, producer);
+            let cid = intern_class(&mut self.class_ids, consumer);
             if !role.ends_with('h') {
-                self.cells.entry(key(&format!("{role}h"))).or_insert(today);
+                let rh = format!("{role}h");
+                self.cells.entry(key(&rh)).or_insert(today);
+                let rh_id = intern_role(&mut self.custom_roles, &rh);
+                self.cells_fast.entry((pid, cid, rh_id)).or_insert(today);
             }
             self.cells.insert(key(role), l);
+            let rid = intern_role(&mut self.custom_roles, role);
+            self.cells_fast.insert((pid, cid, rid), l);
         }
     }
 
@@ -534,6 +771,54 @@ impl DepLatTable {
     /// An edition lowers the spacing of ONE pair of member classes of a resource.
     pub(crate) fn set_resource_pair(&mut self, ri: usize, first: &str, second: &str, l: u8) {
         self.resource_pairs.insert((ri, first.to_string(), second.to_string()), l);
+        let fid = intern_class(&mut self.class_ids, first);
+        let sid = intern_class(&mut self.class_ids, second);
+        self.resource_pairs_fast.insert((ri, fid, sid), l);
+    }
+
+    #[inline]
+    fn class_id(&self, class: &str) -> u16 {
+        self.class_ids.get(class).copied().unwrap_or(UNKNOWN_CLASS)
+    }
+
+    #[inline]
+    fn is_mma_class_id(&self, id: u16) -> bool {
+        id != UNKNOWN_CLASS && self.mma_class_ids.contains(&id)
+    }
+
+    /// Exact sound upper bound on any `Need::need` this table can produce for a kernel with or
+    /// without MMA instructions. Entries with `elapsed >= max_possible_need(has_mma)` can never
+    /// violate any latency / resource / barrier-arm / settle floor.
+    pub(crate) fn max_possible_need(&self, has_mma: bool) -> u8 {
+        if self.only_barriers {
+            return self.barrier_arm.min(CAP);
+        }
+        if self.rows.is_some() {
+            return CAP;
+        }
+        let mut reg_max = self
+            .defaults
+            .data
+            .max(self.defaults.guard)
+            .max(self.defaults.uguard.unwrap_or(self.defaults.guard))
+            .max(self.defaults.pred_operand)
+            .max(self.defaults.uniform)
+            .max(self.max_cell_l)
+            .max(self.max_cell_high_l)
+            .max(self.max_prod_form_l);
+        if has_mma {
+            reg_max = reg_max
+                .max(self.defaults.mma_input)
+                .max(self.mma.to_mma_accumulate)
+                .max(self.mma.to_data);
+        }
+        let mut m = reg_max.saturating_add(self.margin);
+        m = m.max(self.barrier_arm);
+        m = m.max(if has_mma { self.max_res_all } else { self.max_res_non_mma });
+        if crate::sync_class::enabled() || self.landing_rows {
+            m = m.max(if has_mma { 29 } else { 13 });
+        }
+        m.min(CAP)
     }
 
     /// The table's `arch` (`sm_120`, `sm_103a`, ...) names the SM number of the ISA table in use.
@@ -583,8 +868,157 @@ impl DepLatTable {
         }
     }
 
+    #[inline]
+    fn default_latency(&self, cons: &Instruction, cons_mma: bool, role: u8, key: u16) -> u8 {
+        if cons_mma {
+            self.defaults.mma_input
+        } else if (role == ROLE_G || role == ROLE_GC) && key >= KEY_UPRED {
+            self.defaults.uguard.unwrap_or(self.defaults.guard)
+        } else if role == ROLE_G
+            || role == ROLE_GC
+            || (role == ROLE_P
+                && (cons.opcode == "LDGSTS"
+                    || (crate::sync_class::enabled() && matches!(cons.opcode.as_str(), "VOTE" | "VOTEU"))))
+        {
+            self.defaults.guard
+        } else if role == ROLE_P {
+            self.defaults.pred_operand
+        } else if key >= KEY_UNI {
+            self.defaults.uniform
+        } else {
+            self.defaults.data
+        }
+    }
+
+    /// Zero-allocation latency lookup using interned class IDs and precomputed consumer roles.
+    #[allow(clippy::too_many_arguments)]
+    fn latency_fast(
+        &self,
+        prod: &Instruction,
+        cons: &Instruction,
+        prod_sem: &Sem,
+        cons_sem: &Sem,
+        key: u16,
+        roles: &[u8],
+        at: Option<(usize, usize)>,
+    ) -> (u8, bool) {
+        let pc_id = prod_sem.class_id;
+        let cc_id = cons_sem.class_id;
+        let cons_mma = cons_sem.is_mma_class;
+        if prod_sem.is_mma_class {
+            let acc = cons_mma && roles.iter().any(|&r| r == ROLE_R_BASE + 3 || r == ROLE_RH_BASE + 3);
+            return (if acc { self.mma.to_mma_accumulate } else { self.mma.to_data }, false);
+        }
+        if self.uniform_forms {
+            let pc = dep_class_str(prod);
+            if let Some(form_l) = self.uniform_form_latency(pc, cons, key) {
+                let row_min = if self.rows.is_some() {
+                    let cc = dep_class_str(cons);
+                    roles
+                        .iter()
+                        .filter_map(|&r| self.row_price(pc, cc, &role_to_string(r), prod, cons, at))
+                        .max()
+                } else {
+                    None
+                };
+                let l = row_min.unwrap_or(form_l).min(form_l);
+                return (l.saturating_add(self.margin).min(CAP), false);
+            }
+        }
+        let high_floor = if prod_sem.has_result_high
+            && key < KEY_PRED
+            && prod_sem.min_gpr_def < key
+            && prod_sem.defs.contains(&key)
+        {
+            self.result_high_ids.as_ref().map(|(_, floor)| *floor)
+        } else {
+            None
+        };
+        let form = prod_sem.producer_form_idx.map(|idx| &self.producer_forms_fast[idx]);
+        let has_rows = self.rows.is_some();
+        let known_pair = pc_id != UNKNOWN_CLASS && cc_id != UNKNOWN_CLASS;
+        let mut best: u8 = 0;
+        let mut defaulted = false;
+        for &role in roles {
+            let low = role_low(role);
+            let mut role_defaulted = false;
+            let mut l = if has_rows {
+                let pc = dep_class_str(prod);
+                let cc = dep_class_str(cons);
+                let rs = role_to_string(role);
+                if let Some(rl) = self.row_price(pc, cc, &rs, prod, cons, at) {
+                    rl
+                } else if known_pair {
+                    if let Some(&cl) = self.cells_fast.get(&(pc_id, cc_id, role)) {
+                        cl
+                    } else if let Some(&cl) = low.and_then(|lr| self.cells_fast.get(&(pc_id, cc_id, lr))) {
+                        cl
+                    } else if role == ROLE_STAR {
+                        if let Some(&al) = self.any_role_fast.get(&(pc_id, cc_id)) {
+                            al
+                        } else {
+                            role_defaulted = true;
+                            self.default_latency(cons, cons_mma, role, key)
+                        }
+                    } else {
+                        role_defaulted = true;
+                        self.default_latency(cons, cons_mma, role, key)
+                    }
+                } else {
+                    role_defaulted = true;
+                    self.default_latency(cons, cons_mma, role, key)
+                }
+            } else if known_pair {
+                if let Some(&cl) = self.cells_fast.get(&(pc_id, cc_id, role)) {
+                    cl
+                } else if let Some(&cl) = low.and_then(|lr| self.cells_fast.get(&(pc_id, cc_id, lr))) {
+                    cl
+                } else if role == ROLE_STAR {
+                    if let Some(&al) = self.any_role_fast.get(&(pc_id, cc_id)) {
+                        al
+                    } else {
+                        role_defaulted = true;
+                        self.default_latency(cons, cons_mma, role, key)
+                    }
+                } else {
+                    role_defaulted = true;
+                    self.default_latency(cons, cons_mma, role, key)
+                }
+            } else {
+                role_defaulted = true;
+                self.default_latency(cons, cons_mma, role, key)
+            };
+            if let Some(floor) = high_floor {
+                let own = if known_pair {
+                    self.cells_high_fast
+                        .get(&(pc_id, cc_id, role))
+                        .or_else(|| low.and_then(|lr| self.cells_high_fast.get(&(pc_id, cc_id, lr))))
+                } else {
+                    None
+                };
+                match own {
+                    Some(&h) => l = l.max(h),
+                    None if !role_defaulted => l = l.max(floor),
+                    None => {}
+                }
+            }
+            if let Some(f) = form {
+                let plain = role_plain(role);
+                let kept = f.except.iter().any(|&(ec, er)| ec == cc_id && er == plain);
+                if !kept && l < f.l {
+                    l = f.l;
+                    role_defaulted = false;
+                }
+            }
+            defaulted |= role_defaulted;
+            best = best.max(l);
+        }
+        (best.saturating_add(self.margin).min(CAP), defaulted)
+    }
+
     /// `latency` where the caller knows the two words' places in the kernel (`at`: producer, consumer) --
     /// `cell_rows` reads the vendor's own distance at the same two words there; nothing else does.
+    #[cfg(test)]
     fn latency_at(&self, prod: &Instruction, cons: &Instruction, key: u16, at: Option<(usize, usize)>) -> (u8, bool) {
         let pc = dep_class(prod);
         let cc = dep_class(cons);
@@ -747,19 +1181,31 @@ impl DepLatTable {
     /// `resource_spacing`, with the one difference an edition can make: a pair of member classes
     /// it names keeps ITS spacing instead of the resource's (a `then` spacing of another resource
     /// the holder belongs to still applies). Without an edition entry: `resource_spacing`.
-    fn resource_spacing_between(&self, prod: &Instruction, cons: &Instruction, ri: usize) -> u8 {
-        let base = self.resource_spacing(prod, ri);
-        if self.resource_pairs.is_empty() {
+    fn resource_spacing_between_fast(
+        &self,
+        prod: &Instruction,
+        prod_sem: &Sem,
+        cons_sem: &Sem,
+        ri: usize,
+    ) -> u8 {
+        let base = prod_sem
+            .res_base_spacing
+            .iter()
+            .find(|&&(r, _)| r == ri)
+            .map(|&(_, s)| s)
+            .unwrap_or_else(|| self.resource_spacing(prod, ri));
+        if self.resource_pairs_fast.is_empty() {
             return base;
         }
-        let Some(l) = self.resource_pairs.get(&(ri, dep_class(prod), dep_class(cons))) else {
+        let Some(&l) = self.resource_pairs_fast.get(&(ri, prod_sem.class_id, cons_sem.class_id)) else {
             return base;
         };
         let r = &self.resources[ri];
-        let (class, op) = (dep_class(prod), prod.opcode.as_str());
-        let mut best = (*l).max(1);
+        let class = dep_class_str(prod);
+        let op = prod.opcode.as_str();
+        let mut best = l.max(1);
         for other in self.resources.iter() {
-            if !other.members.iter().any(|m| m == &class || m == op) {
+            if !other.members.iter().any(|m| m == class || m == op) {
                 continue;
             }
             if let Some(v) = other.then.as_ref().and_then(|then| then.get(&r.name)) {
@@ -770,37 +1216,43 @@ impl DepLatTable {
     }
 }
 
-/// Producer / consumer class of the table (mirror of `tools/stallfloor/` and of the census
-/// miner): the base opcode with the distinctions the latencies were found to depend on.
-pub fn dep_class(insn: &Instruction) -> String {
+/// Zero-allocation producer / consumer class of the table.
+pub(crate) fn dep_class_str(insn: &Instruction) -> &str {
     let op = insn.opcode.as_str();
     let has = |m: &str| insn.modifiers.iter().any(|x| x == m);
     match op {
         "F2FP" => {
             if insn.modifiers.iter().any(|m| m.starts_with(".PACK")) {
-                "F2FP.PACK".into()
+                "F2FP.PACK"
             } else if insn.modifiers.iter().any(|m| m.starts_with(".UNPACK")) {
-                "F2FP.UNPACK".into()
+                "F2FP.UNPACK"
             } else {
-                op.into()
+                op
             }
         }
-        "IADD3" | "UIADD3" if has(".X") => format!("{op}.X"),
+        "IADD3" if has(".X") => "IADD3.X",
+        "UIADD3" if has(".X") => "UIADD3.X",
         "IMAD" => {
             if has(".WIDE") {
-                "IMAD.WIDE".into()
+                "IMAD.WIDE"
             } else if has(".HI") {
-                "IMAD.HI".into()
+                "IMAD.HI"
             } else {
                 // .MOV / .IADD / .SHL / .SHR are display aliases of the same word (the source text
                 // `IMAD R5, R5, 0x4, RZ` disassembles as IMAD.SHL): one class, whatever the spelling
-                op.into()
+                op
             }
         }
-        "HADD2" if has(".F32") => "HADD2.F32".into(),
-        "MOV" if has(".64") => "MOV.64".into(),
-        _ => op.into(),
+        "HADD2" if has(".F32") => "HADD2.F32",
+        "MOV" if has(".64") => "MOV.64",
+        _ => op,
     }
+}
+
+/// Producer / consumer class of the table (mirror of `tools/stallfloor/` and of the census
+/// miner): the base opcode with the distinctions the latencies were found to depend on.
+pub fn dep_class(insn: &Instruction) -> String {
+    dep_class_str(insn).to_string()
 }
 /// The registers an instruction defines, for the dependency walk: the scheduler's destinations
 /// ([`sp::dest_regs`]). BUG-491: a `CS2R` without `.32` defines the pair `Rd:Rd+1` there -- this
@@ -812,6 +1264,7 @@ fn dest_regs(ins: &Instruction) -> Vec<(bool, u16)> {
 
 /// `key` is a register ABOVE the first one of `prod`'s multi-register result (the high half of
 /// an `IMAD.WIDE` product, the second register of a `.64` result).
+#[cfg(test)]
 fn upper_result_register(prod: &Instruction, key: u16) -> bool {
     if key >= KEY_PRED {
         return false;
@@ -819,6 +1272,147 @@ fn upper_result_register(prod: &Instruction, key: u16) -> bool {
     let dests = dest_regs(prod);
     let gpr = |k: u16| dests.iter().any(|(uniform, d)| !*uniform && *d == k);
     gpr(key) && dests.iter().any(|(uniform, d)| !*uniform && *d < key)
+}
+
+/// Precomputed zero-allocation role IDs for one `(cons, key)` pair using pre-extracted
+/// wide-operand widths (`!is_def && width > 1`) and destination keys.
+fn roles_of_ids_into(
+    cons: &Instruction,
+    key: u16,
+    dests: &[(bool, u16)],
+    wide_use_widths: &[(u8, u16)],
+    out: &mut Vec<u8>,
+) {
+    let start = out.len();
+    let is_ctrl = sp::is_control_flow(cons.opcode.as_str());
+    if (KEY_PRED..KEY_UNI).contains(&key) || key >= KEY_UPRED {
+        let uniform = key >= KEY_UNI;
+        let n = if uniform { key - KEY_UPRED } else { key - KEY_PRED } as u8;
+        if let Some(g) = &cons.guard {
+            if g.pred == n && g.uniform == uniform {
+                out.push(if is_ctrl { ROLE_GC } else { ROLE_G });
+            }
+        }
+        let named = cons.operands.iter().any(|o| match o {
+            Operand::Pred { num, .. } => !uniform && *num == n,
+            Operand::UPred { num, .. } => uniform && *num == n,
+            _ => false,
+        });
+        if named {
+            out.push(if is_ctrl { ROLE_GC } else { ROLE_P });
+        }
+        if out.len() == start {
+            out.push(ROLE_STAR);
+        } else {
+            out[start..].sort_unstable();
+            let mut w = start + 1;
+            for r in (start + 1)..out.len() {
+                if out[r] != out[w - 1] {
+                    out[w] = out[r];
+                    w += 1;
+                }
+            }
+            out.truncate(w);
+        }
+        return;
+    }
+    let width_of = |base: u8| -> u16 {
+        if wide_use_widths.is_empty() {
+            1
+        } else {
+            wide_use_widths
+                .iter()
+                .filter(|&&(b, _)| b == base)
+                .map(|&(_, w)| w)
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        }
+    };
+    let mut npos: usize = 0;
+    for o in cons.operands.iter() {
+        let is_pred = matches!(o, Operand::Pred { .. } | Operand::UPred { .. });
+        let pos = npos;
+        if !is_pred {
+            npos += 1;
+        }
+        let pos_u8 = pos as u8;
+        match o {
+            Operand::Reg { num, .. } if *num != 255 && key < KEY_PRED => {
+                let b = *num as u16;
+                if key >= b && key < b + width_of(*num) {
+                    if pos == 0 && dests.contains(&(false, key)) {
+                        continue;
+                    }
+                    if pos < 32 {
+                        out.push(if key > b { ROLE_RH_BASE + pos_u8 } else { ROLE_R_BASE + pos_u8 });
+                    } else {
+                        out.push(ROLE_STAR);
+                    }
+                }
+            }
+            Operand::Addr { base_reg: Some(b), .. }
+            | Operand::Desc { base_reg: Some(b), .. }
+            | Operand::ConstMem { base_reg: Some(b), .. }
+                if key < KEY_PRED =>
+            {
+                let bb = *b as u16;
+                if *b != 255 && key >= bb && key < bb + width_of(*b).max(2) {
+                    if pos < 32 {
+                        out.push(if key > bb { ROLE_AH_BASE + pos_u8 } else { ROLE_A_BASE + pos_u8 });
+                    } else {
+                        out.push(ROLE_STAR);
+                    }
+                }
+            }
+            Operand::UReg { num, is_zero, .. } if !*is_zero && (KEY_UNI..KEY_UPRED).contains(&key) => {
+                if *num as u16 == key - KEY_UNI || (*num as u16) + 1 == key - KEY_UNI {
+                    out.push(if pos < 32 { ROLE_U_BASE + pos_u8 } else { ROLE_STAR });
+                }
+            }
+            Operand::Addr { ur_reg: Some(u), .. } | Operand::ConstMem { ur_reg: Some(u), .. }
+                if *u < 255 && (KEY_UNI..KEY_UPRED).contains(&key) =>
+            {
+                let rel = (key - KEY_UNI) as i32 - (*u as i32);
+                if rel == 0
+                    || (rel > 0
+                        && rel <= 6
+                        && matches!(cons.opcode.as_str(), "UTMALDG" | "UTMASTG" | "UBLKCP" | "CCTL" | "UTMACCTL"))
+                {
+                    out.push(if pos < 32 { ROLE_U_BASE + pos_u8 } else { ROLE_STAR });
+                }
+            }
+            Operand::Desc { ur_idx, .. } if *ur_idx < 255 && (KEY_UNI..KEY_UPRED).contains(&key) => {
+                if *ur_idx as u16 == key - KEY_UNI || (*ur_idx as u16) + 1 == key - KEY_UNI {
+                    out.push(if pos < 32 { ROLE_U_BASE + pos_u8 } else { ROLE_STAR });
+                }
+            }
+            Operand::Label(s) if (KEY_UNI..KEY_UPRED).contains(&key) => {
+                if let Some((u, is_pair)) = crate::sync_class::desc_label_ur(s) {
+                    let target = key - KEY_UNI;
+                    if u as u16 == target
+                        || ((is_pair || (pos == 5 && cons.opcode.starts_with("UTC"))) && (u as u16) + 1 == target)
+                    {
+                        out.push(if pos < 32 { ROLE_U_BASE + pos_u8 } else { ROLE_STAR });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.len() == start {
+        out.push(ROLE_STAR);
+    } else if out.len() - start > 1 {
+        out[start..].sort_unstable();
+        let mut w = start + 1;
+        for r in (start + 1)..out.len() {
+            if out[r] != out[w - 1] {
+                out[w] = out[r];
+                w += 1;
+            }
+        }
+        out.truncate(w);
+    }
 }
 
 /// Operand roles in which `cons` reads `key` (several when the register is named twice;
@@ -1006,26 +1600,53 @@ pub(crate) struct Sem {
     /// scoreboards the instruction waits on / sets (write or read barrier)
     pub(crate) bar_uses: Vec<u8>,
     pub(crate) bar_defs: Vec<u8>,
+    // ── Precomputed zero-allocation metadata for latency_fast / needs_of ──
+    class_id: u16,
+    is_mma_class: bool,
+    is_warp_mma: bool,
+    skip_raw_prod: bool,
+    is_settle_word: bool,
+    min_gpr_def: u16,
+    has_result_high: bool,
+    producer_form_idx: Option<usize>,
+    res_base_spacing: Vec<(usize, u8)>,
+    /// Flat buffer of `u8` role IDs for each key in `uses`, indexed by `use_role_spans`.
+    use_roles: Vec<u8>,
+    use_role_spans: Vec<(u16, u8)>,
+}
+
+impl Sem {
+    #[inline]
+    fn roles_for_use_idx(&self, idx: usize) -> &[u8] {
+        let (start, len) = self.use_role_spans[idx];
+        &self.use_roles[start as usize..(start as usize + len as usize)]
+    }
 }
 
 pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
+    let sync_on = crate::sync_class::enabled();
     insns
         .iter()
         .map(|ins| {
-            let mut uses: Vec<u16> = sp::src_regs(ins).into_iter().map(|(u, k)| key_of(u, k)).collect();
+            let (raw_dests, raw_srcs, rx_opt) = sp::dest_and_src_regs_with_rx(ins);
+            let mut uses: Vec<u16> = raw_srcs.iter().map(|&(u, k)| key_of(u, k)).collect();
             uses.sort_unstable();
             uses.dedup();
-            let mut defs: Vec<u16> = dest_regs(ins).into_iter().map(|(u, k)| key_of(u, k)).collect();
+            let mut defs: Vec<u16> = raw_dests.iter().map(|&(u, k)| key_of(u, k)).collect();
             defs.sort_unstable();
             defs.dedup();
             // PT / UPT / RZ / URZ never carry a dependency (`@!UPT UIADD3 URZ, ...` writes nothing).
             // On sm_103a UR63 is a real register (URZ is 255 / is_zero=true), never strip KEY_UNI + 63!
             uses.retain(|k| *k != 255 && *k != KEY_PRED + 7 && *k != KEY_UNI + 255 && *k != KEY_UPRED + 7);
             defs.retain(|k| *k != 255 && *k != KEY_PRED + 7 && *k != KEY_UNI + 255 && *k != KEY_UPRED + 7);
-            let (mut res_uses, mut res_defs) = t.resource_use_def(ins);
+            let (mut res_uses, mut res_defs) = if t.only_barriers {
+                (Vec::new(), Vec::new())
+            } else {
+                t.resource_use_def(ins)
+            };
             // CUBIT_SYNC_CLASSES: an instruction under `@!PT` never executes (ptxas's pads in
             // front of a run of `LDGSTS`, three `@!PT LDS RZ, [RZ]` at S01): no member of a pipe
-            if crate::sync_class::enabled() && crate::sync_class::never_executes(ins) {
+            if sync_on && crate::sync_class::never_executes(ins) {
                 uses.clear();
                 defs.clear();
                 res_uses.clear();
@@ -1052,7 +1673,84 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
                     bar_defs.push(ins.ctrl.read_bar);
                 }
             }
-            Sem { uses, defs, guarded: ins.guard.as_ref().is_some_and(|g| g.pred < 7), res_uses, res_defs, bar_uses, bar_defs }
+            let class_str = dep_class_str(ins);
+            let class_id = t.class_id(class_str);
+            let is_mma_class = t.is_mma_class_id(class_id);
+            let is_warp_mma = sp::is_warp_mma(ins.opcode.as_str());
+            let skip_raw_prod = !is_warp_mma && (left_to_its_barrier(ins) || t.is_variable(ins));
+            let is_settle_word = (sync_on || t.landing_rows) && !t.only_barriers && crate::sync_class::is_settle_word(ins);
+            let min_gpr_def = defs
+                .iter()
+                .copied()
+                .filter(|&k| k < KEY_PRED)
+                .min()
+                .unwrap_or(u16::MAX);
+            let has_result_high = t
+                .result_high_ids
+                .as_ref()
+                .is_some_and(|(prods, _)| class_id != UNKNOWN_CLASS && prods.contains(&class_id));
+            let producer_form_idx = if class_id == UNKNOWN_CLASS || t.producer_forms_fast.is_empty() {
+                None
+            } else {
+                t.producer_forms_fast.iter().position(|f| {
+                    f.producer_id == class_id
+                        && !f.without.iter().any(|m| ins.modifiers.iter().any(|x| x == m))
+                })
+            };
+            let res_base_spacing: Vec<(usize, u8)> = res_defs
+                .iter()
+                .map(|&ri| (ri, t.resource_spacing(ins, ri)))
+                .collect();
+
+            // Precompute consumer role IDs for every key in `uses` ONCE (zero reg_xfer during needs_of!).
+            let mut use_roles: Vec<u8> = Vec::with_capacity(uses.len());
+            let mut use_role_spans: Vec<(u16, u8)> = Vec::with_capacity(uses.len());
+            if !uses.is_empty() {
+                let needs_gpr_widths = uses.iter().any(|&k| k < KEY_PRED);
+                let mut wide_use_widths: Vec<(u8, u16)> = Vec::new();
+                if needs_gpr_widths {
+                    let rx_owned;
+                    let rx = match rx_opt.as_ref() {
+                        Some(rx) => rx,
+                        None => {
+                            rx_owned = crate::reg_liveness::reg_xfer(ins);
+                            &rx_owned
+                        }
+                    };
+                    for sp in &rx.spans {
+                        if !sp.is_def && sp.width > 1 {
+                            wide_use_widths.push((sp.base, sp.width as u16));
+                        }
+                    }
+                }
+                for &key in &uses {
+                    let start = use_roles.len() as u16;
+                    roles_of_ids_into(ins, key, &raw_dests, &wide_use_widths, &mut use_roles);
+                    let len = (use_roles.len() - start as usize) as u8;
+                    use_role_spans.push((start, len));
+                }
+            }
+
+            Sem {
+                uses,
+                defs,
+                guarded: ins.guard.as_ref().is_some_and(|g| g.pred < 7),
+                res_uses,
+                res_defs,
+                bar_uses,
+                bar_defs,
+                class_id,
+                is_mma_class,
+                is_warp_mma,
+                skip_raw_prod,
+                is_settle_word,
+                min_gpr_def,
+                has_result_high,
+                producer_form_idx,
+                res_base_spacing,
+                use_roles,
+                use_role_spans,
+            }
         })
         .collect()
 }
@@ -1070,38 +1768,86 @@ pub(crate) fn ends_key(sem: &Sem, k: u16) -> bool {
     }
 }
 
-/// OUT state of instruction `i` from its IN state: its own definitions (a guarded write
-/// does not kill the older ones), then every distance advanced by its stall.
-pub(crate) fn transfer(i: usize, st: &[Entry], sem: &Sem, stall: u8) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec::with_capacity(st.len() + sem.defs.len() + sem.res_defs.len());
-    for e in st {
-        if !ends_key(sem, e.0) {
-            out.push(*e);
+#[inline]
+fn defines_key(sem: &Sem, k: u16) -> bool {
+    if k >= KEY_BAR {
+        sem.bar_defs.contains(&((k - KEY_BAR) as u8))
+    } else if k >= KEY_RES {
+        sem.res_defs.contains(&((k - KEY_RES) as usize))
+    } else {
+        sem.defs.contains(&k)
+    }
+}
+
+/// OUT state of instruction `i` from its IN state, optionally pruning entries whose elapsed
+/// distance reaches `prune_at` (sound whenever no table requirement can exceed `prune_at`).
+pub(crate) fn transfer_pruned(i: usize, st: &[Entry], sem: &Sem, stall: u8, prune_at: Option<u8>) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::with_capacity(st.len() + sem.defs.len() + sem.res_defs.len() + sem.bar_defs.len());
+    let i_u32 = i as u32;
+    let new_elapsed = stall.min(CAP);
+    match prune_at {
+        Some(limit) => {
+            for &e in st {
+                let next_e = e.2.saturating_add(stall).min(CAP);
+                if next_e >= limit {
+                    continue;
+                }
+                if ends_key(sem, e.0) {
+                    continue;
+                }
+                if e.1 == i_u32 && defines_key(sem, e.0) {
+                    continue;
+                }
+                out.push((e.0, e.1, next_e));
+            }
+            if new_elapsed < limit {
+                for &k in &sem.defs {
+                    out.push((k, i_u32, new_elapsed));
+                }
+                for &r in &sem.res_defs {
+                    out.push((KEY_RES + r as u16, i_u32, new_elapsed));
+                }
+                for &b in &sem.bar_defs {
+                    out.push((KEY_BAR + b as u16, i_u32, new_elapsed));
+                }
+            }
         }
-    }
-    for k in &sem.defs {
-        out.retain(|e| !(e.0 == *k && e.1 == i as u32));
-        out.push((*k, i as u32, 0));
-    }
-    for r in &sem.res_defs {
-        let k = KEY_RES + *r as u16;
-        out.retain(|e| !(e.0 == k && e.1 == i as u32));
-        out.push((k, i as u32, 0));
-    }
-    for b in &sem.bar_defs {
-        let k = KEY_BAR + *b as u16;
-        out.retain(|e| !(e.0 == k && e.1 == i as u32));
-        out.push((k, i as u32, 0));
-    }
-    for e in out.iter_mut() {
-        e.2 = e.2.saturating_add(stall).min(CAP);
+        None => {
+            for &e in st {
+                if ends_key(sem, e.0) {
+                    continue;
+                }
+                if e.1 == i_u32 && defines_key(sem, e.0) {
+                    continue;
+                }
+                out.push((e.0, e.1, e.2.saturating_add(stall).min(CAP)));
+            }
+            for &k in &sem.defs {
+                out.push((k, i_u32, new_elapsed));
+            }
+            for &r in &sem.res_defs {
+                out.push((KEY_RES + r as u16, i_u32, new_elapsed));
+            }
+            for &b in &sem.bar_defs {
+                out.push((KEY_BAR + b as u16, i_u32, new_elapsed));
+            }
+        }
     }
     out.sort_unstable();
     out
 }
 
+/// OUT state of instruction `i` from its IN state: its own definitions (a guarded write
+/// does not kill the older ones), then every distance advanced by its stall.
+pub(crate) fn transfer(i: usize, st: &[Entry], sem: &Sem, stall: u8) -> Vec<Entry> {
+    transfer_pruned(i, st, sem, stall, None)
+}
+
 /// Pointwise minimum-merge of `b` into `a` (both sorted by (key, def)); true when `a` changed.
 pub(crate) fn merge(a: &mut Vec<Entry>, b: &[Entry]) -> bool {
+    if b.is_empty() || a.as_slice() == b {
+        return false;
+    }
     let mut changed = false;
     let mut out: Vec<Entry> = Vec::with_capacity(a.len().max(b.len()));
     let (mut i, mut j) = (0, 0);
@@ -1123,7 +1869,9 @@ pub(crate) fn merge(a: &mut Vec<Entry>, b: &[Entry]) -> bool {
             j += 1;
         }
     }
-    *a = out;
+    if changed {
+        *a = out;
+    }
     changed
 }
 
@@ -1133,6 +1881,15 @@ pub(crate) struct Analysis {
 }
 
 pub(crate) fn analyse(insns: &[Instruction], flow: &Flow, sem: &[Sem]) -> Analysis {
+    analyse_with_prune(insns, flow, sem, None)
+}
+
+pub(crate) fn analyse_with_prune(
+    insns: &[Instruction],
+    flow: &Flow,
+    sem: &[Sem],
+    prune_at: Option<u8>,
+) -> Analysis {
     let n = insns.len();
     let mut st: Vec<Option<Vec<Entry>>> = vec![None; n];
     if n == 0 {
@@ -1145,11 +1902,13 @@ pub(crate) fn analyse(insns: &[Instruction], flow: &Flow, sem: &[Sem]) -> Analys
     queued[0] = true;
     while let Some(i) = work.pop_front() {
         queued[i] = false;
-        let out = transfer(i, st[i].as_ref().unwrap(), &sem[i], insns[i].ctrl.stall);
-        for &s in &flow.succ[i] {
+        let out = transfer_pruned(i, st[i].as_ref().unwrap(), &sem[i], insns[i].ctrl.stall, prune_at);
+        let succs = &flow.succ[i];
+        if succs.len() == 1 {
+            let s = succs[0];
             let changed = match &mut st[s] {
                 None => {
-                    st[s] = Some(out.clone());
+                    st[s] = Some(out);
                     true
                 }
                 Some(cur) => merge(cur, &out),
@@ -1157,6 +1916,20 @@ pub(crate) fn analyse(insns: &[Instruction], flow: &Flow, sem: &[Sem]) -> Analys
             if changed && !queued[s] {
                 queued[s] = true;
                 work.push_back(s);
+            }
+        } else {
+            for &s in succs {
+                let changed = match &mut st[s] {
+                    None => {
+                        st[s] = Some(out.clone());
+                        true
+                    }
+                    Some(cur) => merge(cur, &out),
+                };
+                if changed && !queued[s] {
+                    queued[s] = true;
+                    work.push_back(s);
+                }
             }
         }
     }
@@ -1193,6 +1966,7 @@ pub struct Report {
 pub(crate) struct Need {
     pub(crate) key: u16,
     pub(crate) def: usize,
+    pub(crate) have: u8,
     pub(crate) need: u8,
     pub(crate) kind: &'static str,
     pub(crate) res: Option<usize>,
@@ -1200,51 +1974,62 @@ pub(crate) struct Need {
     pub(crate) defaulted: bool,
 }
 
-/// Every requirement instruction `c` puts on the reaching definitions in `st`.
-pub(crate) fn needs_of(
+/// Every requirement instruction `c` puts on the reaching definitions in `st`, written into `out`.
+pub(crate) fn needs_of_into(
     insns: &[Instruction],
     sem: &[Sem],
     t: &DepLatTable,
     c: usize,
     st: &[Entry],
     defaulted: &mut Option<&mut HashSet<String>>,
-) -> Vec<Need> {
-    let mut out = Vec::new();
+    out: &mut Vec<Need>,
+) {
+    out.clear();
     let cons = &insns[c];
+    let csem = &sem[c];
     for e in st {
-        let (key, d) = (e.0, e.1 as usize);
+        let (key, d, have) = (e.0, e.1 as usize, e.2);
         let prod = &insns[d];
+        let psem = &sem[d];
         if key >= KEY_BAR {
-            if sem[c].bar_uses.contains(&((key - KEY_BAR) as u8)) && d != c {
-                out.push(Need { key, def: d, need: t.barrier_arm, kind: "barrier-arm", res: None, defaulted: false });
+            if csem.bar_uses.contains(&((key - KEY_BAR) as u8)) && d != c {
+                out.push(Need { key, def: d, have, need: t.barrier_arm, kind: "barrier-arm", res: None, defaulted: false });
             }
             continue;
         }
         if key >= KEY_RES {
             let ri = (key - KEY_RES) as usize;
-            if sem[c].res_uses.contains(&ri) {
-                out.push(Need { key, def: d, need: t.resource_spacing_between(prod, cons, ri), kind: "resource", res: Some(ri), defaulted: false });
+            if csem.res_uses.contains(&ri) {
+                out.push(Need {
+                    key,
+                    def: d,
+                    have,
+                    need: t.resource_spacing_between_fast(prod, psem, csem, ri),
+                    kind: "resource",
+                    res: Some(ri),
+                    defaulted: false,
+                });
             }
             continue;
         }
         // a scoreboarded producer is synchronised by its barrier, a variable-latency class
         // without one is the allocator's (and the scoreboard verifier's) business
-        let mma = sp::is_warp_mma(prod.opcode.as_str());
-        if !mma && (left_to_its_barrier(prod) || t.is_variable(prod)) {
+        if psem.skip_raw_prod {
             continue;
         }
-        if sem[c].uses.contains(&key) {
-            let (l, dflt) = t.latency_at(prod, cons, key, Some((d, c)));
+        if let Some(use_idx) = csem.uses.iter().position(|&k| k == key) {
+            let roles = csem.roles_for_use_idx(use_idx);
+            let (l, dflt) = t.latency_fast(prod, cons, psem, csem, key, roles, Some((d, c)));
             if l == 0 {
                 continue;
             }
             // a defaulted pair is worth naming only where the default could bind (within 16 cycles of it)
-            if dflt && e.2 < l.saturating_add(16) {
+            if dflt && have < l.saturating_add(16) {
                 if let Some(set) = defaulted.as_deref_mut() {
-                    set.insert(format!("{} -> {}", dep_class(prod), dep_class(cons)));
+                    set.insert(format!("{} -> {}", dep_class_str(prod), dep_class_str(cons)));
                 }
             }
-            out.push(Need { key, def: d, need: l, kind: "raw", res: None, defaulted: dflt });
+            out.push(Need { key, def: d, have, need: l, kind: "raw", res: None, defaulted: dflt });
         }
         // No write-after-write rule: fixed-latency writes land in issue order. The census has an ALU
         // overwriter one cycle behind the producer it overwrites in every family (`LOP3 R12, ...` /
@@ -1257,18 +2042,17 @@ pub(crate) fn needs_of(
     // every fixed-latency result in flight, whether the word reads it or not
     // (`sync_class::settle_need`: ptxas's distances in the served MoE cubin).
     // (`landing_rows`: the same rows by name, without the switch -- CUBIT_SCHED2_MEMSTALL=table)
-    if (crate::sync_class::enabled() || t.landing_rows) && !t.only_barriers && crate::sync_class::is_settle_word(cons) {
+    if csem.is_settle_word {
         for e in st {
-            let (key, d) = (e.0, e.1 as usize);
+            let (key, d, have) = (e.0, e.1 as usize, e.2);
             if key >= KEY_RES || d == c {
                 continue;
             }
-            let prod = &insns[d];
-            let mma = sp::is_warp_mma(prod.opcode.as_str());
-            if !mma && (left_to_its_barrier(prod) || t.is_variable(prod)) {
+            let psem = &sem[d];
+            if psem.skip_raw_prod {
                 continue;
             }
-            let what = if mma {
+            let what = if psem.is_warp_mma {
                 crate::sync_class::Landing::Mma
             } else if (KEY_PRED..KEY_UNI).contains(&key) || key >= KEY_UPRED {
                 crate::sync_class::Landing::Predicate
@@ -1277,11 +2061,24 @@ pub(crate) fn needs_of(
             };
             if let Some(l) = crate::sync_class::settle_need(cons, what) {
                 if !out.iter().any(|n| n.def == d && n.need >= l) {
-                    out.push(Need { key, def: d, need: l, kind: "settle", res: None, defaulted: false });
+                    out.push(Need { key, def: d, have, need: l, kind: "settle", res: None, defaulted: false });
                 }
             }
         }
     }
+}
+
+/// Every requirement instruction `c` puts on the reaching definitions in `st`.
+pub(crate) fn needs_of(
+    insns: &[Instruction],
+    sem: &[Sem],
+    t: &DepLatTable,
+    c: usize,
+    st: &[Entry],
+    defaulted: &mut Option<&mut HashSet<String>>,
+) -> Vec<Need> {
+    let mut out = Vec::new();
+    needs_of_into(insns, sem, t, c, st, defaulted, &mut out);
     out
 }
 
@@ -1289,22 +2086,28 @@ pub(crate) fn elapsed_in(st: &[Entry], key: u16, def: usize) -> Option<u8> {
     st.binary_search_by(|e| (e.0, e.1).cmp(&(key, def as u32))).ok().map(|i| st[i].2)
 }
 
+fn has_mma_insn(insns: &[Instruction], t: &DepLatTable) -> bool {
+    insns.iter().any(|x| sp::is_warp_mma(x.opcode.as_str()) || t.is_mma_class(x.opcode.as_str()))
+}
+
 /// Read-only: every fixed-latency dependency below its table latency on some path.
 pub fn check(insns: &[Instruction], t: &DepLatTable) -> Vec<Violation> {
     let flow = build_flow(insns);
     let sem = semantics(insns, t);
-    let an = analyse(insns, &flow, &sem);
+    let max_need = t.max_possible_need(has_mma_insn(insns, t));
+    let an = analyse_with_prune(insns, &flow, &sem, Some(max_need));
     let mut out = Vec::new();
+    let mut needs_buf = Vec::new();
     for c in 0..insns.len() {
         let Some(st) = &an.ins[c] else { continue };
-        for nd in needs_of(insns, &sem, t, c, st, &mut None) {
-            let have = elapsed_in(st, nd.key, nd.def).unwrap_or(CAP);
-            if have < nd.need {
+        needs_of_into(insns, &sem, t, c, st, &mut None, &mut needs_buf);
+        for nd in &needs_buf {
+            if nd.have < nd.need {
                 out.push(Violation {
                     producer: nd.def,
                     consumer: c,
                     key: nd.key,
-                    have,
+                    have: nd.have,
                     need: nd.need,
                     kind: match nd.res {
                         Some(ri) => t.resources[ri].name.clone(),
@@ -1402,6 +2205,9 @@ pub(crate) fn edge_of(insns: &[Instruction], sem: &[Sem], t: &DepLatTable, c: us
 /// With them every requirement of the table is reachable by stalls alone on straight-line text.
 /// Hand-scheduled (`[CC]`) neighbours are left alone (the legaliser reports what it cannot place).
 pub fn pads_needed(insns: &[Instruction], t: &DepLatTable) -> Vec<(usize, usize)> {
+    if !insns.iter().any(|x| !x.hand_sched && sp::is_warp_mma(x.opcode.as_str())) {
+        return Vec::new();
+    }
     let sem = semantics(insns, t);
     let mut out = Vec::new();
     for i in 0..insns.len().saturating_sub(1) {
@@ -1427,8 +2233,16 @@ fn room(insn: &Instruction) -> u8 {
 
 /// Raise the stalls in front of consumer `c` on the linear path so that the distance from
 /// `def` reaches `need`: the instruction right before `c` first, then backwards down to the
-/// producer itself. Returns the cycles that could not be placed.
-fn raise_linear(insns: &mut [Instruction], binding: &mut [bool], def: usize, c: usize, mut deficit: u8, rep: &mut Report) -> u8 {
+/// producer itself. Updates `prefix[j+1..=c]` so O(1) prefix-sum distances stay exact.
+fn raise_linear_prefix(
+    insns: &mut [Instruction],
+    binding: &mut [bool],
+    prefix: &mut [u32],
+    def: usize,
+    c: usize,
+    mut deficit: u8,
+    rep: &mut Report,
+) -> u8 {
     let mut j = c;
     while deficit > 0 && j > def {
         j -= 1;
@@ -1438,6 +2252,9 @@ fn raise_linear(insns: &mut [Instruction], binding: &mut [bool], def: usize, c: 
             binding[j] = true;
             rep.raised += 1;
             rep.added_cycles += add as usize;
+            for p in &mut prefix[(j + 1)..=c] {
+                *p += add as u32;
+            }
             deficit -= add;
         }
     }
@@ -1470,8 +2287,19 @@ fn raise_linear(insns: &mut [Instruction], binding: &mut [bool], def: usize, c: 
 /// is found; a pair written on two paths by one instruction each may be missed).
 pub fn blind_spots(insns: &[Instruction]) -> Vec<(usize, &'static str)> {
     let mut out = Vec::new();
-    // last text-order writer of every general register
-    let mut last_def: HashMap<u16, usize> = HashMap::new();
+    let has_64bit_pair = insns.iter().any(|ins| {
+        (ins.opcode == "IADD" && ins.modifiers.iter().any(|m| m == ".64"))
+            || ins.operands.iter().any(|o| {
+                matches!(
+                    o,
+                    Operand::Desc { base_reg: Some(_), base_reg_suffix: Some(sfx), .. }
+                    | Operand::Addr { base_reg: Some(_), base_reg_suffix: Some(sfx), .. }
+                        if sfx == "64" || sfx == ".64"
+                )
+            })
+    });
+    // last text-order writer of every general register (only maintained when a 64-bit pair exists)
+    let mut last_def: [u32; 255] = [u32::MAX; 255];
     for (i, ins) in insns.iter().enumerate() {
         let first_upred = matches!(ins.operands.first(), Some(Operand::UPred { num, .. }) if *num < 7);
         let first_pred = matches!(ins.operands.first(), Some(Operand::Pred { num, .. }) if *num < 7);
@@ -1484,39 +2312,42 @@ pub fn blind_spots(insns: &[Instruction]) -> Vec<(usize, &'static str)> {
         if full.starts_with("BRA.DIV") || full.starts_with("BRA.CONV") || ins.opcode == "BRX" || ins.opcode == "JMX" {
             out.push((i, "a branch the flow graph does not follow / whose uniform operand is not read"));
         }
-        // 64-bit operands: the upper register is not in the use set
-        let mut pairs: Vec<u8> = Vec::new();
-        for o in &ins.operands {
-            match o {
-                Operand::Desc { base_reg: Some(b), base_reg_suffix: Some(sfx), .. }
-                | Operand::Addr { base_reg: Some(b), base_reg_suffix: Some(sfx), .. }
-                    if sfx == "64" || sfx == ".64" =>
-                {
-                    pairs.push(*b)
-                }
-                _ => {}
-            }
-        }
-        if ins.opcode == "IADD" && ins.modifiers.iter().any(|m| m == ".64") {
-            for o in ins.operands.iter().skip(1) {
-                if let Operand::Reg { num, .. } = o {
-                    pairs.push(*num);
+        if has_64bit_pair {
+            // 64-bit operands: the upper register is not in the use set
+            let mut pairs: Vec<u8> = Vec::new();
+            for o in &ins.operands {
+                match o {
+                    Operand::Desc { base_reg: Some(b), base_reg_suffix: Some(sfx), .. }
+                    | Operand::Addr { base_reg: Some(b), base_reg_suffix: Some(sfx), .. }
+                        if sfx == "64" || sfx == ".64" =>
+                    {
+                        pairs.push(*b)
+                    }
+                    _ => {}
                 }
             }
-        }
-        for b in pairs {
-            if b >= 254 {
-                continue;
+            if ins.opcode == "IADD" && ins.modifiers.iter().any(|m| m == ".64") {
+                for o in ins.operands.iter().skip(1) {
+                    if let Operand::Reg { num, .. } = o {
+                        pairs.push(*num);
+                    }
+                }
             }
-            let (lo, hi) = (last_def.get(&u16::from(b)), last_def.get(&(u16::from(b) + 1)));
-            if lo != hi {
-                out.push((i, "a 64-bit operand whose halves have different producers: the upper register is not read"));
-                break;
+            for b in pairs {
+                if b >= 254 {
+                    continue;
+                }
+                let lo = last_def[b as usize];
+                let hi = last_def[b as usize + 1];
+                if lo != hi {
+                    out.push((i, "a 64-bit operand whose halves have different producers: the upper register is not read"));
+                    break;
+                }
             }
-        }
-        for (uniform, k) in dest_regs(ins) {
-            if !uniform && k < 255 {
-                last_def.insert(k, i);
+            for (uniform, k) in dest_regs(ins) {
+                if !uniform && k < 255 {
+                    last_def[k as usize] = i as u32;
+                }
             }
         }
     }
@@ -1548,59 +2379,71 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
     }
     let flow = build_flow(insns);
     let sem = semantics(insns, t);
+    let max_need = t.max_possible_need(has_mma_insn(insns, t));
     let mut binding = vec![false; n];
     let mut defaulted: HashSet<String> = HashSet::new();
+    let mut needs_buf: Vec<Need> = Vec::new();
 
-    // Phase 1 — the fall-through paths, tight: one forward walk with the linear reaching
-    // definitions (reset where the text is not an execution path).
+    // Phase 1 — the fall-through paths, tight: one forward walk with O(1) prefix-sum distances
+    // and exact `max_need` pruning (reset where the text is not an execution path).
     {
-        let mut st: Vec<Entry> = Vec::new(); // elapsed is recomputed from the stalls: only (key, def) is used
+        let mut st: Vec<Entry> = Vec::new();
+        let mut prefix: Vec<u32> = vec![0; n + 1];
+        let max_need_u32 = max_need as u32;
         for c in 0..n {
-            let needs = needs_of(insns, &sem, t, c, &st, &mut None);
-            for nd in needs {
-                // distance on the text from the producer to c
-                let mut have: u32 = 0;
-                for k in nd.def..c {
-                    have += insns[k].ctrl.stall as u32;
-                    if have >= CAP as u32 {
-                        break;
-                    }
-                }
+            if c > 0 {
+                prefix[c] = prefix[c - 1] + insns[c - 1].ctrl.stall as u32;
+                let pc = prefix[c];
+                st.retain(|e| pc - prefix[e.1 as usize] < max_need_u32);
+            }
+            needs_of_into(insns, &sem, t, c, &st, &mut None, &mut needs_buf);
+            for nd in &needs_buf {
+                let have = (prefix[c] - prefix[nd.def]).min(CAP as u32);
                 if (have as u8) < nd.need && have < CAP as u32 {
-                    let _ = raise_linear(insns, &mut binding, nd.def, c, nd.need - have as u8, &mut rep);
+                    let _ = raise_linear_prefix(insns, &mut binding, &mut prefix, nd.def, c, nd.need - have as u8, &mut rep);
                 }
             }
             if flow.falls[c] {
-                st = transfer(c, &st, &sem[c], 0);
+                st = transfer_pruned(c, &st, &sem[c], 0, None);
             } else {
                 st.clear();
             }
         }
     }
 
-    // Phase 2 — every path: dataflow, repair the first violating consumer on each offending
-    // predecessor edge, repeat. Stalls only grow.
+    // Phase 2 — every path: pruned dataflow (preserving `rep.defaulted` bit-for-bit via
+    // `max_need + 16`), repair the first violating consumer on each offending predecessor edge,
+    // update incrementally on DAG regions (exact fallback to full `analyse_with_prune` on cycles).
+    let phase2_prune = if max_need.saturating_add(16) < CAP {
+        Some(max_need + 16)
+    } else {
+        None
+    };
     let max_rounds = 4 * n + 64;
+    let mut an = analyse_with_prune(insns, &flow, &sem, phase2_prune);
+    let mut out_cache: Option<Vec<Option<Vec<Entry>>>> = None;
+    let mut dirty_in = vec![false; n];
+    let mut dirty_out = vec![false; n];
+    let mut modified_q: Vec<usize> = Vec::new();
     loop {
         rep.rounds += 1;
-        let an = analyse(insns, &flow, &sem);
         let mut fixed_any = false;
         let mut pending: Vec<Violation> = Vec::new();
+        modified_q.clear();
         'scan: for c in 0..n {
             let Some(st) = &an.ins[c] else { continue };
             let mut dref = Some(&mut defaulted);
-            let needs = needs_of(insns, &sem, t, c, st, &mut dref);
+            needs_of_into(insns, &sem, t, c, st, &mut dref, &mut needs_buf);
             let mut touched = false;
-            for nd in needs {
-                let have = elapsed_in(st, nd.key, nd.def).unwrap_or(CAP);
-                if have >= nd.need {
+            for nd in &needs_buf {
+                if nd.have >= nd.need {
                     continue;
                 }
                 // repair on every predecessor edge that carries the definition too early
                 let mut placed_all = true;
                 for &p in &flow.pred[c] {
                     let Some(pst) = &an.ins[p] else { continue };
-                    let out = transfer(p, pst, &sem[p], insns[p].ctrl.stall);
+                    let out = transfer_pruned(p, pst, &sem[p], insns[p].ctrl.stall, phase2_prune);
                     let Some(e) = elapsed_in(&out, nd.key, nd.def) else { continue };
                     if e >= nd.need {
                         continue;
@@ -1617,6 +2460,7 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
                             rep.added_cycles += add as usize;
                             deficit -= add;
                             touched = true;
+                            modified_q.push(q);
                         }
                         if deficit == 0 || q == nd.def {
                             break;
@@ -1637,7 +2481,7 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
                         producer: nd.def,
                         consumer: c,
                         key: nd.key,
-                        have,
+                        have: nd.have,
                         need: nd.need,
                         kind: match nd.res {
                             Some(ri) => t.resources[ri].name.clone(),
@@ -1649,7 +2493,7 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
             }
             if touched {
                 fixed_any = true;
-                break 'scan; // distances changed: analyse again
+                break 'scan; // distances changed: update dataflow
             }
         }
         if !fixed_any {
@@ -1659,6 +2503,110 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
         if rep.rounds > max_rounds {
             rep.unresolved = check(insns, t);
             break;
+        }
+
+        // Exact localized DAG propagation from `modified_q`; falls back to full `analyse_with_prune`
+        // if propagation touches a loop header or back-edge.
+        let just_initialized = out_cache.is_none();
+        let oc = out_cache.get_or_insert_with(|| {
+            (0..n)
+                .map(|i| {
+                    an.ins[i]
+                        .as_deref()
+                        .map(|st| transfer_pruned(i, st, &sem[i], insns[i].ctrl.stall, phase2_prune))
+                })
+                .collect()
+        });
+        let mut hit_cycle = false;
+        let mut rem_dirty = 0usize;
+        let mut min_dirty = n;
+        if just_initialized {
+            for &q in &modified_q {
+                for &s in &flow.succ[q] {
+                    if s <= q {
+                        hit_cycle = true;
+                        break;
+                    }
+                    if !dirty_in[s] {
+                        dirty_in[s] = true;
+                        rem_dirty += 1;
+                        min_dirty = min_dirty.min(s);
+                    }
+                }
+                if hit_cycle {
+                    break;
+                }
+            }
+        } else {
+            for &q in &modified_q {
+                if !dirty_out[q] {
+                    dirty_out[q] = true;
+                    rem_dirty += 1;
+                    min_dirty = min_dirty.min(q);
+                }
+            }
+        }
+        if !hit_cycle && rem_dirty > 0 {
+            for i in min_dirty..n {
+                if rem_dirty == 0 {
+                    break;
+                }
+                if dirty_in[i] {
+                    dirty_in[i] = false;
+                    rem_dirty -= 1;
+                    if flow.pred[i].iter().any(|&p| p >= i) {
+                        hit_cycle = true;
+                        break;
+                    }
+                    let mut new_in: Option<Vec<Entry>> = if i == 0 { Some(Vec::new()) } else { None };
+                    for &p in &flow.pred[i] {
+                        if let Some(pout) = oc[p].as_deref() {
+                            match &mut new_in {
+                                None => new_in = Some(pout.to_vec()),
+                                Some(cur) => {
+                                    merge(cur, pout);
+                                }
+                            }
+                        }
+                    }
+                    if new_in != an.ins[i] {
+                        an.ins[i] = new_in;
+                        if !dirty_out[i] {
+                            dirty_out[i] = true;
+                            rem_dirty += 1;
+                        }
+                    }
+                }
+                if dirty_out[i] {
+                    dirty_out[i] = false;
+                    rem_dirty -= 1;
+                    let new_out = an.ins[i]
+                        .as_deref()
+                        .map(|st| transfer_pruned(i, st, &sem[i], insns[i].ctrl.stall, phase2_prune));
+                    if new_out != oc[i] {
+                        oc[i] = new_out;
+                        for &s in &flow.succ[i] {
+                            if s <= i {
+                                hit_cycle = true;
+                                break;
+                            }
+                            if !dirty_in[s] {
+                                dirty_in[s] = true;
+                                rem_dirty += 1;
+                            }
+                        }
+                        if hit_cycle {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if hit_cycle {
+            dirty_in.fill(false);
+            dirty_out.fill(false);
+            an = analyse_with_prune(insns, &flow, &sem, phase2_prune);
+            out_cache = None;
         }
     }
 

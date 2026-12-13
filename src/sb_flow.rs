@@ -239,7 +239,7 @@ impl Walker<'_> {
     fn ldgsts_unwaited_after_bar(&self, bar_i: usize, bar_f: Facts, p: usize, wb: u8, mode: Correlate) -> Option<bool> {
         let insns = self.insns;
         let mut seen: HashSet<(usize, Facts)> = HashSet::new();
-        let mut work: Vec<(usize, Facts)> = self.flow.succ_mode(bar_i, bar_f, mode);
+        let mut work: Vec<(usize, Facts)> = self.flow.succ_mode(bar_i, bar_f, mode).into_iter().collect();
         if work.is_empty() {
             return Some(true);
         }

@@ -361,15 +361,27 @@ impl MicroJitCompiler {
                     scheduling_pass::apply_convergence_barriers(&mut raw_sass, &insns);
                 }
 
-                // 9. Legality check over scheduled instructions.
+                // 9. Legality check over scheduled instructions (typed fast path; full JSON on failure).
                 let (legality_report, legality_ok) = if opts.check_legality {
-                    let rep = legality::report(
-                        kernel_name,
-                        &insns,
-                        Some(&self.table),
-                        &self.dep_table,
-                    );
-                    let ok = evaluate_legality_ok(&rep, &insns, opts.sync_classes);
+                    let data = legality::check_typed(&insns, Some(&self.table), &self.dep_table);
+                    let ok = evaluate_legality_ok_typed(&data, &insns, opts.sync_classes);
+                    let rep = if ok {
+                        serde_json::json!({
+                            "schema": legality::SCHEMA,
+                            "kernel": kernel_name,
+                            "instructions": insns.len(),
+                            "sync_classes": opts.sync_classes,
+                            "ok": true,
+                        })
+                    } else {
+                        legality::format_report(
+                            kernel_name,
+                            &insns,
+                            Some(&self.table),
+                            &self.dep_table,
+                            &data,
+                        )
+                    };
                     (Some(rep), ok)
                 } else {
                     (None, true)
@@ -403,7 +415,7 @@ impl MicroJitCompiler {
                 code: raw_sass.clone(),
                 meta,
                 mercury_stub: None,
-                opcodes: Some(insns.iter().map(|i| i.opcode_full.clone()).collect()),
+                opcodes: None,
             };
             let ef_flags = if opts.arch_ef_flags != 0 {
                 opts.arch_ef_flags
@@ -727,10 +739,8 @@ fn scan_max_registers(insns: &[Instruction]) -> (u8, u8) {
             }
         }
         // Fold multi-register spans from scheduler transfer sets (e.g. LDG.128, LDTM.x8, LDCU.64, RET R20:R21).
-        for (is_u, k) in scheduling_pass::dest_regs(insn)
-            .into_iter()
-            .chain(scheduling_pass::src_regs(insn))
-        {
+        let (dests, srcs) = scheduling_pass::dest_and_src_regs(insn);
+        for (is_u, k) in dests.into_iter().chain(srcs) {
             if k < 255 {
                 if is_u {
                     max_ureg = max_ureg.max(k as u8);
@@ -743,67 +753,59 @@ fn scan_max_registers(insns: &[Instruction]) -> (u8, u8) {
     (max_reg, max_ureg)
 }
 
-fn evaluate_legality_ok(
-    rep: &serde_json::Value,
+fn evaluate_legality_ok_typed(
+    data: &legality::LegalityCheck,
     insns: &[Instruction],
     sync_classes: bool,
 ) -> bool {
-    let sb_findings = rep["scoreboard"]["findings"]
-        .as_array()
-        .map_or(0, Vec::len);
-    let sb_counts_zero = rep["scoreboard"]["raw"].as_u64().unwrap_or(0) == 0
-        && rep["scoreboard"]["war"].as_u64().unwrap_or(0) == 0
-        && rep["scoreboard"]["recycle_stale"].as_u64().unwrap_or(0) == 0
-        && rep["scoreboard"]["wrap_raw"].as_u64().unwrap_or(0) == 0
-        && rep["scoreboard"]["wrap_war"].as_u64().unwrap_or(0) == 0
-        && rep["scoreboard"]["wrap_recycle"].as_u64().unwrap_or(0) == 0
-        && rep["scoreboard"]["waw"].as_u64().unwrap_or(0) == 0;
-    let store_overwrites = rep["store_paths"]["findings"]
-        .as_array()
-        .map_or(0, Vec::len);
-    let dep_violations = rep["dep"]["findings"]
-        .as_array()
-        .map_or(0, Vec::len);
+    let sb_counts_zero = data.rep.raw == 0
+        && data.rep.war == 0
+        && data.rep.recycle == 0
+        && data.rep.wrap_raw == 0
+        && data.rep.wrap_war == 0
+        && data.rep.wrap_recycle == 0
+        && data.rep.waw == 0;
+    if !data.sb.is_empty()
+        || !sb_counts_zero
+        || !data.store_paths.is_empty()
+        || !data.viol.is_empty()
+    {
+        return false;
+    }
 
     // Check blind spots: under sync_classes=true, `sync_class` explicitly tracks
     // uniform predicate defs (UISETP/VOTEU/UPLOP3/etc.), predicate-result LOP3,
     // and split 64-bit address/operand pairs — only genuinely unmodeled ops fail.
-    let mut unhandled_blind = 0usize;
-    if let Some(blind_arr) = rep["dep"]["blind"].as_array() {
-        for item in blind_arr {
-            if !sync_classes {
-                unhandled_blind += 1;
-                continue;
-            }
-            let at = item["at"].as_u64().map(|v| v as usize);
-            let why = item["why"].as_str().unwrap_or("");
-            let covered_by_sync = if why.contains("uniform predicate is defined") {
-                at.and_then(|i| insns.get(i)).is_some_and(|ins| {
-                    scheduling_pass::dest_regs(ins)
-                        .iter()
-                        .any(|&(u, k)| u && k >= scheduling_pass::UPRED_KEY)
-                })
-            } else if why.contains("predicate-result LOP3") {
-                at.and_then(|i| insns.get(i)).is_some_and(|ins| {
-                    scheduling_pass::dest_regs(ins)
-                        .iter()
-                        .any(|&(u, k)| !u && k >= scheduling_pass::PRED_KEY)
-                })
-            } else if why.contains("64-bit operand whose halves have different producers") {
-                at.and_then(|i| insns.get(i)).is_some_and(|ins| {
-                    !sync_class::wide_address_uses(ins).is_empty()
-                        || !sync_class::wide_operand_uses(ins).is_empty()
-                })
-            } else {
-                false
-            };
-            if !covered_by_sync {
-                unhandled_blind += 1;
-            }
+    for &(at, why) in &data.blind {
+        if !sync_classes {
+            return false;
+        }
+        let covered_by_sync = if why.contains("uniform predicate is defined") {
+            insns.get(at).is_some_and(|ins| {
+                scheduling_pass::dest_regs(ins)
+                    .iter()
+                    .any(|&(u, k)| u && k >= scheduling_pass::UPRED_KEY)
+            })
+        } else if why.contains("predicate-result LOP3") {
+            insns.get(at).is_some_and(|ins| {
+                scheduling_pass::dest_regs(ins)
+                    .iter()
+                    .any(|&(u, k)| !u && k >= scheduling_pass::PRED_KEY)
+            })
+        } else if why.contains("64-bit operand whose halves have different producers") {
+            insns.get(at).is_some_and(|ins| {
+                !sync_class::wide_address_uses(ins).is_empty()
+                    || !sync_class::wide_operand_uses(ins).is_empty()
+            })
+        } else {
+            false
+        };
+        if !covered_by_sync {
+            return false;
         }
     }
 
-    sb_findings == 0 && sb_counts_zero && store_overwrites == 0 && dep_violations == 0 && unhandled_blind == 0
+    true
 }
 
 fn build_kernel_meta(
@@ -1273,6 +1275,7 @@ mod tests {
         let compiler = MicroJitCompiler::global_sm103a().unwrap();
         let sass_32 = build_synthetic_kernel(32);
         let sass_128 = build_synthetic_kernel(128);
+        let sass_256 = build_synthetic_kernel(256);
         let opts = CompileOptions::default();
 
         // Warm up caches and allocator.
@@ -1282,24 +1285,32 @@ mod tests {
         let w128 = compiler.compile_sass("bench_128", &sass_128, &opts).unwrap();
         assert_eq!(w128.insn_count, 128);
         assert!(w128.legality_ok, "bench_128 legality: {:?}", w128.legality_report);
+        let w256 = compiler.compile_sass("bench_256", &sass_256, &opts).unwrap();
+        assert_eq!(w256.insn_count, 256);
+        assert!(w256.legality_ok, "bench_256 legality: {:?}", w256.legality_report);
 
         let iters = if cfg!(debug_assertions) { 5 } else { 50 };
         let mut times_32 = Vec::with_capacity(iters);
         let mut times_128 = Vec::with_capacity(iters);
+        let mut times_256 = Vec::with_capacity(iters);
         for _ in 0..iters {
             times_32.push(compiler.compile_sass("bench_32", &sass_32, &opts).unwrap().compile_us);
             times_128.push(compiler.compile_sass("bench_128", &sass_128, &opts).unwrap().compile_us);
+            times_256.push(compiler.compile_sass("bench_256", &sass_256, &opts).unwrap().compile_us);
         }
         times_32.sort_by(|a, b| a.total_cmp(b));
         times_128.sort_by(|a, b| a.total_cmp(b));
+        times_256.sort_by(|a, b| a.total_cmp(b));
         let med_32 = times_32[times_32.len() / 2];
         let med_128 = times_128[times_128.len() / 2];
+        let med_256 = times_256[times_256.len() / 2];
 
         eprintln!(
-            "microjit warm compile median ({} mode): 32-insn = {:.1} us, 128-insn = {:.1} us",
+            "microjit warm compile median ({} mode): 32-insn = {:.1} us, 128-insn = {:.1} us, 256-insn = {:.1} us",
             if cfg!(debug_assertions) { "debug" } else { "release" },
             med_32,
-            med_128
+            med_128,
+            med_256
         );
 
         // Enforce sub-2ms warm 32-insn compile budget in --release builds.

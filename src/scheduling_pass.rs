@@ -1533,7 +1533,13 @@ fn issue_pipe(insn: &Instruction) -> Option<(u8, u8)> {
 /// (loads, etc.) are synchronised by the consumer's `wait_mask`, not a stall.
 /// Both register/uniform and predicate RAW deps are considered (predicate latency
 /// follows the carry/branch model used elsewhere in this pass).
-fn sched2_raw_deficit(insns: &[Instruction], st: &SchedulerState, cons: usize, ref_clock: usize) -> u8 {
+fn sched2_raw_deficit_cached(
+    insns: &[Instruction],
+    st: &SchedulerState,
+    cons: usize,
+    cons_srcs: &[(bool, u16)],
+    ref_clock: usize,
+) -> u8 {
     if cons >= insns.len() { return 0; }
     let cons_is_ctrl = is_control_flow(insns[cons].opcode.as_str());
     // A cooperative MMA reads its A/B fragments with a longer input latency than a plain
@@ -1548,7 +1554,7 @@ fn sched2_raw_deficit(insns: &[Instruction], st: &SchedulerState, cons: usize, r
             .and_then(|s| s.parse().ok()).unwrap_or(7usize)
     };
     let mut need: usize = 0;
-    for (is_u, reg) in src_regs(&insns[cons]) {
+    for &(is_u, reg) in cons_srcs {
         if reg >= PRED_KEY {
             // predicate RAW
             if let Some(pd) = st.pred_defs.get((reg - PRED_KEY) as usize).and_then(|d| d.as_ref()) {
@@ -1580,12 +1586,9 @@ fn sched2_raw_deficit(insns: &[Instruction], st: &SchedulerState, cons: usize, r
 }
 
 /// RULE 2 helper: does the NEXT instruction read a result this instruction writes?
-fn sched2_next_insn_depends(insns: &[Instruction], i: usize) -> bool {
-    let j = i + 1;
-    if j >= insns.len() { return false; }
-    let dsts = dest_regs(&insns[i]);
+fn sched2_next_insn_depends_cached(dsts: &[(bool, u16)], next_srcs: &[(bool, u16)]) -> bool {
     if dsts.is_empty() { return false; }
-    src_regs(&insns[j]).iter().any(|s| dsts.contains(s))
+    next_srcs.iter().any(|s| dsts.contains(s))
 }
 
 /// Whether ptxas's drainless MMA discipline is active for `table`:
@@ -2017,6 +2020,72 @@ pub(crate) fn dest_regs(insn: &Instruction) -> Vec<(bool, u16)> {
         }
     }
     out
+}
+
+pub(crate) fn dest_regs_with_xfer(
+    insn: &Instruction,
+    rx: &crate::reg_liveness::RegXfer,
+    px: &crate::pred_liveness::PredXfer,
+) -> Vec<(bool, u16)> {
+    let mut out = dest_regs_plain(insn);
+    if crate::sync_class::enabled() && !crate::sync_class::owns_operands(insn) && !is_store(insn.opcode.as_str()) {
+        if let Some((defs, _)) = crate::sync_class::certified_xfer_from(insn, rx, px) {
+            for k in defs {
+                if !out.contains(&k) { out.push(k); }
+            }
+        }
+        for p in crate::sync_class::predicate_register_xfer(insn).0 {
+            let k = (false, PRED_KEY + p as u16);
+            if !out.contains(&k) { out.push(k); }
+        }
+    }
+    out
+}
+
+pub(crate) fn dest_and_src_regs_with_rx(
+    insn: &Instruction,
+) -> (Vec<(bool, u16)>, Vec<(bool, u16)>, Option<crate::reg_liveness::RegXfer>) {
+    let mut dests = dest_regs_plain(insn);
+    let mut srcs = src_regs_plain(insn);
+    let mut rx_out = None;
+    if crate::sync_class::enabled() && !crate::sync_class::owns_operands(insn) {
+        let rx = crate::reg_liveness::reg_xfer(insn);
+        let px = crate::pred_liveness::pred_xfer(insn, crate::pred_liveness::XferMode::Strict);
+        if let Some((defs, uses)) = crate::sync_class::certified_xfer_from(insn, &rx, &px) {
+            if !is_store(insn.opcode.as_str()) {
+                for k in defs {
+                    if !dests.contains(&k) { dests.push(k); }
+                }
+            }
+            for k in uses {
+                if !srcs.contains(&k) { srcs.push(k); }
+            }
+        }
+        rx_out = Some(rx);
+        let (pdefs, puses) = crate::sync_class::predicate_register_xfer(insn);
+        if !is_store(insn.opcode.as_str()) {
+            for p in pdefs {
+                let k = (false, PRED_KEY + p as u16);
+                if !dests.contains(&k) { dests.push(k); }
+            }
+        }
+        for p in puses {
+            let k = (false, PRED_KEY + p as u16);
+            if !srcs.contains(&k) { srcs.push(k); }
+        }
+        for k in crate::sync_class::wide_address_uses(insn) {
+            if !srcs.contains(&k) { srcs.push(k); }
+        }
+        for k in crate::sync_class::wide_operand_uses(insn) {
+            if !srcs.contains(&k) { srcs.push(k); }
+        }
+    }
+    (dests, srcs, rx_out)
+}
+
+pub(crate) fn dest_and_src_regs(insn: &Instruction) -> (Vec<(bool, u16)>, Vec<(bool, u16)>) {
+    let (d, s, _) = dest_and_src_regs_with_rx(insn);
+    (d, s)
 }
 
 /// The scheduler's own destination convention (see `dest_regs`).
@@ -2514,7 +2583,11 @@ fn mem_addr_base_regs(insn: &Instruction) -> Vec<(bool, u8)> {
 /// then as load data — common in gather loops — is classified per live-range, not
 /// conflated). Conservative: only the address-BASE of a memory op seeds the taint (a
 /// store's DATA does not), so the output-store path does not taint the dequant loads.
-fn compute_addr_feeding(insns: &[Instruction]) -> Vec<bool> {
+fn compute_addr_feeding_cached(
+    insns: &[Instruction],
+    all_dests: &[Vec<(bool, u16)>],
+    all_srcs: &[Vec<(bool, u16)>],
+) -> Vec<bool> {
     let n = insns.len();
     let mut feeds = vec![false; n];
     let mut tg = [false; 256];
@@ -2522,7 +2595,7 @@ fn compute_addr_feeding(insns: &[Instruction]) -> Vec<bool> {
     for i in (0..n).rev() {
         let insn = &insns[i];
         let op = insn.opcode.as_str();
-        let dests = dest_regs(insn);
+        let dests = &all_dests[i];
         let dest_tainted = dests.iter().any(|(u, r)| {
             if *u { (*r as usize) < 256 && tu[*r as usize] }
             else { (*r as usize) < 256 && tg[*r as usize] }
@@ -2531,13 +2604,13 @@ fn compute_addr_feeding(insns: &[Instruction]) -> Vec<bool> {
             feeds[i] = true;
         }
         // Kill: this instruction defines its dests; taint above comes from uses above.
-        for (u, r) in &dests {
+        for (u, r) in dests {
             if *u { if (*r as usize) < 256 { tu[*r as usize] = false; } }
             else if (*r as usize) < 256 { tg[*r as usize] = false; }
         }
         // Propagate: an instruction computing an address-feeding value taints its sources.
         if dest_tainted {
-            for (u, r) in src_regs(insn) {
+            for &(u, r) in &all_srcs[i] {
                 if u { if (r as usize) < 256 { tu[r as usize] = true; } }
                 else if r < PRED_KEY { tg[r as usize] = true; }
             }
@@ -2553,7 +2626,7 @@ fn compute_addr_feeding(insns: &[Instruction]) -> Vec<bool> {
         // store DATA so the load producing it isn't batched either. GLOBAL stores (`STG`)
         // are final outputs — NOT tainted (so the PV dequant loads stay batchable).
         if matches!(op, "STS" | "STSM" | "STL") {
-            for (u, r) in src_regs(insn) {
+            for &(u, r) in &all_srcs[i] {
                 if u { if (r as usize) < 256 { tu[r as usize] = true; } }
                 else if r < PRED_KEY { tg[r as usize] = true; }
             }
@@ -2594,12 +2667,21 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             && x.ctrl.stall == 1 && x.ctrl.read_bar == 7
     }).collect();
 
+    // Precompute per-instruction `(dest_regs, src_regs)` once for the whole scheduling pass.
+    let mut all_dests: Vec<Vec<(bool, u16)>> = Vec::with_capacity(insns.len());
+    let mut all_srcs: Vec<Vec<(bool, u16)>> = Vec::with_capacity(insns.len());
+    for ins in insns.iter() {
+        let (d, s) = dest_and_src_regs(ins);
+        all_dests.push(d);
+        all_srcs.push(s);
+    }
+
     // CUBIT_SCHED2: loads whose result feeds a memory address are kept out of barrier
     // batches (one barrier each) so a gather pointer never reads a stale address at high
     // occupancy. Disable-able via CUBIT_SCHED2_ADDRBATCH=1 for A/B.
     let addr_feeding: Vec<bool> = if st.sched2
         && (explicit_cfg || std::env::var("CUBIT_SCHED2_ADDRBATCH").ok().as_deref() != Some("1")) {
-        compute_addr_feeding(insns)
+        compute_addr_feeding_cached(insns, &all_dests, &all_srcs)
     } else {
         vec![false; insns.len()]
     };
@@ -2677,7 +2759,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // GPU and UNBOUNDED under load — see tools/ldc_latency_validate.py).
             let hand_bar = insns[i].ctrl.write_bar;
             let hand_bar = (hand_bar < NUM_BARRIERS as u8).then_some(hand_bar);
-            record_defs(&mut st, &insns[i], i, hand_bar, issue_clock);
+            record_defs_cached(&mut st, &insns[i], &all_dests[i], i, hand_bar, issue_clock);
             if insns[i].ctrl.write_bar < NUM_BARRIERS as u8 {
                 st.mark_pending(insns[i].ctrl.write_bar);
             }
@@ -2710,8 +2792,8 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
         let can_wait  = insn_can_set_wait_mask(&insns[i], table);
         let can_write = insn_can_set_write_bar(&insns[i], table);
 
-        let srcs = src_regs(&insns[i]);
-        for (is_uniform, reg) in &srcs {
+        let srcs = &all_srcs[i];
+        for (is_uniform, reg) in srcs {
             let def = if *is_uniform {
                 st.ureg_defs.get(*reg as usize).and_then(|d| d.as_ref())
             } else if *reg >= PRED_KEY {
@@ -2774,8 +2856,8 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
         // Example: LDC.64 R2 writes R2:R3, then MOV R3 writes R3 — without
         // WAW check, LDC.64's late writeback overwrites MOV's R3 value.
         {
-            let dsts = dest_regs(&insns[i]);
-            for (is_uniform, reg) in &dsts {
+            let dsts = &all_dests[i];
+            for (is_uniform, reg) in dsts {
                 let def = if *is_uniform {
                     st.ureg_defs.get(*reg as usize).and_then(|d| d.as_ref())
                 } else if *reg < PRED_KEY {
@@ -3237,7 +3319,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
         }
 
         // Record definitions
-        record_defs(&mut st, &insns[i], i, assigned_barrier, issue_clock);
+        record_defs_cached(&mut st, &insns[i], &all_dests[i], i, assigned_barrier, issue_clock);
 
         // ── CUBIT_SCHED2 stage-3 rules: stall placement (1), branch (3), yield (2) ──
         let mut spaced_compute = false;
@@ -3250,7 +3332,11 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             } else {
                 // RULE 1: charge the binding RAW latency to the gap BEFORE the next
                 // instruction (the deficit), now that i (and all prior) are recorded.
-                let deficit = if st.dep_lat { 0 } else { sched2_raw_deficit(insns, &st, i + 1, issue_clock) };
+                let deficit = if st.dep_lat || i + 1 >= insns.len() {
+                    0
+                } else {
+                    sched2_raw_deficit_cached(insns, &st, i + 1, &all_srcs[i + 1], issue_clock)
+                };
                 let mut s = insns[i].ctrl.stall.max(deficit).max(1);
                 // Issue-throughput spacing: consecutive same-pipe ops (global/shared
                 // memory, IMAD.WIDE) are spaced regardless of data deps.
@@ -3279,7 +3365,8 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // stalls {3,4,5,7,9} (where ptxas holds the warp even with no i+1 dependence).
             if !st.no_yield {
                 let s = insns[i].ctrl.stall;
-                let next_dep = sched2_next_insn_depends(insns, i);
+                let next_dep = i + 1 < insns.len()
+                    && sched2_next_insn_depends_cached(&all_dests[i], &all_srcs[i + 1]);
                 let mut clear = s == 0 || s >= 12 || (next_dep && s >= 4) || spaced_compute;
                 if st.yield_lut {
                     let wb = assigned_barrier.is_some()
@@ -3321,7 +3408,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
                 // without the latency legaliser: the instruction in front of a reconvergence point /
                 // a dispatch carries what has to land (ptxas: S07 in front of BSYNC / CALL, S04 in
                 // front of BRX); with the legaliser the distances hold on every path
-                let dests = dest_regs(&insns[i]);
+                let dests = &all_dests[i];
                 let what = if is_warp_mma(op) {
                     crate::sync_class::Landing::Mma
                 } else if dests.iter().all(|(u, k)| if *u { *k >= UPRED_KEY } else { *k >= PRED_KEY }) {
@@ -3448,6 +3535,14 @@ pub fn report_hazards(insns: &[Instruction]) -> Vec<HazardReport> {
 /// [`report_hazards`], and the reads its `NOT waited` findings name: (address, uniform register?,
 /// register).
 fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::collections::HashSet<(u32, bool, u16)>) {
+    let pred_flow = crate::store_paths::Flow::new(insns);
+    hazards_in_text_order_with_flow(insns, &pred_flow)
+}
+
+fn hazards_in_text_order_with_flow(
+    insns: &[Instruction],
+    pred_flow: &crate::store_paths::Flow<'_>,
+) -> (Vec<HazardReport>, std::collections::HashSet<(u32, bool, u16)>) {
     // Build the replay sequence: linear, plus one replay of the first conditional
     // backward-branch loop body (to surface loop-carried deps).
     let mut seq: Vec<usize> = (0..insns.len()).collect();
@@ -3471,10 +3566,15 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
         }
     }
 
-    // Predicate-invariant flow view: detects when a producer and a text-order reader sit in
-    // mutually exclusive warp-specialized roles (`@P0 BRA` / `@!P0 BRA`, `@UP0 BRA`, `BRA.U UP0`)
-    // guarded by a predicate that is never rewritten on any path leaving the producer.
-    let pred_flow = crate::store_paths::Flow::new(insns);
+    // Precompute per-instruction `(dest_regs, src_regs)` once for linear + replay walk.
+    let mut all_dests: Vec<Vec<(bool, u16)>> = Vec::with_capacity(insns.len());
+    let mut all_srcs: Vec<Vec<(bool, u16)>> = Vec::with_capacity(insns.len());
+    for ins in insns {
+        let (d, s) = dest_and_src_regs(ins);
+        all_dests.push(d);
+        all_srcs.push(s);
+    }
+
     let mut gpr_owner: [Option<(usize, Option<u8>, usize)>; 256] = [None; 256];
     let mut ureg_owner: [Option<(usize, Option<u8>, usize)>; 264] = [None; 264];
     // BUG-110: a barrier may be armed by a WHOLE BATCH of producers between
@@ -3539,7 +3639,7 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
             }
         }
         // 2) check sources.
-        for (is_u, reg) in src_regs(insn) {
+        for &(is_u, reg) in &all_srcs[i] {
             if reg >= PRED_KEY { continue; } // predicate — no barrier mechanism
             let owner = if is_u { ureg_owner.get(reg as usize).copied().flatten() }
                         else { gpr_owner[reg as usize] };
@@ -3590,7 +3690,7 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
             if let Some(g) = &insn.guard {
                 if !g.uniform && g.pred < 7 { flag_srcs.push(g.pred); }
             }
-            for (is_u, reg) in src_regs(insn) {
+            for &(is_u, reg) in &all_srcs[i] {
                 if !is_u && (PRED_KEY..PRED_KEY + 7).contains(&reg) { flag_srcs.push((reg - PRED_KEY) as u8); }
             }
             flag_srcs.sort_unstable();
@@ -3617,7 +3717,7 @@ fn hazards_in_text_order(insns: &[Instruction]) -> (Vec<HazardReport>, std::coll
         }
         // 3) record defs.
         let wb = if insn.ctrl.write_bar < NUM_BARRIERS as u8 { Some(insn.ctrl.write_bar) } else { None };
-        for (is_u, reg) in dest_regs(insn) {
+        for &(is_u, reg) in &all_dests[i] {
             if reg >= PRED_KEY {
                 // predicate defs for the BUG-062 flag-latency audit: only the
                 // silicon-measured producer classes (ISETP*/PLOP3* family of the
@@ -3712,11 +3812,12 @@ pub struct PathHazards {
 /// walk's, as it was.
 pub fn report_hazards_on_paths(insns: &[Instruction]) -> PathHazards {
     let n = insns.len();
-    let (_, walk) = hazards_in_text_order(insns);
     let none = |walk_only: usize| PathHazards { added: Vec::new(), on_paths: 0, both: 0, walk_only };
     if n == 0 {
-        return none(walk.len());
+        return none(0);
     }
+    let flow = crate::store_paths::Flow::new(insns);
+    let (_, walk) = hazards_in_text_order_with_flow(insns, &flow);
     let key = |is_u: bool, reg: u16| -> Option<usize> {
         if reg >= PRED_KEY {
             None
@@ -3726,17 +3827,19 @@ pub fn report_hazards_on_paths(insns: &[Instruction]) -> PathHazards {
             ((reg as usize) < 256).then_some(reg as usize)
         }
     };
+    // Precompute per-instruction dest_keys and src_keys ONCE before the fixpoint loop.
+    let mut dest_keys: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut src_keys: Vec<Vec<(bool, u16, usize)>> = Vec::with_capacity(n);
     // the pairs: one for every register a scoreboarded producer writes
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     let mut of_key: Vec<Vec<usize>> = vec![Vec::new(); 256 + 72];
     let mut of_bar: [Vec<usize>; NUM_BARRIERS] = std::array::from_fn(|_| Vec::new());
     let mut of_word: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, x) in insns.iter().enumerate() {
-        if x.ctrl.write_bar >= NUM_BARRIERS as u8 {
-            continue;
-        }
-        for (is_u, reg) in dest_regs(x) {
-            if let Some(k) = key(is_u, reg) {
+        let (dests, srcs) = dest_and_src_regs(x);
+        let dkeys: Vec<usize> = dests.into_iter().filter_map(|(is_u, reg)| key(is_u, reg)).collect();
+        if x.ctrl.write_bar < NUM_BARRIERS as u8 {
+            for &k in &dkeys {
                 let id = pairs.len();
                 pairs.push((k, i));
                 of_key[k].push(id);
@@ -3744,6 +3847,12 @@ pub fn report_hazards_on_paths(insns: &[Instruction]) -> PathHazards {
                 of_word[i].push(id);
             }
         }
+        let skeys: Vec<(bool, u16, usize)> = srcs
+            .into_iter()
+            .filter_map(|(is_u, reg)| key(is_u, reg).map(|k| (is_u, reg, k)))
+            .collect();
+        dest_keys.push(dkeys);
+        src_keys.push(skeys);
     }
     if pairs.is_empty() {
         return none(walk.len());
@@ -3764,41 +3873,48 @@ pub fn report_hazards_on_paths(insns: &[Instruction]) -> PathHazards {
             }
         }
     };
-    let flow = crate::store_paths::Flow::new(insns);
     let run_df = |correlate: bool| -> Option<std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>>> {
-        let mut state: std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>> = std::collections::HashMap::new();
+        use std::collections::hash_map::Entry;
+        let mut state: std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>> = std::collections::HashMap::with_capacity(n);
         let f0 = crate::store_paths::Facts::default();
         state.insert((0, f0), vec![0u64; words]);
         let mut work: Vec<(usize, crate::store_paths::Facts)> = vec![(0, f0)];
+        let mut s = vec![0u64; words];
         while let Some((j, f)) = work.pop() {
-            let mut s = state[&(j, f)].clone();
+            s.copy_from_slice(&state[&(j, f)]);
             let runs = crate::store_paths::executes(&insns[j], f) && !crate::sync_class::never_executes(&insns[j]);
             if runs {
                 waited(&mut s, &insns[j]);
-                for (is_u, reg) in dest_regs(&insns[j]) {
-                    if let Some(k) = key(is_u, reg) {
-                        clear(&mut s, &of_key[k]);
-                    }
+                for &k in &dest_keys[j] {
+                    clear(&mut s, &of_key[k]);
                 }
                 for &id in &of_word[j] {
                     s[id / 64] |= 1u64 << (id % 64);
                 }
             }
             for (t, g) in flow.succ(j, f, correlate) {
-                let is_new = !state.contains_key(&(t, g));
-                if is_new && correlate && state.len() >= crate::store_paths::FACT_STATE_BUDGET {
-                    return None;
-                }
-                let entry = state.entry((t, g)).or_insert_with(|| vec![0u64; words]);
-                let mut grew = is_new;
-                for (a, b) in entry.iter_mut().zip(&s) {
-                    if *b & !*a != 0 {
-                        *a |= *b;
-                        grew = true;
+                let len_before = state.len();
+                match state.entry((t, g)) {
+                    Entry::Vacant(v) => {
+                        if correlate && len_before >= crate::store_paths::FACT_STATE_BUDGET {
+                            return None;
+                        }
+                        v.insert(s.clone());
+                        work.push((t, g));
                     }
-                }
-                if grew {
-                    work.push((t, g));
+                    Entry::Occupied(mut o) => {
+                        let entry = o.get_mut();
+                        let mut grew = false;
+                        for (a, b) in entry.iter_mut().zip(&s) {
+                            if *b & !*a != 0 {
+                                *a |= *b;
+                                grew = true;
+                            }
+                        }
+                        if grew {
+                            work.push((t, g));
+                        }
+                    }
                 }
             }
         }
@@ -3835,8 +3951,7 @@ pub fn report_hazards_on_paths(insns: &[Instruction]) -> PathHazards {
             continue;
         }
         waited(&mut s, x);
-        for (is_u, reg) in src_regs(x) {
-            let Some(k) = key(is_u, reg) else { continue };
+        for &(is_u, reg, k) in &src_keys[j] {
             let pending: Vec<usize> = of_key[k].iter().copied().filter(|&id| (s[id / 64] >> (id % 64)) & 1 == 1).collect();
             let Some(&first) = pending.first() else { continue };
             let read = (x.addr, is_u, reg);
@@ -3993,26 +4108,35 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
             }
         }
     };
-    // the registers a word rewrites when it executes
-    let rewrites = |x: &Instruction| -> Vec<(bool, u16, usize)> {
-        if never(x) {
-            return Vec::new();
-        }
-        dest_regs(x).into_iter().filter_map(|(is_u, reg)| key(is_u, reg).map(|k| (is_u, reg, k))).collect()
-    };
+    // Precompute the registers each word rewrites once before the fixpoint loop.
+    let rewrite_keys: Vec<Vec<(bool, u16, usize)>> = insns
+        .iter()
+        .map(|x| {
+            if never(x) {
+                Vec::new()
+            } else {
+                dest_regs(x)
+                    .into_iter()
+                    .filter_map(|(is_u, reg)| key(is_u, reg).map(|k| (is_u, reg, k)))
+                    .collect()
+            }
+        })
+        .collect();
     let flow = crate::store_paths::Flow::new(insns);
     let run_war_df = |correlate: bool| -> Option<std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>>> {
-        let mut state: std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>> = std::collections::HashMap::new();
+        use std::collections::hash_map::Entry;
+        let mut state: std::collections::HashMap<(usize, crate::store_paths::Facts), Vec<u64>> = std::collections::HashMap::with_capacity(n);
         let f0 = crate::store_paths::Facts::default();
         state.insert((0, f0), vec![0u64; words]);
         let mut work: Vec<(usize, crate::store_paths::Facts)> = vec![(0, f0)];
+        let mut s = vec![0u64; words];
         while let Some((j, f)) = work.pop() {
-            let mut s = state[&(j, f)].clone();
+            s.copy_from_slice(&state[&(j, f)]);
             let runs = crate::store_paths::executes(&insns[j], f) && !never(&insns[j]);
             if runs {
                 waited(&mut s, &insns[j]);
                 if !skipped(&insns[j]) {
-                    for (_, _, k) in rewrites(&insns[j]) {
+                    for &(_, _, k) in &rewrite_keys[j] {
                         clear(&mut s, &of_key[k]);
                     }
                 }
@@ -4021,20 +4145,28 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
                 }
             }
             for (t, g) in flow.succ(j, f, correlate) {
-                let is_new = !state.contains_key(&(t, g));
-                if is_new && correlate && state.len() >= crate::store_paths::FACT_STATE_BUDGET {
-                    return None;
-                }
-                let entry = state.entry((t, g)).or_insert_with(|| vec![0u64; words]);
-                let mut grew = is_new;
-                for (a, b) in entry.iter_mut().zip(&s) {
-                    if *b & !*a != 0 {
-                        *a |= *b;
-                        grew = true;
+                let len_before = state.len();
+                match state.entry((t, g)) {
+                    Entry::Vacant(v) => {
+                        if correlate && len_before >= crate::store_paths::FACT_STATE_BUDGET {
+                            return None;
+                        }
+                        v.insert(s.clone());
+                        work.push((t, g));
                     }
-                }
-                if grew {
-                    work.push((t, g));
+                    Entry::Occupied(mut o) => {
+                        let entry = o.get_mut();
+                        let mut grew = false;
+                        for (a, b) in entry.iter_mut().zip(&s) {
+                            if *b & !*a != 0 {
+                                *a |= *b;
+                                grew = true;
+                            }
+                        }
+                        if grew {
+                            work.push((t, g));
+                        }
+                    }
                 }
             }
         }
@@ -4074,7 +4206,7 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
             if j == to {
                 return Some(d);
             }
-            if !skipped(&insns[j]) && rewrites(&insns[j]).iter().any(|r| r.2 == k) {
+            if !skipped(&insns[j]) && rewrite_keys[j].iter().any(|r| r.2 == k) {
                 continue;
             }
             leave(j, d, &mut best, &mut heap);
@@ -4100,7 +4232,7 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
             continue;
         }
         waited(&mut s, x);
-        for (is_u, reg, k) in rewrites(x) {
+        for &(is_u, reg, k) in &rewrite_keys[j] {
             let pending: Vec<usize> = of_key[k].iter().copied().filter(|&id| (s[id / 64] >> (id % 64)) & 1 == 1).collect();
             if pending.is_empty() {
                 continue;
@@ -4158,10 +4290,16 @@ pub fn report_war_on_paths(insns: &[Instruction]) -> PathWar {
     out
 }
 
-fn record_defs(st: &mut SchedulerState, insn: &Instruction, idx: usize, barrier: Option<u8>, clock: usize) {
+fn record_defs_cached(
+    st: &mut SchedulerState,
+    insn: &Instruction,
+    dests: &[(bool, u16)],
+    idx: usize,
+    barrier: Option<u8>,
+    clock: usize,
+) {
     let is_carry = is_any_carry_pred_writer(insn.opcode_full.as_str());
-    let dests = dest_regs(insn);
-    for (is_uniform, reg) in dests {
+    for &(is_uniform, reg) in dests {
         let def = RegDef { insn_idx: idx, barrier, clock };
         if is_uniform {
             if (reg as usize) < st.ureg_defs.len() {
@@ -5522,20 +5660,22 @@ fn reallocate_barriers_in(
     // loop-NEST view for BUG-342 wrap-liveness (consumers / WAR overwriters can
     // sit in ANY enclosing loop, not only the innermost one).
     let (edges, ltop, lback) = resolved_back_edges(insns);
-    // BUG-478: forward control flow for path-following consumer / overwriter scans.
-    let flow = FlowInfo::build(insns);
+    let sync_on = crate::sync_class::enabled();
+    // BUG-478: forward control flow for path-following consumer / overwriter scans
+    // (only consulted when `cfg` is `None`, i.e. `!sync_on`).
+    let flow = if sync_on { None } else { Some(FlowInfo::build(insns)) };
 
-    #[allow(unused_mut)]
-    let mut writes: Vec<Vec<u16>> = insns.iter()
-        .map(|x| dest_regs(x).into_iter().map(|(u, r)| rk(u, r)).collect()).collect();
-    #[allow(unused_mut)]
-    let mut reads: Vec<Vec<u16>> = insns.iter()
-        .map(|x| src_regs(x).into_iter().map(|(u, r)| rk(u, r)).collect()).collect();
+    let mut writes: Vec<Vec<u16>> = Vec::with_capacity(n);
+    let mut reads: Vec<Vec<u16>> = Vec::with_capacity(n);
+    for x in insns.iter() {
+        let (d, s) = dest_and_src_regs(x);
+        writes.push(d.into_iter().map(|(u, r)| rk(u, r)).collect());
+        reads.push(s.into_iter().map(|(u, r)| rk(u, r)).collect());
+    }
     // CUBIT_SYNC_CLASSES: the ordering tokens of the synchronisation words (the async-proxy
     // fence, the mbarrier init) are pseudo-registers here -- the word that sets one gets a write
     // barrier, the next word of the family waits it; and the acquire's `CCTL.IVALL` reads what
     // the `.STRONG` load in front of it writes (the invalidate waits the load's barrier).
-    let sync_on = crate::sync_class::enabled();
     if sync_on {
         for i in 0..n {
             if let Some(crate::sync_class::WriteBar::Token(t)) = crate::sync_class::classify(&insns[i]).map(|c| c.write_bar) {
@@ -5620,7 +5760,7 @@ fn reallocate_barriers_in(
                 let guarded_here: Vec<bool> = (0..n).map(|j| guarded[j] && !guard_key[j].is_some_and(|k| gd.contains(&k))).collect();
                 c.first_consumers(&reads, &writes, &guarded_here, set, &gd, guarded_reader_settles(), &[]).0
             }
-            None => raw_consumers(&reads, &writes, &guarded, &flow, last, &gd, ltop[last], lback[last], &edges, n).0,
+            None => raw_consumers(&reads, &writes, &guarded, flow.as_ref().unwrap(), last, &gd, ltop[last], lback[last], &edges, n).0,
         };
         w.sort_unstable();
         w
@@ -5884,7 +6024,7 @@ fn reallocate_barriers_in(
                     &reads,
                     &writes,
                     &guarded,
-                    &flow,
+                    flow.as_ref().unwrap(),
                     last,
                     &gd,
                     ltop[last],
@@ -6021,7 +6161,7 @@ fn reallocate_barriers_in(
                 crate::cfg_flow::runs(&on)
             }
             None => {
-                for (ow, _w) in war_overwriter(&writes, &flow, idx, &opk, &raw_stop[idx], rb_early, ltop[idx], lback[idx], &edges, n) {
+                for (ow, _w) in war_overwriter(&writes, flow.as_ref().unwrap(), idx, &opk, &raw_stop[idx], rb_early, ltop[idx], lback[idx], &edges, n) {
                     if !waiters.contains(&ow) {
                         waiters.push(ow);
                     }
@@ -6171,7 +6311,7 @@ fn reallocate_barriers_in(
                 (w, Some(on))
             }
             None => {
-                let (w, _wrap) = raw_consumers(&reads, &writes, &guarded, &flow, i, &gd, ltop[i], lback[i], &edges, n);
+                let (w, _wrap) = raw_consumers(&reads, &writes, &guarded, flow.as_ref().unwrap(), i, &gd, ltop[i], lback[i], &edges, n);
                 (w, None)
             }
         };
@@ -6216,7 +6356,7 @@ fn reallocate_barriers_in(
                 live_on = Some(on);
             }
             None => {
-                for (ow, _w) in war_overwriter(&writes, &flow, i, &opk, &raw_stop[i], rb_early, ltop[i], lback[i], &edges, n) {
+                for (ow, _w) in war_overwriter(&writes, flow.as_ref().unwrap(), i, &opk, &raw_stop[i], rb_early, ltop[i], lback[i], &edges, n) {
                     if !insns[ow].hand_sched && !waiters.contains(&ow) { waiters.push(ow); }
                 }
             }
@@ -6540,7 +6680,7 @@ fn reallocate_barriers_in(
                             (w, crate::cfg_flow::runs(&on))
                         }
                         None => {
-                            let (w, _wrap) = raw_consumers(&reads, &writes, &guarded, &flow, last, &gd, ltop[last], lback[last], &edges, n);
+                            let (w, _wrap) = raw_consumers(&reads, &writes, &guarded, flow.as_ref().unwrap(), last, &gd, ltop[last], lback[last], &edges, n);
                             let segs = build_segs(set[0], &w, ltop[last], lback[last], &edges);
                             (w, segs)
                         }
@@ -7589,7 +7729,18 @@ pub struct ScoreboardFinding {
 /// entry per distinct (kind, instruction pair, register). The counts of the report are per event
 /// of the walk and can exceed the number of entries.
 pub fn verify_scoreboard_findings(insns: &[Instruction], table: Option<&IsaTable>) -> (VerifyReport, Vec<ScoreboardFinding>) {
-    let (rep, keys) = run_verify_keys(insns, table, false, false);
+    let (rep, findings, _) = verify_scoreboard_findings_full(insns, table);
+    (rep, findings)
+}
+
+/// Like [`verify_scoreboard_findings`], also returning the `store_paths::unwaited_store_overwrites`
+/// findings computed on the shared `store_paths::Flow` so callers (such as `legality::report`)
+/// do not walk the flow graph a second time.
+pub fn verify_scoreboard_findings_full(
+    insns: &[Instruction],
+    table: Option<&IsaTable>,
+) -> (VerifyReport, Vec<ScoreboardFinding>, Vec<crate::store_paths::StorePathFinding>) {
+    let (rep, keys, store_paths) = run_verify_keys_full(insns, table, false, false);
     let name = |regk: u16| -> String {
         let (uniform, k) = (regk >> 9 != 0, regk & 0x1ff);
         match (uniform, k) {
@@ -7616,7 +7767,7 @@ pub fn verify_scoreboard_findings(insns: &[Instruction], table: Option<&IsaTable
             register: name(regk),
         })
         .collect();
-    (rep, findings)
+    (rep, findings, store_paths)
 }
 
 /// The scheduling-legality oracle's read-barrier coverage probe (KNOWN_ISSUES A4,
@@ -7770,6 +7921,8 @@ pub(crate) fn same_completion_class(older: &Instruction, younger: &Instruction) 
 fn sb_step(
     insns: &[Instruction],
     i: usize,
+    dests_i: &[(bool, u16)],
+    srcs_i: &[(bool, u16)],
     table: Option<&IsaTable>,
     st: &mut SbState,
     rep: &mut VerifyReport,
@@ -7851,7 +8004,7 @@ fn sb_step(
             !(wb < NUM_BARRIERS as u8 && (wm & (1 << wb)) != 0)
         });
     }
-    for (u, r) in src_regs(&insns[i]) {
+    for &(u, r) in srcs_i {
         if let Some(&(b, pidx)) = st.pending.get(&rk(u, r)) {
             note(
                 0,
@@ -7887,8 +8040,9 @@ fn sb_step(
     }
     // WAR: this insn writes a GPR that is an in-flight late-latched operand whose rb
     // it did NOT wait → the memory op may latch the overwritten value (broken rb).
-    for r in dest_regs(&insns[i])
-        .into_iter()
+    for r in dests_i
+        .iter()
+        .copied()
         .filter(|(u, r)| !*u && *r < PRED_KEY)
         .map(|(_, r)| r as u8)
     {
@@ -7934,9 +8088,9 @@ fn sb_step(
     let var =
         insn_needs_write_bar(&insns[i], table, true) && !is_warp_mma(insns[i].opcode.as_str());
     let wb = insns[i].ctrl.write_bar;
-    let dsts: Vec<u16> = dest_regs(&insns[i])
-        .into_iter()
-        .map(|(u, r)| rk(u, r))
+    let dsts: Vec<u16> = dests_i
+        .iter()
+        .map(|&(u, r)| rk(u, r))
         .collect();
     for d in &dsts {
         st.pending.remove(d);
@@ -8010,12 +8164,12 @@ fn sb_step(
 }
 
 fn run_verify(insns: &[Instruction], table: Option<&IsaTable>, print: bool, rb_probe: bool) -> VerifyReport {
-    run_verify_keys(insns, table, print, rb_probe).0
+    run_verify_keys_full(insns, table, print, rb_probe).0
 }
 
 /// The three counts of the scoreboard simulation alone (unprotected RAW, broken WAR,
 /// recycle-stale; `rb_probe`: the read-barrier probe's view) -- the linear pass and the wrap
-/// re-walks of [`run_verify_keys`] without its walks of the flow graph and without printing.
+/// re-walks of [`run_verify_keys_full`] without its walks of the flow graph and without printing.
 /// For a pass that changes stalls only and has to show that these counts did not move
 /// (`stall_lower`): of the simulation only the issue distance of a load's address overwriter
 /// reads the stalls.
@@ -8023,6 +8177,13 @@ pub(crate) fn sim_counts(insns: &[Instruction], table: Option<&IsaTable>, rb_pro
     use std::collections::{HashMap, HashSet};
     let mut rep = VerifyReport::default();
     let mut seen: HashSet<(u8, usize, usize, u16)> = HashSet::new();
+    let mut all_dests: Vec<Vec<(bool, u16)>> = Vec::with_capacity(insns.len());
+    let mut all_srcs: Vec<Vec<(bool, u16)>> = Vec::with_capacity(insns.len());
+    for ins in insns {
+        let (d, s) = dest_and_src_regs(ins);
+        all_dests.push(d);
+        all_srcs.push(s);
+    }
     let (edges, _, _) = resolved_back_edges(insns);
     let mut back2edge: HashMap<usize, usize> = HashMap::new();
     for (ei, &(_, b)) in edges.iter().enumerate() {
@@ -8031,7 +8192,7 @@ pub(crate) fn sim_counts(insns: &[Instruction], table: Option<&IsaTable>, rb_pro
     let mut snaps: Vec<Option<SbState>> = vec![None; edges.len()];
     let mut st = SbState::default();
     for i in 0..insns.len() {
-        sb_step(insns, i, table, &mut st, &mut rep, &mut seen, None, false, rb_probe);
+        sb_step(insns, i, &all_dests[i], &all_srcs[i], table, &mut st, &mut rep, &mut seen, None, false, rb_probe);
         if let Some(&ei) = back2edge.get(&i) {
             snaps[ei] = Some(st.clone());
         }
@@ -8045,7 +8206,7 @@ pub(crate) fn sim_counts(insns: &[Instruction], table: Option<&IsaTable>, rb_pro
         let (top, back) = edges[ei];
         let mut wst = snap;
         for i in top..=back {
-            sb_step(insns, i, table, &mut wst, &mut rep, &mut seen, Some((top, back)), false, rb_probe);
+            sb_step(insns, i, &all_dests[i], &all_srcs[i], table, &mut wst, &mut rep, &mut seen, Some((top, back)), false, rb_probe);
         }
     }
     [rep.raw, rep.war, rep.recycle]
@@ -8055,17 +8216,24 @@ pub(crate) fn sim_counts(insns: &[Instruction], table: Option<&IsaTable>, rb_pro
 /// RAW (`at` reads the result of `other`), 1 a broken WAR (`at` overwrites a late operand of the
 /// memory operation `other`), 2 recycle-stale (as 0), 3 write after write (`at` writes a register
 /// whose result of `other` is pending; 4: that on the shuffle-into-load shape); the register as
-/// `(uniform << 9) | key`.
+/// `(uniform << 9) | key`; plus the full `store_paths::StorePathFinding` list.
 #[allow(clippy::type_complexity)]
-fn run_verify_keys(
+fn run_verify_keys_full(
     insns: &[Instruction],
     table: Option<&IsaTable>,
     print: bool,
     rb_probe: bool,
-) -> (VerifyReport, Vec<(u8, usize, usize, u16)>) {
+) -> (VerifyReport, Vec<(u8, usize, usize, u16)>, Vec<crate::store_paths::StorePathFinding>) {
     use std::collections::{HashMap, HashSet};
     let mut rep = VerifyReport::default();
     let mut seen: HashSet<(u8, usize, usize, u16)> = HashSet::new();
+    let mut all_dests: Vec<Vec<(bool, u16)>> = Vec::with_capacity(insns.len());
+    let mut all_srcs: Vec<Vec<(bool, u16)>> = Vec::with_capacity(insns.len());
+    for ins in insns {
+        let (d, s) = dest_and_src_regs(ins);
+        all_dests.push(d);
+        all_srcs.push(s);
+    }
     // BUG-347 (wrap): resolved loop back-edges + end-of-body state snapshots.
     let (edges, _, _) = resolved_back_edges(insns);
     let mut back2edge: HashMap<usize, usize> = HashMap::new();
@@ -8075,7 +8243,7 @@ fn run_verify_keys(
     let mut snaps: Vec<Option<SbState>> = vec![None; edges.len()];
     let mut st = SbState::default();
     for i in 0..insns.len() {
-        sb_step(insns, i, table, &mut st, &mut rep, &mut seen, None, print, rb_probe);
+        sb_step(insns, i, &all_dests[i], &all_srcs[i], table, &mut st, &mut rep, &mut seen, None, print, rb_probe);
         if let Some(&ei) = back2edge.get(&i) {
             snaps[ei] = Some(st.clone());
         }
@@ -8096,6 +8264,8 @@ fn run_verify_keys(
             sb_step(
                 insns,
                 i,
+                &all_dests[i],
+                &all_srcs[i],
                 table,
                 &mut wst,
                 &mut rep,
@@ -8110,7 +8280,7 @@ fn run_verify_keys(
     // wrap pass cannot walk (the allocator's `edges` skip them for the same
     // reason), and targets missing from the kernel are not indexable. Fail
     // LOUD on the class instead of leaving it silently blind (BUG-347).
-    let mut addr2idx: HashMap<u32, usize> = HashMap::new();
+    let mut addr2idx: HashMap<u32, usize> = HashMap::with_capacity(insns.len());
     for (i, ins) in insns.iter().enumerate() {
         addr2idx.insert(ins.addr, i);
     }
@@ -8132,32 +8302,61 @@ fn run_verify_keys(
             );
         }
     }
+    // Share ONE `store_paths::Flow` across all three flow-graph walks (and skip building
+    // `Flow` entirely when no stores, write-barriers, or SHFLs exist).
+    let has_store_cand = insns.iter().any(|ins| {
+        (is_store(ins.opcode.as_str()) || ins.opcode == "LDGSTS")
+            && (rb_probe || ins.ctrl.read_bar < NUM_BARRIERS as u8)
+    });
+    let has_wb_cand = insns.iter().any(|ins| ins.ctrl.write_bar < NUM_BARRIERS as u8);
+    let has_shfl_cand = insns.iter().any(|ins| ins.opcode == "SHFL");
+    let shared_flow = (has_store_cand || has_wb_cand || has_shfl_cand)
+        .then(|| crate::store_paths::Flow::new(insns));
+
     // The stores' read barriers on every path of the flow graph (`store_paths`): the simulation
     // above follows the text and does not track shared stores, so a wait the last iteration
     // branches around passed as protection. Reported next to the three counts, not inside them.
-    let (shared_addr, paths): (Vec<_>, Vec<_>) = crate::store_paths::unwaited_store_overwrites(insns, rb_probe)
-        .into_iter()
-        .partition(|f| crate::store_paths::is_shared_store_address(insns, f));
-    rep.store_paths = paths.len();
-    rep.store_paths_bare = paths.iter().filter(|f| f.read_bar.is_none()).count();
-    rep.store_paths_shared_addr = shared_addr.len();
+    let store_paths_all = if has_store_cand {
+        crate::store_paths::unwaited_store_overwrites_with_flow(shared_flow.as_ref().unwrap(), insns, rb_probe)
+    } else {
+        Vec::new()
+    };
+    for f in &store_paths_all {
+        if crate::store_paths::is_shared_store_address(insns, f) {
+            rep.store_paths_shared_addr += 1;
+        } else {
+            rep.store_paths += 1;
+            if f.read_bar.is_none() {
+                rep.store_paths_bare += 1;
+            }
+        }
+    }
     // Write after write on every path of the flow graph (`store_paths::unwaited_rewrites`): the
     // simulation above drops a pending result silently when its register is written again.
     // Reported next to the three counts, not inside them.
-    let (shuffle_into_load, rewrites): (Vec<_>, Vec<_>) = crate::store_paths::unwaited_rewrites(insns)
-        .into_iter()
-        .partition(|f| crate::store_paths::is_shuffle_into_shared_load(insns, f));
+    let (shuffle_into_load, rewrites): (Vec<_>, Vec<_>) = if has_wb_cand {
+        crate::store_paths::unwaited_rewrites_with_flow(shared_flow.as_ref().unwrap(), insns)
+            .into_iter()
+            .partition(|f| crate::store_paths::is_shuffle_into_shared_load(insns, f))
+    } else {
+        (Vec::new(), Vec::new())
+    };
     rep.waw = rewrites.len();
     rep.waw_shuffle_into_load = shuffle_into_load.len();
     // A shuffle's source registers on every path (`store_paths::unwaited_shuffle_sources`): the
     // simulation above registers under a read barrier only address registers (and an atomic's
     // data); a shuffle has none, so its sources were protected by nothing here (KNOWN_ISSUES A34).
-    let (shuffle_practice, shuffle_sources): (Vec<_>, Vec<_>) =
-        crate::store_paths::unwaited_shuffle_sources(insns).into_iter().partition(|f| f.practice);
+    let (shuffle_practice, shuffle_sources): (Vec<_>, Vec<_>) = if has_shfl_cand {
+        crate::store_paths::unwaited_shuffle_sources_with_flow(shared_flow.as_ref().unwrap(), insns)
+            .into_iter()
+            .partition(|f| f.practice)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     rep.shfl_sources = shuffle_sources.len();
     rep.shfl_sources_practice = shuffle_practice.len();
     if print {
-        for f in &paths {
+        for f in store_paths_all.iter().filter(|f| !crate::store_paths::is_shared_store_address(insns, f)) {
             eprintln!("{}", crate::store_paths::describe(insns, f));
         }
         for f in &rewrites {
@@ -8262,7 +8461,7 @@ fn run_verify_keys(
     keys.extend(shuffle_sources.iter().map(|f| (5u8, f.overwriter, f.shuffle, f.reg as u16)));
     keys.extend(shuffle_practice.iter().map(|f| (6u8, f.overwriter, f.shuffle, f.reg as u16)));
     keys.sort_unstable();
-    (rep, keys)
+    (rep, keys, store_paths_all)
 }
 
 // ── Stall-gap insertion for non-standard scheduling classes ──────────────────
