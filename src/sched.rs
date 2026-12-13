@@ -2209,11 +2209,13 @@ pub const SM103A_COST_MODEL: &str = include_str!("../tables/cost_sm103a.json");
 pub struct Tier2CostHints {
     pub var_latency_hide_cy: BTreeMap<String, f64>,
     pub pipes: HashMap<String, String>,
+    pub pipe_overlap: HashMap<(String, String), f64>,
     pub anti_pairing: Vec<AntiPairRule>,
 }
 
 impl Tier2CostHints {
-    /// Parse `var_latency_hide_cy`, `pipes`, and `anti_pairing` sections from a cost-model JSON string.
+    /// Parse `var_latency_hide_cy`, `pipes`, `pipe_overlap`, and `anti_pairing` sections from a
+    /// cost-model JSON string.
     pub fn from_str_json(text: &str) -> Self {
         let mut out = Self::default();
         let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -2234,6 +2236,16 @@ impl Tier2CostHints {
                             out.pipes.insert(s.to_string(), pipe_name.clone());
                         }
                     }
+                }
+            }
+        }
+        if let Some(obj) = v.get("pipe_overlap").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let (Some((pa, pb)), Some(f)) = (k.split_once('|'), val.as_f64()) {
+                    out.pipe_overlap
+                        .insert((pa.to_string(), pb.to_string()), f);
+                    out.pipe_overlap
+                        .insert((pb.to_string(), pa.to_string()), f);
                 }
             }
         }
@@ -2299,6 +2311,19 @@ impl Tier2CostHints {
             .get(ins.opcode.as_str())
             .map(String::as_str)
             .unwrap_or("OTHER")
+    }
+
+    /// Pairwise SMSP execution-pipe overlap score for adjacent `(pa, pb)` issue
+    /// (`SM120`: `CLASS_A|CLASS_S = 0.94 > CLASS_A|PORT_B = 0.66 > CLASS_A|CLASS_A = 0.50 == PORT_B|CLASS_S = 0.50`;
+    /// distinct unmapped pipes default to `1.0`, identical pipes to `0.5`).
+    pub fn pipe_pair_overlap(&self, pa: &str, pb: &str) -> f64 {
+        if let Some(&ov) = self.pipe_overlap.get(&(pa.to_string(), pb.to_string())) {
+            ov
+        } else if pa != pb {
+            1.0
+        } else {
+            0.5
+        }
     }
 }
 
@@ -3788,9 +3813,13 @@ fn schedule_tier2_block(
                     .then_with(|| tier2_load_tier(&block[b]).cmp(&tier2_load_tier(&block[a])))
                     .then_with(|| dag.is_var_prod[b].cmp(&dag.is_var_prod[a]))
                     .then_with(|| {
-                        let swa = prev_pipe.is_some_and(|p| p != hints.pipe_of(&block[a]));
-                        let swb = prev_pipe.is_some_and(|p| p != hints.pipe_of(&block[b]));
-                        swb.cmp(&swa)
+                        let ova = prev_pipe
+                            .map(|p| hints.pipe_pair_overlap(p, hints.pipe_of(&block[a])))
+                            .unwrap_or(0.0);
+                        let ovb = prev_pipe
+                            .map(|p| hints.pipe_pair_overlap(p, hints.pipe_of(&block[b])))
+                            .unwrap_or(0.0);
+                        ovb.partial_cmp(&ova).unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .then_with(|| da.cmp(&db))
                     .then_with(|| a.cmp(&b))

@@ -146,6 +146,11 @@ pub struct Options {
     /// (`PlainTwoAtTen`) preserves `Y=1` and `.reuse` on `S02` instructions carrying an
     /// active `.reuse` operand mark.
     pub preserve_reuse: bool,
+    /// When `true` (`CUBIT_FLAG_RULE=auto` / `:keep_reuse`, `CR16-R1`), when Clause (3)
+    /// (`PlainTwoAtTen`) would fire on `insns[i]` and `insns[i + 1]` is an unlabeled
+    /// non-barrier-arming `IADD.64` at `S02`, defer Clause (3) by 1 instruction so
+    /// `insns[i + 1]` takes the single `Y=0` reset (never forcing unrelated `IADD.64`s).
+    pub iadd64_lookahead: bool,
 }
 
 impl Options {
@@ -161,6 +166,7 @@ impl Options {
             barrier_keeps_flag: true,
             clause_one: true,
             preserve_reuse: false,
+            iadd64_lookahead: false,
         }
     }
 
@@ -169,14 +175,21 @@ impl Options {
         self.preserve_reuse = v;
         self
     }
+
+    /// Return a copy with `iadd64_lookahead` set to `v`.
+    pub const fn with_iadd64_lookahead(mut self, v: bool) -> Self {
+        self.iadd64_lookahead = v;
+        self
+    }
 }
 
-/// Parsed `CUBIT_FLAG_RULE` request including optional `CR15-R4` occupancy gate and `.reuse`
-/// preservation for Clause (3).
+/// Parsed `CUBIT_FLAG_RULE` request including optional `CR15-R4`/`CR16-R1` occupancy gate,
+/// `.reuse` preservation, and 1-instruction `IADD.64` lookahead for Clause (3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     pub kinds: StripKinds,
     pub preserve_reuse: bool,
+    pub iadd64_lookahead: bool,
     /// Minimum effective register count required before applying the rule (`0` = always apply;
     /// `64` under `CUBIT_FLAG_RULE=auto`, protecting high-occupancy `regcount <= 63` kernels).
     pub min_regcount: usize,
@@ -303,6 +316,7 @@ pub fn parse_request(raw: &str) -> Result<Option<Request>, String> {
         return Ok(Some(Request {
             kinds: StripKinds::ALL,
             preserve_reuse: true,
+            iadd64_lookahead: true,
             min_regcount: 64,
         }));
     }
@@ -315,12 +329,14 @@ pub fn parse_request(raw: &str) -> Result<Option<Request>, String> {
         return Ok(Some(Request {
             kinds,
             preserve_reuse: true,
+            iadd64_lookahead: true,
             min_regcount: 0,
         }));
     }
     Ok(parse_value(v)?.map(|kinds| Request {
         kinds,
         preserve_reuse: false,
+        iadd64_lookahead: false,
         min_regcount: 0,
     }))
 }
@@ -412,6 +428,35 @@ pub fn evaluate(insns: &[Instruction], labels: &HashSet<u32>, kinds: StripKinds)
     evaluate_with_options(insns, labels, Options::new(kinds))
 }
 
+/// True when `insn` is `IADD.64` (the 64-bit integer add targeted by `CR16-R1` 1-insn lookahead).
+fn is_iadd64(insn: &Instruction) -> bool {
+    insn.opcode == "IADD"
+        && (insn.modifiers.iter().any(|m| m == ".64" || m == "64")
+            || insn.opcode_full == "IADD.64"
+            || insn.opcode_full.starts_with("IADD.64."))
+}
+
+/// True when `CR16-R1` should defer `PlainTwoAtTen` from `insns[i]` by 1 instruction so
+/// `insns[i + 1]` (an unlabeled non-barrier-arming `IADD.64 S02`) takes the single `Y=0` reset.
+fn defer_to_next_iadd64(
+    insns: &[Instruction],
+    i: usize,
+    labels: &HashSet<u32>,
+    opts: Options,
+) -> bool {
+    if !opts.iadd64_lookahead || is_iadd64(&insns[i]) || i + 1 >= insns.len() {
+        return false;
+    }
+    let next = &insns[i + 1];
+    is_iadd64(next)
+        && !next.hand_sched
+        && next.ctrl.stall == 2
+        && opts.kinds.contains(kind(next))
+        && (!opts.barrier_keeps_flag || !arms_barrier(next))
+        && (!opts.reset_at_label || !labels.contains(&next.addr))
+        && (!opts.preserve_reuse || !has_reuse(next))
+}
+
 /// Evaluate the flag rule read-only on `insns` with explicit [`Options`].
 pub fn evaluate_with_options(
     insns: &[Instruction],
@@ -449,6 +494,7 @@ pub fn evaluate_with_options(
             && st == 2
             && c >= opts.cycle_threshold
             && (!opts.preserve_reuse || !has_reuse(insn))
+            && !defer_to_next_iadd64(insns, i, labels, opts)
         {
             Clause::PlainTwoAtTen
         } else {
@@ -500,7 +546,9 @@ pub fn apply_with_options(
     let mut prev_stall: u8 = 0;
     let mut prev_yield = true;
     let mut prev_is_branch = false;
-    for (i, insn) in insns.iter_mut().enumerate() {
+    for i in 0..insns.len() {
+        let defer = defer_to_next_iadd64(insns, i, labels, opts);
+        let insn = &mut insns[i];
         if opts.reset_at_label && labels.contains(&insn.addr) {
             c = 0;
         }
@@ -530,6 +578,7 @@ pub fn apply_with_options(
                 && st == 2
                 && c >= opts.cycle_threshold
                 && (!opts.preserve_reuse || !has_reuse(insn))
+                && !defer
             {
                 Clause::PlainTwoAtTen
             } else {

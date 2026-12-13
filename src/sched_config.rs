@@ -146,12 +146,15 @@ pub struct SchedConfig {
     /// `CUBIT_LDG_SAMEBASE_RB`: straight-line same-base `LDG :R` cover (default ON under `sm120_preset`, opt-out `false`).
     #[serde(default)]
     pub ldg_samebase_rb: Option<bool>,
+    /// `CUBIT_SHFL_STS_RB_ELIDE`: opt-in redundant same-BB `SHFL`/`STS :R` elision and `Wide` `LDS`/`MUFU` anti-aliasing (`CR16-R3`).
+    #[serde(default)]
+    pub shfl_sts_rb_elide: Option<bool>,
     /// `CUBIT_SB_SM120`: `"v5"`, `"1"`, or `"0"`.
     #[serde(default, deserialize_with = "de_opt_mode_string")]
     pub sb_sm120: Option<String>,
-    /// `CUBIT_SB_NO_EARLY_ALIAS`: avoid early-wait aliasing (`P0-4e`).
-    #[serde(default)]
-    pub sb_no_early_alias: Option<bool>,
+    /// `CUBIT_SB_NO_EARLY_ALIAS`: avoid early-wait aliasing (`P0-4e`); `"1"`, `"0"`, or `"force"` (`CR16-R4`).
+    #[serde(default, deserialize_with = "de_opt_mode_string")]
+    pub sb_no_early_alias: Option<String>,
     /// `CUBIT_RB_SKIP_IMMUTABLE`: skip phantom `rb_early` barriers on immutable regs.
     #[serde(default)]
     pub rb_skip_immutable: Option<bool>,
@@ -253,8 +256,9 @@ impl SchedConfig {
             sb_dealias: env_bool_eq1("CUBIT_SB_DEALIAS"),
             dram_wave_coalesce: env_bool_eq1("CUBIT_DRAM_WAVE_COALESCE"),
             ldg_samebase_rb: env_bool_tri("CUBIT_LDG_SAMEBASE_RB"),
+            shfl_sts_rb_elide: env_bool_eq1("CUBIT_SHFL_STS_RB_ELIDE"),
             sb_sm120: std::env::var("CUBIT_SB_SM120").ok(),
-            sb_no_early_alias: env_bool_tri("CUBIT_SB_NO_EARLY_ALIAS"),
+            sb_no_early_alias: std::env::var("CUBIT_SB_NO_EARLY_ALIAS").ok(),
             rb_skip_immutable: env_bool_eq1("CUBIT_RB_SKIP_IMMUTABLE"),
             rb_early: std::env::var("CUBIT_RB_EARLY")
                 .ok()
@@ -318,8 +322,9 @@ impl SchedConfig {
             "CUBIT_SB_DEALIAS" => bool_to_01(self.sb_dealias),
             "CUBIT_DRAM_WAVE_COALESCE" => bool_to_01(self.dram_wave_coalesce),
             "CUBIT_LDG_SAMEBASE_RB" => bool_to_01(self.ldg_samebase_rb),
+            "CUBIT_SHFL_STS_RB_ELIDE" => bool_to_01(self.shfl_sts_rb_elide),
             "CUBIT_SB_SM120" => self.sb_sm120.clone(),
-            "CUBIT_SB_NO_EARLY_ALIAS" => bool_to_01(self.sb_no_early_alias),
+            "CUBIT_SB_NO_EARLY_ALIAS" => self.sb_no_early_alias.clone(),
             "CUBIT_RB_SKIP_IMMUTABLE" => bool_to_01(self.rb_skip_immutable),
             "CUBIT_RB_EARLY" => self.rb_early.map(|v| v.to_string()),
             "CUBIT_ELIDE_MEMBAR_FENCE_RB" => bool_to_01(self.elide_membar_fence_rb),

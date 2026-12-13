@@ -817,6 +817,9 @@ fn schedule_directive_kernel_pre(
     if let Err(e) = crate::sb_dealias::ldg_samebase_rb_request() {
         bail!(e);
     }
+    if let Err(e) = crate::sb_dealias::shfl_sts_rb_elide_request() {
+        bail!(e);
+    }
 
     let flag_rule = match crate::flag_rule::request_opts() {
         Err(e) => bail!(e),
@@ -1805,7 +1808,8 @@ fn schedule_directive_kernel_post(
                 let labels =
                     crate::flag_rule::label_set(&def.labels, &sk.insns, def.instructions.len());
                 let opts = crate::flag_rule::Options::new(fr.kinds)
-                    .with_preserve_reuse(fr.preserve_reuse);
+                    .with_preserve_reuse(fr.preserve_reuse)
+                    .with_iadd64_lookahead(fr.iadd64_lookahead);
                 let rep = crate::flag_rule::apply_with_options(&mut sk.insns, &labels, opts);
                 if table.target_sm() != 120 {
                     for insn in sk.insns.iter_mut().filter(|x| !x.hand_sched) {

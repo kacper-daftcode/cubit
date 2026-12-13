@@ -94,6 +94,21 @@ pub fn ldg_samebase_rb_request() -> Result<Option<bool>, String> {
     }
 }
 
+/// Validate `CUBIT_SHFL_STS_RB_ELIDE` (opt-in `CR16-R3`, default off): unset / `""` / `"0"` ->
+/// `false`, `"1"` -> `true` (elides redundant same-BB `SHFL :R` and straight-line same-base
+/// `STS :R`, and anti-aliases `MUFU`/`SHFL` off overlapping later-consumer `LDS` under `Wide`),
+/// anything else -> refusal by name.
+pub fn shfl_sts_rb_elide_request() -> Result<bool, String> {
+    match crate::sched_config::env_var("CUBIT_SHFL_STS_RB_ELIDE") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(v) => Err(format!(
+            "CUBIT_SHFL_STS_RB_ELIDE={v}: expected `1` or `0` (`1`: opt-in SM120 redundant SHFL/STS :R elision and Wide LDS/MUFU anti-aliasing); unset = off"
+        )),
+    }
+}
+
 /// Validate `CUBIT_SB_SM120` (opt-in): unset / `""` / `"0"` -> `false`, `"v5"` or `"1"` -> `true`
 /// (when `CUBIT_WAIT_POLICY=1` is active), anything else -> refusal by name.
 pub fn sm120_color_request() -> Result<bool, String> {
@@ -285,15 +300,19 @@ pub(crate) fn dram_wave_uses(
         while wave_end + 1 < cands.len() {
             let s_prev = cands[wave_end].0;
             let (s_next, _, lp_next, w_next) = cands[wave_end + 1];
-            if lp_next != lp || s_next >= earliest_w {
+            if lp_next != lp || s_next >= earliest_w || s_next.saturating_sub(s_prev) > 28 {
                 break;
             }
             let straight = (s_prev..s_next).all(|k| {
                 k < cfg.succ.len()
                     && cfg.succ[k].len() == 1
                     && cfg.succ[k][0] == k + 1
-                    && cfg.pred[k + 1].len() == 1
-                    && cfg.pred[k + 1][0] == k
+                    && !matches!(
+                        insns[k].opcode.as_str(),
+                        "BRA" | "JMP" | "BRX" | "JMX" | "BRXU" | "JMXU"
+                            | "CALL" | "JCAL" | "RET" | "EXIT"
+                            | "BAR" | "BARRIER" | "BSYNC" | "WARPSYNC"
+                    )
                     && ltop[k] == lp
                     && ltop[k + 1] == lp
             });
@@ -306,7 +325,18 @@ pub(crate) fn dram_wave_uses(
         let wave = &cands[i..=wave_end];
         if wave.len() >= 4 {
             let s_hi = wave[wave.len() - 1].0;
-            if wave.iter().all(|&(_, _, _, w)| w > s_hi) {
+            let mut ws: Vec<usize> = wave.iter().map(|&(_, _, _, w)| w).collect();
+            ws.sort_unstable();
+            let min_c = ws[0];
+            // CR16-R2 early-outlier + dead-gap guard: coalesce continuous single- and 2-phase
+            // K-loop DRAM bursts onto SB5, rejecting ONLY true early outliers (`min_c < s_hi + 12`
+            // with `<= 2` consumers before a `>= 28`-insn dead consumer gap).
+            let early_outlier = min_c < s_hi.saturating_add(12)
+                && ws
+                    .windows(2)
+                    .enumerate()
+                    .any(|(k, w)| w[1].saturating_sub(w[0]) >= 28 && k < 2);
+            if min_c > s_hi && !early_outlier {
                 for &(_, u, _, _) in wave {
                     out[u] = true;
                 }
@@ -752,6 +782,13 @@ pub(crate) fn color_sm120_v5(
     }
 
     // Passes 2..5: COPY_W, SMEM_W, SHORT_W, RB (with FIFO LRU free-SB rotation!).
+    let has_loop_dram: bool = wave_sb5.iter().any(|&w| w)
+        || (0..uses.len()).any(|v| {
+            !covered.contains(&v)
+                && !not_written.contains(&v)
+                && classes[v] == UseClass::DramW
+                && in_loop_use(v)
+        });
     let groups: [(UseClass, [u8; 6]); 4] = [
         (UseClass::CopyW, [5, 4, 3, 2, 1, 0]),
         (UseClass::SmemW, [1, 2, 3, 4, 0, 5]),
@@ -800,8 +837,14 @@ pub(crate) fn color_sm120_v5(
                 } else {
                     0
                 };
-                // Cap free RB rotation to [0..=3] so STS.128 bursts stay off SB5/SB4 when [0..=3] are free.
-                let rb_hi_pen: u64 = if grp_cls == UseClass::Rb && b >= 4 {
+                // Cap free RB rotation to [0..=3] so STS.128 bursts stay off SB5/SB4 when [0..=3] are free,
+                // and reserve SB5 off SmemW/ShortW (LDS/MUFU/SHFL/LDC) whenever loop DramW exists.
+                let rb_hi_pen: u64 = if matches!(grp_cls, UseClass::SmemW | UseClass::ShortW)
+                    && b == 5
+                    && has_loop_dram
+                {
+                    500_000_000
+                } else if grp_cls == UseClass::Rb && b >= 4 {
                     50_000
                 } else {
                     0

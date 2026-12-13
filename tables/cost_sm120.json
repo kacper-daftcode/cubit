@@ -2,11 +2,15 @@
  "anti_pairing": [],
  "arch": "sm_120",
  "ceilings_smsp_ipc": {
+  "class_a_class_s_overlap": 0.94,
+  "class_a_port_b_overlap": 0.66,
+  "class_a_self_overlap": 0.5,
   "fp32": 0.5,
   "hfma2": 0.5,
   "imad_lop3_overlap": 0.66,
   "int32": 0.5,
-  "note": "SM120 Blackwell consumer/workstation SMSP issue ceilings (1 issue slot/cycle per SMSP across FMA, INT, XU, TC, LSU, and UDP pipes)"
+  "note": "SM120 Blackwell consumer/workstation SMSP issue ceilings (Class A shared 0.50-IPC pipe for IMAD/IDP/HFMA2/FFMA/IADD3; Class S SHF/SGXT/BMSK with A|S=0.94; Port B LOP3/PRMT with A|B=0.66, B|S=0.50; plus TC, LSU, UDP, XU)",
+  "port_b_class_s_overlap": 0.5
  },
  "credits": {
   "ATOM": 2,
@@ -371,42 +375,39 @@
   ],
   "kind": "sm120 Tier-2 intra-block latency, resource, and register-pressure-capped list scheduler"
  },
+ "pipe_overlap": {
+  "CLASS_A|CLASS_A": 0.5,
+  "CLASS_A|CLASS_S": 0.94,
+  "CLASS_A|PORT_B": 0.66,
+  "CLASS_S|CLASS_S": 0.5,
+  "PORT_B|CLASS_S": 0.5,
+  "PORT_B|PORT_B": 0.5
+ },
  "pipes": {
-  "FMA": [
+  "CLASS_A": [
+   "IMAD",
+   "IDP",
+   "HFMA2",
+   "HADD2",
+   "HMUL2",
    "FFMA",
    "FADD",
    "FMUL",
+   "F2FP",
+   "I2FP",
+   "F2IP",
    "FMNMX",
    "FMNMX3",
    "FSEL",
    "FSETP",
-   "HFMA2",
-   "HADD2",
-   "HMUL2",
    "HSET2",
    "HSETP2",
-   "FFMA2",
-   "FADD2",
-   "FMUL2",
-   "F2FP",
-   "I2FP",
-   "F2IP",
    "FRND",
-   "DFMA",
-   "DADD",
-   "DMUL",
-   "DSETP"
-  ],
-  "INT": [
    "IADD3",
    "IADD",
-   "IMAD",
    "LEA",
-   "LOP3",
-   "MOV",
-   "PRMT",
    "SEL",
-   "SHF",
+   "MOV",
    "ISETP",
    "IMNMX",
    "IABS",
@@ -415,13 +416,22 @@
    "VIADDMNMX",
    "VIMNMX3",
    "PLOP3",
-   "SGXT",
-   "BMSK",
    "BREV",
-   "IDP",
    "VOTE",
    "VOTEU",
-   "R2UR"
+   "R2UR",
+   "DFMA",
+   "DADD",
+   "DMUL",
+   "DSETP",
+   "FFMA2",
+   "FADD2",
+   "FMUL2"
+  ],
+  "CLASS_S": [
+   "SHF",
+   "SGXT",
+   "BMSK"
   ],
   "LSU": [
    "LDG",
@@ -441,6 +451,10 @@
    "ATOMS",
    "RED",
    "REDG"
+  ],
+  "PORT_B": [
+   "LOP3",
+   "PRMT"
   ],
   "TC": [
    "QMMA",
