@@ -2227,9 +2227,11 @@ pub fn assemble_and_legalize(
     };
 
     let dep_report = if let Some(dt) = active_dep_table {
-        let rep = crate::sync_class::with_enabled(cfg.enable_sync_classes, || {
-            scheduling_pass::with_env_free(|| dep_stall::apply(&mut work, dt))
-        });
+        let scfg = crate::sched_config::SchedConfig {
+            sync_classes: Some(cfg.enable_sync_classes),
+            ..Default::default()
+        };
+        let rep = scheduling_pass::with_env_free_config(&scfg, || dep_stall::apply(&mut work, dt));
         if !rep.unresolved.is_empty() {
             let details: Vec<String> = rep
                 .unresolved
@@ -2251,11 +2253,13 @@ pub fn assemble_and_legalize(
     // flags (`sync_class::settle_reuse`) after `dep_stall::apply`, then re-legalize generated
     // control codes so Y+S00 / Y+S12..S15 can never survive.
     if !fully_frozen && cfg.enable_sync_classes {
-        crate::sync_class::with_enabled(true, || {
-            scheduling_pass::with_env_free(|| {
-                crate::sync_class::hold_operands(&mut work);
-                crate::sync_class::settle_reuse(&mut work);
-            })
+        let scfg = crate::sched_config::SchedConfig {
+            sync_classes: Some(true),
+            ..Default::default()
+        };
+        scheduling_pass::with_env_free_config(&scfg, || {
+            crate::sync_class::hold_operands(&mut work);
+            crate::sync_class::settle_reuse(&mut work);
         });
         scheduling_pass::legalize_generated_sm120_controls(&mut work);
     }

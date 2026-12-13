@@ -60,7 +60,12 @@ pub(crate) fn is_env_free() -> bool {
     ENV_FREE.with(|c| c.get())
 }
 
-fn with_env_free_sched_config<R>(cfg: &crate::sched_config::SchedConfig, f: impl FnOnce() -> R) -> R {
+/// Run `f` with `ENV_FREE` set and `cfg` installed as the thread-local
+/// [`crate::sched_config::SchedConfig`], isolating `f` from process environment variables.
+pub fn with_env_free_config<R>(
+    cfg: &crate::sched_config::SchedConfig,
+    f: impl FnOnce() -> R,
+) -> R {
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -72,9 +77,10 @@ fn with_env_free_sched_config<R>(cfg: &crate::sched_config::SchedConfig, f: impl
     crate::sched_config::with_config(cfg, f)
 }
 
-pub(crate) fn with_env_free<R>(f: impl FnOnce() -> R) -> R {
+/// Run `f` with `ENV_FREE` set and a clean default [`crate::sched_config::SchedConfig`].
+pub fn with_env_free<R>(f: impl FnOnce() -> R) -> R {
     let cfg = crate::sched_config::SchedConfig::default();
-    with_env_free_sched_config(&cfg, f)
+    with_env_free_config(&cfg, f)
 }
 
 /// Explicit, environment-free configuration for [`schedule_with_config`].
@@ -2928,11 +2934,9 @@ pub fn schedule_with_config(
         sched2_lat: (cfg.sched2 && cfg.dep_legaliser_follows).then(|| "1".to_string()),
         ..Default::default()
     };
-    crate::sync_class::with_enabled(cfg.sync_classes, || {
-        with_dep_legaliser_follows(cfg.dep_legaliser_follows, || {
-            with_env_free_sched_config(&scfg, || {
-                schedule(insns, table);
-            })
+    with_dep_legaliser_follows(cfg.dep_legaliser_follows, || {
+        with_env_free_config(&scfg, || {
+            schedule(insns, table);
         })
     });
 }
@@ -5888,9 +5892,11 @@ pub fn reallocate_barriers_with_config(
     table: Option<&IsaTable>,
     sync_classes: bool,
 ) {
-    crate::sync_class::with_enabled(sync_classes, || {
-        with_env_free(|| reallocate_barriers(insns, table))
-    });
+    let scfg = crate::sched_config::SchedConfig {
+        sync_classes: Some(sync_classes),
+        ..Default::default()
+    };
+    with_env_free_config(&scfg, || reallocate_barriers(insns, table));
 }
 
 pub fn reallocate_barriers(insns: &mut [Instruction], table: Option<&IsaTable>) {
@@ -9853,9 +9859,11 @@ pub fn verify_scoreboard_findings_with_config(
     table: Option<&IsaTable>,
     sync_classes: bool,
 ) -> (VerifyReport, Vec<ScoreboardFinding>) {
-    crate::sync_class::with_enabled(sync_classes, || {
-        with_env_free(|| verify_scoreboard_findings(insns, table))
-    })
+    let scfg = crate::sched_config::SchedConfig {
+        sync_classes: Some(sync_classes),
+        ..Default::default()
+    };
+    with_env_free_config(&scfg, || verify_scoreboard_findings(insns, table))
 }
 
 pub fn verify_scoreboard_findings(insns: &[Instruction], table: Option<&IsaTable>) -> (VerifyReport, Vec<ScoreboardFinding>) {

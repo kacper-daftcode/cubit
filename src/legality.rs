@@ -44,10 +44,13 @@ pub fn report_with_config(
     sync_classes: bool,
     include_flow: bool,
 ) -> Value {
-    crate::sync_class::with_enabled(sync_classes, || {
-        crate::scheduling_pass::with_env_free(|| {
-            report_inner(kernel, insns, table, dep_table, include_flow)
-        })
+    let scfg = crate::sched_config::SchedConfig {
+        sync_classes: Some(sync_classes),
+        verify_flow: Some(include_flow),
+        ..Default::default()
+    };
+    crate::scheduling_pass::with_env_free_config(&scfg, || {
+        report_inner(kernel, insns, table, dep_table, include_flow)
     })
 }
 

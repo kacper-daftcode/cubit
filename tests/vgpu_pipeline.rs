@@ -1499,3 +1499,98 @@ fn vgpu_pipeline_decode_only_is_unverified_and_fails_closed() {
     );
     assert!(err_imnmx.to_string().contains(SFI_REJECTED_UNSUPPORTED_OP));
 }
+
+#[test]
+fn sync_class_with_enabled_unifies_onto_active_sched_config() {
+    use cubit::sched_config::{self, SchedConfig};
+    use cubit::scheduling_pass::{with_env_free, with_env_free_config};
+    use cubit::sync_class;
+
+    let assert_agrees = |expected: bool, expected_env: Option<&str>| {
+        assert_eq!(sync_class::enabled(), expected);
+        assert_eq!(
+            sched_config::env_var("CUBIT_SYNC_CLASSES").as_deref(),
+            expected_env
+        );
+        assert_eq!(
+            sync_class::enabled(),
+            sched_config::env_var("CUBIT_SYNC_CLASSES").as_deref() == Some("1")
+        );
+    };
+
+    // 1. Nested `sched_config::with_config` overrides an outer `sync_class::with_enabled`.
+    sync_class::with_enabled(true, || {
+        assert_agrees(true, Some("1"));
+
+        let disable_cfg = SchedConfig {
+            sync_classes: Some(false),
+            sched2: Some(true),
+            ..Default::default()
+        };
+        sched_config::with_config(&disable_cfg, || {
+            assert_agrees(false, Some("0"));
+            assert_eq!(sched_config::env_var("CUBIT_SCHED2").as_deref(), Some("1"));
+
+            // Nested `sync_class::with_enabled(true, ...)` preserves other active SchedConfig fields.
+            sync_class::with_enabled(true, || {
+                assert_agrees(true, Some("1"));
+                assert_eq!(sched_config::env_var("CUBIT_SCHED2").as_deref(), Some("1"));
+            });
+            assert_agrees(false, Some("0"));
+        });
+
+        // Default `SchedConfig` (sync_classes: None) inside `with_config` also overrides outer `true`.
+        sched_config::with_config(&SchedConfig::default(), || {
+            assert_agrees(false, None);
+        });
+
+        // 2. Inside `with_env_free`, `sync_class::enabled()` agrees with `env_var("CUBIT_SYNC_CLASSES")`.
+        with_env_free(|| {
+            assert_agrees(false, None);
+        });
+
+        // 3. `with_env_free_config` drives both `sync_class::enabled()` and `env_var("CUBIT_SYNC_CLASSES")`
+        //    from the explicit `SchedConfig`.
+        with_env_free_config(
+            &SchedConfig {
+                sync_classes: Some(false),
+                ..Default::default()
+            },
+            || {
+                assert_agrees(false, Some("0"));
+            },
+        );
+        with_env_free_config(
+            &SchedConfig {
+                sync_classes: Some(true),
+                ..Default::default()
+            },
+            || {
+                assert_agrees(true, Some("1"));
+            },
+        );
+
+        // Outer `sync_class::with_enabled(true, ...)` is cleanly restored.
+        assert_agrees(true, Some("1"));
+    });
+
+    // Symmetric direction: outer `false` overridden by inner `with_config(sync_classes: Some(true))`.
+    sync_class::with_enabled(false, || {
+        assert_agrees(false, Some("0"));
+        sched_config::with_config(
+            &SchedConfig {
+                sync_classes: Some(true),
+                ..Default::default()
+            },
+            || {
+                assert_agrees(true, Some("1"));
+            },
+        );
+        with_env_free(|| {
+            assert_agrees(false, None);
+        });
+        assert_agrees(false, Some("0"));
+    });
+
+    assert!(!sched_config::is_active());
+}

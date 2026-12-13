@@ -382,6 +382,11 @@ pub fn is_active() -> bool {
     ACTIVE_CONFIG.with(|slot| slot.borrow().is_some())
 }
 
+/// Return a clone of the currently active thread-local [`SchedConfig`], if any.
+pub fn current_config() -> Option<SchedConfig> {
+    ACTIVE_CONFIG.with(|slot| slot.borrow().clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -88,33 +88,22 @@
 
 use crate::ir::{Instruction, Operand};
 
-thread_local! {
-    static SYNC_CLASSES_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
 /// Run `f` with `sync_class::enabled()` explicitly set to `val` on the current thread,
-/// without reading or mutating environment variables or global atomics.
+/// without mutating process environment variables or global atomics.
+///
+/// Clones the currently active thread-local [`crate::sched_config::SchedConfig`]
+/// (or snapshots [`crate::sched_config::SchedConfig::from_env`] if none is active),
+/// sets `sync_classes = Some(val)`, and runs `f` via [`crate::sched_config::with_config`].
 pub fn with_enabled<R>(val: bool, f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            SYNC_CLASSES_OVERRIDE.with(|c| c.set(self.0));
-        }
-    }
-    let prev = SYNC_CLASSES_OVERRIDE.with(|c| {
-        let old = c.get();
-        c.set(Some(val));
-        old
-    });
-    let _guard = Reset(prev);
-    f()
+    let mut cfg = crate::sched_config::current_config()
+        .unwrap_or_else(crate::sched_config::SchedConfig::from_env);
+    cfg.sync_classes = Some(val);
+    crate::sched_config::with_config(&cfg, f)
 }
 
-/// `CUBIT_SYNC_CLASSES=1` (or thread-local override via [`with_enabled`]).
+/// `CUBIT_SYNC_CLASSES=1` (from the active thread-local [`crate::sched_config::SchedConfig`]
+/// or process environment).
 pub fn enabled() -> bool {
-    if let Some(v) = SYNC_CLASSES_OVERRIDE.with(|c| c.get()) {
-        return v;
-    }
     crate::sched_config::env_var("CUBIT_SYNC_CLASSES").as_deref() == Some("1")
 }
 

@@ -16,9 +16,11 @@
     },
     "sm103a.json": {
       "arch": "SM103a",
-      "base_sha256": "21364d066946ddbe81519c8570905cd9101b686eee7148d1f765f4f467b58bbb",
-      "instruction_forms": 562,
-      "encoding_variants": 38025,
+      "base_sha256": "918a38764967a7b6058dd8ca23325eab593d885c99c0bd0350bae7acb8904436",
+      "upstream_base_sha256": "21364d066946ddbe81519c8570905cd9101b686eee7148d1f765f4f467b58bbb",
+      "exp05_overlay": true,
+      "instruction_forms": 568,
+      "encoding_variants": 38034,
       "sched_only_entries": 0,
       "sections": [
         "cost_model",
