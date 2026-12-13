@@ -113,6 +113,87 @@ struct DefaultsJson {
     uguard: Option<u8>,
     pred_operand: u8,
     uniform: u8,
+    /// Optional domain-typed uniform defaults (sm_103a silicon-certified; `None` on sm_120).
+    #[serde(default)]
+    uniform_from_umov: Option<u8>,
+    #[serde(default)]
+    uniform_alu_to_uniform: Option<u8>,
+    #[serde(default)]
+    uniform_alu_to_vector: Option<u8>,
+    #[serde(default)]
+    uniform_alu_to_stage0: Option<u8>,
+    #[serde(default)]
+    r2ur_to_uniform: Option<u8>,
+    #[serde(default)]
+    r2ur_to_vector: Option<u8>,
+    #[serde(default)]
+    r2ur_to_stage0: Option<u8>,
+}
+
+fn is_uniform_alu_class(c: &str) -> bool {
+    matches!(
+        c,
+        "UIADD3"
+            | "UIADD3.X"
+            | "ULEA"
+            | "ULOP3"
+            | "UPRMT"
+            | "UIMAD"
+            | "USEL"
+            | "UISETP"
+            | "USHF"
+            | "UFLO"
+            | "UPOPC"
+            | "UBREV"
+            | "UIMNMX"
+            | "UVIMNMX"
+            | "UFADD"
+            | "UFMUL"
+            | "UFFMA"
+            | "UFSEL"
+            | "UF2FP"
+            | "UFSETP"
+            | "UP2UR"
+    )
+}
+
+fn is_uniform_consumer(cc: &str) -> bool {
+    is_uniform_alu_class(cc) || matches!(cc, "UPLOP3")
+}
+
+fn is_stage0_uniform_consumer(cc: &str, role: &str) -> bool {
+    matches!(
+        cc,
+        "LDCU"
+            | "STTM"
+            | "LDTM"
+            | "SYNCS"
+            | "UGETNEXTWORKID"
+            | "UTCBAR"
+            | "UTCCP"
+            | "UTCATOMSWS"
+            | "UTCSHIFT"
+            | "UBLKCP"
+            | "UBLKPF"
+            | "UBLKRED"
+            | "CCTL"
+            | "UTMACCTL"
+            | "UTMAREDG"
+            | "LDS"
+            | "STS"
+            | "LDL"
+            | "STL"
+            | "LDG"
+            | "STG"
+            | "ATOMS"
+            | "ATOMG"
+            | "ATOM"
+            | "RED"
+            | "REDG"
+            | "ARRIVES"
+    ) || (matches!(cc, "UTMALDG" | "UTMASTG" | "UTMAPF") && role != "u0")
+        || (matches!(cc, "UTCHMMA" | "UTCQMMA" | "UTCIMMA" | "UTCMMA" | "UTCOMMA")
+            && matches!(role, "u0" | "u1" | "u3" | "u5"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -120,6 +201,12 @@ struct MmaJson {
     classes: Vec<String>,
     to_mma_accumulate: u8,
     to_data: u8,
+    /// Minimum issue distance from a warp-cooperative MMA (`QMMA`/`HMMA`/`IMMA`/`DMMA`) to a
+    /// non-MMA writer that overwrites one of its destination registers (WAW) without reading it.
+    /// SM120 silicon cliff: 21 cyc FAIL / 22 cyc PASS; ptxas schedules 25 cyc across all sites.
+    /// Defaults to `to_data` when omitted or 0.
+    #[serde(default)]
+    to_waw: u8,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -166,6 +253,10 @@ pub struct DepLatTable {
     pub arch: String,
     cells: HashMap<(String, String, String), u8>,
     any_role: HashMap<(String, String), u8>,
+    /// Largest non-guard / non-predicate cell per `(producer, consumer)` pair, used for GPR/UR
+    /// `"*"` fallback so a predicate guard cell (e.g. `("LOP3", "IADD", "g") = 13`) can never
+    /// poison an ordinary data-register `"*"` lookup.
+    any_role_data: HashMap<(String, String), u8>,
     /// Cells of the readers of an upper result register (`result_high.cells`), same key.
     cells_high: HashMap<(String, String, String), u8>,
     /// The producers whose upper result register is priced apart, and the floor of such a
@@ -217,7 +308,7 @@ pub struct DepLatTable {
 
 /// The bundled sm_120 table (ptxas census + silicon floors; see its `provenance`).
 pub const SM120_TABLE: &str = include_str!("../tables/dep_latency_sm120.json");
-/// The bundled sm_103a table (B300 silicon K4-L + K4-L2 + K4-L3 stall floors; see its `provenance`).
+/// The bundled sm_103a table (B300 silicon K4-L + K4-L2 + K4-L3 + K4-L4 stall floors; see its `provenance`).
 pub const SM103A_TABLE: &str = include_str!("../tables/dep_latency_sm103a.json");
 
 impl DepLatTable {
@@ -225,6 +316,7 @@ impl DepLatTable {
         let j: TableJson = serde_json::from_str(text)?;
         let mut cells = HashMap::new();
         let mut any_role: HashMap<(String, String), u8> = HashMap::new();
+        let mut any_role_data: HashMap<(String, String), u8> = HashMap::new();
         let mut measured = HashSet::new();
         for c in &j.cells {
             if c.silicon.is_some() {
@@ -233,6 +325,10 @@ impl DepLatTable {
             cells.insert((c.producer.clone(), c.consumer.clone(), c.role.clone()), c.l);
             let e = any_role.entry((c.producer.clone(), c.consumer.clone())).or_insert(0);
             *e = (*e).max(c.l);
+            if !matches!(c.role.as_str(), "g" | "gc" | "p") {
+                let ed = any_role_data.entry((c.producer.clone(), c.consumer.clone())).or_insert(0);
+                *ed = (*ed).max(c.l);
+            }
         }
         let mut cells_high = HashMap::new();
         for c in j.result_high.iter().flat_map(|r| r.cells.iter()) {
@@ -242,6 +338,7 @@ impl DepLatTable {
             arch: j.arch,
             cells,
             any_role,
+            any_role_data,
             cells_high,
             result_high: j.result_high.map(|r| (r.producers.into_iter().collect(), r.floor)),
             producer_forms: j.producer_forms,
@@ -269,11 +366,26 @@ impl DepLatTable {
             arch: "any".into(),
             cells: HashMap::new(),
             any_role: HashMap::new(),
+            any_role_data: HashMap::new(),
             cells_high: HashMap::new(),
             result_high: None,
             producer_forms: Vec::new(),
-            defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, uguard: None, pred_operand: 0, uniform: 0 },
-            mma: MmaJson { classes: Vec::new(), to_mma_accumulate: 0, to_data: 0 },
+            defaults: DefaultsJson {
+                data: 0,
+                mma_input: 0,
+                guard: 0,
+                uguard: None,
+                pred_operand: 0,
+                uniform: 0,
+                uniform_from_umov: None,
+                uniform_alu_to_uniform: None,
+                uniform_alu_to_vector: None,
+                uniform_alu_to_stage0: None,
+                r2ur_to_uniform: None,
+                r2ur_to_vector: None,
+                r2ur_to_stage0: None,
+            },
+            mma: MmaJson { classes: Vec::new(), to_mma_accumulate: 0, to_data: 0, to_waw: 0 },
             resources: Vec::new(),
             variable: HashSet::new(),
             barrier_arm: cycles,
@@ -300,14 +412,30 @@ impl DepLatTable {
             arch: "sm_120".into(),
             cells: HashMap::new(),
             any_role: HashMap::new(),
+            any_role_data: HashMap::new(),
             cells_high: HashMap::new(),
             result_high: None,
             producer_forms: Vec::new(),
-            defaults: DefaultsJson { data: 0, mma_input: 0, guard: 0, uguard: None, pred_operand: 0, uniform: 0 },
+            defaults: DefaultsJson {
+                data: 0,
+                mma_input: 0,
+                guard: 0,
+                uguard: None,
+                pred_operand: 0,
+                uniform: 0,
+                uniform_from_umov: None,
+                uniform_alu_to_uniform: None,
+                uniform_alu_to_vector: None,
+                uniform_alu_to_stage0: None,
+                r2ur_to_uniform: None,
+                r2ur_to_vector: None,
+                r2ur_to_stage0: None,
+            },
             mma: MmaJson {
                 classes: mma_classes.clone(),
                 to_mma_accumulate: 29,
                 to_data: 28,
+                to_waw: 25,
             },
             resources: vec![ResourceJson {
                 name: "mma".into(),
@@ -333,11 +461,47 @@ impl DepLatTable {
     /// Validate `CUBIT_DEP_UNIFORM_FORMS` (opt-in): unset / `""` / `"0"` -> `false`, `"1"` ->
     /// `true`; any other value is refused.
     pub fn uniform_forms_request() -> anyhow::Result<bool> {
-        match std::env::var("CUBIT_DEP_UNIFORM_FORMS").ok().as_deref() {
+        match crate::sched_config::env_var("CUBIT_DEP_UNIFORM_FORMS").as_deref() {
             None | Some("") | Some("0") => Ok(false),
             Some("1") => Ok(true),
             Some(v) => anyhow::bail!("CUBIT_DEP_UNIFORM_FORMS: expected 1 or 0, got `{v}`"),
         }
+    }
+
+    /// Load a dependency-latency table by canonical spec (`"sm120"`, `"sm103a"`,
+    /// `"sm120-silicon"`, or a JSON file path) and verify architecture match against `target_sm`.
+    pub fn from_spec(spec: &str, target_sm: u32) -> anyhow::Result<Self> {
+        let mut t = if spec == "sm120" {
+            Self::from_json(SM120_TABLE)?
+        } else if spec == "sm103a" {
+            Self::from_json(SM103A_TABLE)?
+        } else if spec == crate::dep_edition::SM120_SILICON_NAME {
+            crate::dep_edition::load_bundled()?
+        } else {
+            let text = std::fs::read_to_string(spec)
+                .map_err(|e| anyhow::anyhow!("dep_table: cannot read {spec}: {e}"))?;
+            Self::from_json(&text)?
+        };
+        if target_sm != 0 && !t.arch_matches(target_sm) {
+            anyhow::bail!(
+                "dep_table: the dependency-latency table is for {} but the ISA table is SM{target_sm} -- latencies are measured per architecture",
+                t.arch
+            );
+        }
+        t.uniform_forms |= Self::uniform_forms_request()?;
+        Ok(t)
+    }
+
+    /// Auto-resolve the bundled dependency-latency table for a target SM architecture
+    /// (`103 | 100` -> `sm_103a`, otherwise `sm_120`), applying `CUBIT_DEP_UNIFORM_FORMS`.
+    pub fn default_for_sm(target_sm: u32) -> anyhow::Result<Self> {
+        let mut t = if matches!(target_sm, 100 | 103) {
+            Self::from_json(SM103A_TABLE)?
+        } else {
+            Self::from_json(SM120_TABLE)?
+        };
+        t.uniform_forms |= Self::uniform_forms_request()?;
+        Ok(t)
     }
 
     /// `CUBIT_SCHED2_LAT`: unset / empty / `0` = off; `sm120` = the bundled sm_120 table;
@@ -345,8 +509,8 @@ impl DepLatTable {
     /// table under its 'silicon' edition (`dep_edition`: opt-in by this name only); anything else =
     /// the path of a table file. `CUBIT_SCHED2_MARGIN` adds to every latency.
     pub fn from_env() -> anyhow::Result<Option<Self>> {
-        let v = match std::env::var("CUBIT_SCHED2_LAT") {
-            Ok(v) if !v.is_empty() && v != "0" => v,
+        let v = match crate::sched_config::env_var("CUBIT_SCHED2_LAT") {
+            Some(v) if !v.is_empty() && v != "0" => v,
             _ => return Ok(None),
         };
         let mut t = if v == "sm120" || v == "1" {
@@ -360,7 +524,9 @@ impl DepLatTable {
                 .map_err(|e| anyhow::anyhow!("CUBIT_SCHED2_LAT: cannot read {v}: {e}"))?;
             Self::from_json(&text)?
         };
-        t.margin = std::env::var("CUBIT_SCHED2_MARGIN").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        t.margin = crate::sched_config::env_var("CUBIT_SCHED2_MARGIN")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         t.uniform_forms = Self::uniform_forms_request()?;
         Ok(Some(t))
     }
@@ -374,8 +540,8 @@ impl DepLatTable {
     /// architecture.
     pub fn for_checks(scheduler: Option<&Self>, target_sm: u32) -> anyhow::Result<Self> {
         let uf = Self::uniform_forms_request()?;
-        let mut t = match std::env::var("CUBIT_DEP_TABLE") {
-            Ok(v) if !v.is_empty() && v != "0" => {
+        let mut t = match crate::sched_config::env_var("CUBIT_DEP_TABLE") {
+            Some(v) if !v.is_empty() && v != "0" => {
                 let t = if v == "sm120" {
                     Self::from_json(SM120_TABLE)?
                 } else if v == "sm103a" {
@@ -551,6 +717,13 @@ impl DepLatTable {
         self.variable.contains(insn.opcode.as_str())
     }
 
+    /// Base opcodes listed in this table's `"variable_latency"` section, sorted alphabetically.
+    pub fn variable_latency_opcodes(&self) -> Vec<&str> {
+        let mut ops: Vec<&str> = self.variable.iter().map(|s| s.as_str()).collect();
+        ops.sort_unstable();
+        ops
+    }
+
     /// Latency of one dependency edge; `defaulted` = no cell names the pair.
     #[cfg(test)]
     fn latency(&self, prod: &Instruction, cons: &Instruction, key: u16) -> (u8, bool) {
@@ -585,7 +758,7 @@ impl DepLatTable {
 
     /// `latency` where the caller knows the two words' places in the kernel (`at`: producer, consumer) --
     /// `cell_rows` reads the vendor's own distance at the same two words there; nothing else does.
-    fn latency_at(&self, prod: &Instruction, cons: &Instruction, key: u16, at: Option<(usize, usize)>) -> (u8, bool) {
+    pub(crate) fn latency_at(&self, prod: &Instruction, cons: &Instruction, key: u16, at: Option<(usize, usize)>) -> (u8, bool) {
         let pc = dep_class(prod);
         let cc = dep_class(cons);
         let cons_mma = self.is_mma_class(&cc);
@@ -608,11 +781,20 @@ impl DepLatTable {
         }
         // a read of an UPPER register of a multi-register result is priced apart for the producers
         // of `result_high` (the high half of an IMAD.WIDE product: silicon 5 into IADD3 / LEA /
-        // LOP3 / SHF / MOV / SEL and 4 into ISETP / IMAD where the low half needs 1-3)
+        // LOP3 / SHF / MOV / SEL and 4 into ISETP / IMAD where the low half needs 1-3).
+        // Without CUBIT_SYNC_CLASSES=1, `src_regs()` omits the upper register (`Rn+1`) of
+        // `IADD.64`, so a 64-bit pair operand reading a `result_high` producer (`IMAD.WIDE`)
+        // must still honour `result_high.floor` on its low-register edge.
+        let iadd64_implicit_high = !crate::sync_class::enabled()
+            && cons.opcode == "IADD"
+            && cons.modifiers.iter().any(|m| m == ".64")
+            && roles.iter().any(|r| r == "r1" || r == "r2");
         let high_floor = self
             .result_high
             .as_ref()
-            .filter(|(producers, _)| producers.contains(&pc) && upper_result_register(prod, key))
+            .filter(|(producers, _)| {
+                producers.contains(&pc) && (upper_result_register(prod, key) || iadd64_implicit_high)
+            })
             .map(|(_, floor)| *floor);
         // the result of a producer FORM the table names (`producer_forms`: `CS2R` without `.32`, the
         // pair form) is never read closer than the form's own number, in any role but its exceptions
@@ -637,7 +819,14 @@ impl DepLatTable {
                 *l
             } else if let Some(l) = low.as_ref().and_then(|k| self.cells.get(k)) {
                 *l
-            } else if let Some(l) = self.any_role.get(&(pc.clone(), cc.clone())).filter(|_| role == "*") {
+            } else if let Some(l) = (if key < KEY_PRED || (KEY_UNI..KEY_UPRED).contains(&key) {
+                &self.any_role_data
+            } else {
+                &self.any_role
+            })
+            .get(&(pc.clone(), cc.clone()))
+            .filter(|_| role == "*")
+            {
                 *l
             } else {
                 role_defaulted = true;
@@ -652,7 +841,33 @@ impl DepLatTable {
                 } else if role == "p" {
                     self.defaults.pred_operand
                 } else if key >= KEY_UNI {
-                    self.defaults.uniform
+                    if cons.opcode_full.starts_with("BRA.DIV") {
+                        if self.arch == "sm_103a" && pc == "UMOV" {
+                            3
+                        } else {
+                            self.defaults.uniform
+                        }
+                    } else if pc == "UMOV" {
+                        self.defaults.uniform_from_umov.unwrap_or(self.defaults.uniform)
+                    } else if pc == "R2UR" {
+                        if is_stage0_uniform_consumer(&cc, role) {
+                            self.defaults.r2ur_to_stage0.unwrap_or(self.defaults.uniform)
+                        } else if is_uniform_consumer(&cc) {
+                            self.defaults.r2ur_to_uniform.unwrap_or(self.defaults.uniform)
+                        } else {
+                            self.defaults.r2ur_to_vector.unwrap_or(self.defaults.uniform)
+                        }
+                    } else if is_uniform_alu_class(&pc) {
+                        if is_stage0_uniform_consumer(&cc, role) {
+                            self.defaults.uniform_alu_to_stage0.unwrap_or(self.defaults.uniform)
+                        } else if is_uniform_consumer(&cc) {
+                            self.defaults.uniform_alu_to_uniform.unwrap_or(self.defaults.uniform)
+                        } else {
+                            self.defaults.uniform_alu_to_vector.unwrap_or(self.defaults.uniform)
+                        }
+                    } else {
+                        self.defaults.uniform
+                    }
                 } else {
                     self.defaults.data
                 }
@@ -680,15 +895,44 @@ impl DepLatTable {
                     role_defaulted = false;
                 }
             }
+            // SM120 silicon: 64-bit integer predicate compares (`ISETP.*.S64` / `ISETP.*.U64`)
+            // have a 6-cycle predicate-operand floor (S05 FAIL, S06 PASS), 1 cycle slower than
+            // the 32-bit `ISETP -> ISETP.p = 5` cell.
+            if pc == "ISETP"
+                && role == "p"
+                && prod.modifiers.iter().any(|m| matches!(m.as_str(), ".S64" | ".U64"))
+            {
+                l = l.max(self.defaults.pred_operand.max(6));
+            }
+            // sm_103a silicon cliff (5 FAIL / 6 PASS; ptxas=7): `UIMAD.WIDE.U32 -> UMOV`
+            // reading the upper result register `URd+1` requires >= 7 cycles.
+            if self.arch == "sm_103a"
+                && pc == "UIMAD"
+                && cc == "UMOV"
+                && prod.modifiers.iter().any(|m| m == ".WIDE")
+            {
+                l = l.max(7);
+            }
             defaulted |= role_defaulted;
             best = best.max(l);
         }
         (best.saturating_add(self.margin).min(CAP), defaulted)
     }
 
+    /// Required WAW issue distance behind a warp-cooperative MMA destination register (`Rd..Rd+3`)
+    /// before a non-MMA writer may overwrite that register.
+    pub(crate) fn mma_waw_latency(&self) -> u8 {
+        let base = if self.mma.to_waw > 0 { self.mma.to_waw } else { self.mma.to_data };
+        if base == 0 {
+            0
+        } else {
+            base.saturating_add(self.margin).min(CAP)
+        }
+    }
+
     /// Resources an instruction USES (it must keep the spacing to the last holder) and
     /// DEFINES (later members must keep a spacing to it): indices into `resources`.
-    fn resource_use_def(&self, insn: &Instruction) -> (Vec<usize>, Vec<usize>) {
+    pub(crate) fn resource_use_def(&self, insn: &Instruction) -> (Vec<usize>, Vec<usize>) {
         let class = dep_class(insn);
         let op = insn.opcode.as_str();
         let member = |r: &ResourceJson| r.members.iter().any(|m| m == &class || m == op);
@@ -719,7 +963,7 @@ impl DepLatTable {
     }
 
     /// Spacing a member `cons` of resource `ri` must keep to the holder `prod`.
-    fn resource_spacing(&self, prod: &Instruction, ri: usize) -> u8 {
+    pub(crate) fn resource_spacing(&self, prod: &Instruction, ri: usize) -> u8 {
         let r = &self.resources[ri];
         let class = dep_class(prod);
         let op = prod.opcode.as_str();
@@ -747,7 +991,7 @@ impl DepLatTable {
     /// `resource_spacing`, with the one difference an edition can make: a pair of member classes
     /// it names keeps ITS spacing instead of the resource's (a `then` spacing of another resource
     /// the holder belongs to still applies). Without an edition entry: `resource_spacing`.
-    fn resource_spacing_between(&self, prod: &Instruction, cons: &Instruction, ri: usize) -> u8 {
+    pub(crate) fn resource_spacing_between(&self, prod: &Instruction, cons: &Instruction, ri: usize) -> u8 {
         let base = self.resource_spacing(prod, ri);
         if self.resource_pairs.is_empty() {
             return base;
@@ -850,14 +1094,96 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
         }
         return out;
     }
-    let widths: Vec<(u8, usize)> = crate::reg_liveness::reg_xfer(cons)
+    let rx = crate::reg_liveness::reg_xfer(cons);
+    let r_widths: Vec<(u8, usize)> = rx
         .spans
         .iter()
-        .filter(|s| !s.is_def)
+        .filter(|s| !s.is_def && s.dom == crate::reg_liveness::RegDom::R)
         .map(|s| (s.base, s.width))
         .collect();
-    let width_of = |base: u8| -> u16 {
-        widths.iter().filter(|(b, _)| *b == base).map(|(_, w)| *w as u16).max().unwrap_or(1).max(1)
+    let ur_widths: Vec<(u8, usize)> = rx
+        .spans
+        .iter()
+        .filter(|s| !s.is_def && s.dom == crate::reg_liveness::RegDom::UR)
+        .map(|s| (s.base, s.width))
+        .collect();
+    let op = cons.opcode.as_str();
+    let is_indirect_branch = matches!(op, "BRX" | "BRXU" | "JMX" | "JMXU" | "RET" | "PRET");
+    let has_64_mod = cons
+        .opcode_full
+        .split('.')
+        .any(|m| matches!(m, "64" | "S64" | "U64" | "F64"));
+    let is_wide_64_op = matches!(
+        op,
+        "IADD" | "MOV" | "UMOV" | "SEL" | "USEL" | "UIADD3" | "I2F" | "ISETP" | "UISETP" | "UIMNMX"
+    ) && has_64_mod;
+    let is_wide_addend_op = cons.modifiers.iter().any(|m| m == ".WIDE");
+    let wide_addend_pos: Option<usize> = if is_wide_addend_op {
+        let mut np = 0usize;
+        let mut last_pos = None;
+        for o in &cons.operands {
+            if !matches!(o, Operand::Pred { .. } | Operand::UPred { .. }) {
+                last_pos = Some(np);
+                np += 1;
+            }
+        }
+        last_pos.filter(|&p| p >= 2)
+    } else {
+        None
+    };
+    let r_width_of = |base: u8, pos: usize| -> u16 {
+        let mut w = r_widths
+            .iter()
+            .filter(|(b, _)| *b == base)
+            .map(|(_, w)| *w as u16)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        if (is_wide_64_op && (pos > 0 || matches!(op, "ISETP" | "UISETP")))
+            || matches!(op, "BRX" | "JMX" | "RET")
+            || Some(pos) == wide_addend_pos
+            || (pos > 0 && crate::sync_class::fp32x2_operand_is_pair(cons, pos))
+        {
+            w = w.max(2);
+        } else if matches!(op, "QMMA" | "HMMA" | "IMMA" | "DMMA" | "OMMA") {
+            let mw = match pos {
+                1 => {
+                    if op == "HMMA" && cons.modifiers.iter().any(|m| m == ".1688") {
+                        2
+                    } else {
+                        4
+                    }
+                }
+                2 => {
+                    if op == "HMMA" && cons.modifiers.iter().any(|m| m == ".1688") {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                3 => 4,
+                _ => 1,
+            };
+            w = w.max(mw);
+        }
+        w
+    };
+    let ur_width_of = |base: u8, pos: usize| -> u16 {
+        let mut w = ur_widths
+            .iter()
+            .filter(|(b, _)| *b == base)
+            .map(|(_, w)| *w as u16)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        if (is_wide_64_op && (pos > 0 || matches!(op, "ISETP" | "UISETP")))
+            || Some(pos) == wide_addend_pos
+            || matches!(op, "DFMA" | "DADD" | "DMUL" | "DSETP" | "D2I" | "I2D")
+            || (pos > 0 && crate::sync_class::fp32x2_operand_is_pair(cons, pos))
+        {
+            w = w.max(2);
+        }
+        w
     };
     let dests: Vec<(bool, u16)> = dest_regs(cons);
     let mut npos: usize = 0;
@@ -870,9 +1196,10 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
         match o {
             Operand::Reg { num, .. } if *num != 255 && key < KEY_PRED => {
                 let b = *num as u16;
-                if key >= b && key < b + width_of(*num) {
+                if key >= b && key < b + r_width_of(*num, pos) {
                     // the destination slot: position 0 of an instruction that writes the register
-                    if pos == 0 && dests.contains(&(false, key)) {
+                    // (indirect branches like `BRX R50` read R50:R51 at pos=0 and never write it)
+                    if pos == 0 && !is_indirect_branch && dests.contains(&(false, key)) {
                         continue;
                     }
                     // the upper registers of a multi-register operand are their own role (`r3h`:
@@ -886,12 +1213,18 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
                 if key < KEY_PRED =>
             {
                 let bb = *b as u16;
-                if *b != 255 && key >= bb && key < bb + width_of(*b).max(2) {
+                if *b != 255 && key >= bb && key < bb + r_width_of(*b, pos).max(2) {
                     out.push(if key > bb { format!("a{pos}h") } else { format!("a{pos}") });
                 }
             }
             Operand::UReg { num, is_zero, .. } if !*is_zero && (KEY_UNI..KEY_UPRED).contains(&key) => {
-                if *num as u16 == key - KEY_UNI || (*num as u16) + 1 == key - KEY_UNI {
+                let target = key - KEY_UNI;
+                let b = *num as u16;
+                let w = ur_width_of(*num, pos);
+                if target >= b && target < b + w {
+                    if pos == 0 && !is_indirect_branch && dests.contains(&(true, target)) {
+                        continue;
+                    }
                     out.push(format!("u{pos}"));
                 }
             }
@@ -899,7 +1232,14 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
                 if *u < 255 && (KEY_UNI..KEY_UPRED).contains(&key) =>
             {
                 let rel = (key - KEY_UNI) as i32 - (*u as i32);
-                if rel == 0 || (rel > 0 && rel <= 6 && matches!(cons.opcode.as_str(), "UTMALDG" | "UTMASTG" | "UBLKCP" | "CCTL" | "UTMACCTL")) {
+                if rel == 0
+                    || (rel > 0
+                        && rel <= 6
+                        && matches!(
+                            cons.opcode.as_str(),
+                            "UTMALDG" | "UTMASTG" | "UTMAPF" | "UBLKCP" | "CCTL" | "UTMACCTL"
+                        ))
+                {
                     out.push(format!("u{pos}"));
                 }
             }
@@ -1216,7 +1556,11 @@ pub(crate) fn needs_of(
         let prod = &insns[d];
         if key >= KEY_BAR {
             if sem[c].bar_uses.contains(&((key - KEY_BAR) as u8)) && d != c {
-                out.push(Need { key, def: d, need: t.barrier_arm, kind: "barrier-arm", res: None, defaulted: false });
+                // USETMAXREG.DEALLOC.CTAPOOL is a hardware-interlock S00 barrier setter;
+                // ptxas waits its W<bar> immediately on the next instruction (0 cy).
+                if !(prod.opcode == "USETMAXREG" && prod.opcode_full.contains("DEALLOC")) {
+                    out.push(Need { key, def: d, need: t.barrier_arm, kind: "barrier-arm", res: None, defaulted: false });
+                }
             }
             continue;
         }
@@ -1246,10 +1590,19 @@ pub(crate) fn needs_of(
             }
             out.push(Need { key, def: d, need: l, kind: "raw", res: None, defaulted: dflt });
         }
-        // No write-after-write rule: fixed-latency writes land in issue order. The census has an ALU
-        // overwriter one cycle behind the producer it overwrites in every family (`LOP3 R12, ...` /
-        // `@!P0 MOV R12, 0xffffffff` at S01; `IMAD.WIDE` then `MOV` at 1; `FFMA` then `FADD` 240 times
-        // at 1), so the pipeline retires them in order whatever their forwarding latency.
+        // ALU -> ALU fixed-latency writes land in issue order (`LOP3 -> MOV`, `IMAD.WIDE -> MOV`,
+        // `FFMA -> FADD` at S01). Warp-cooperative tensor MMAs (`QMMA`/`HMMA`/`IMMA`/`DMMA`)
+        // execute on the asynchronous tensor pipe (never scoreboarded, ~25-28 cyc writeback) and
+        // retire out of order relative to fast non-MMA writers: overwriting a dead MMA destination
+        // register closer than `mma_waw_latency()` lets the older MMA's late writeback clobber
+        // the younger writer's result (SM120 silicon cliff: 21 cyc FAIL / 22 cyc PASS; ptxas = 25).
+        // Another MMA on the same destination is interlocked by the tensor pipe (`resources["mma"]`).
+        if mma && !sp::is_warp_mma(cons.opcode.as_str()) && sem[c].defs.contains(&key) {
+            let l = t.mma_waw_latency();
+            if l > 0 && !out.iter().any(|n| n.key == key && n.def == d && n.need >= l) {
+                out.push(Need { key, def: d, need: l, kind: "waw", res: None, defaulted: false });
+            }
+        }
     }
     // CUBIT_SYNC_CLASSES: what has to have landed before a word that changes the warp's thread
     // set (`BSYNC`, `CALL`, `WARPSYNC.COLLECTIVE`, `NANOSLEEP.SYNCS`, `EXIT`), dispatches through a
@@ -1275,7 +1628,14 @@ pub(crate) fn needs_of(
             } else {
                 crate::sync_class::Landing::Register
             };
-            if let Some(l) = crate::sync_class::settle_need(cons, what) {
+            if let Some(mut l) = crate::sync_class::settle_need(cons, what) {
+                if cons.opcode == "BSYNC" && what == crate::sync_class::Landing::Register {
+                    if let Some(ov) = bsync_settle_override() {
+                        l = ov;
+                    } else if t.arch == "sm_103a" {
+                        l = 1;
+                    }
+                }
                 if !out.iter().any(|n| n.def == d && n.need >= l) {
                     out.push(Need { key, def: d, need: l, kind: "settle", res: None, defaulted: false });
                 }
@@ -1426,19 +1786,151 @@ fn room(insn: &Instruction) -> u8 {
 }
 
 /// Raise the stalls in front of consumer `c` on the linear path so that the distance from
+/// Optional `CUBIT_BSYNC_SETTLE=<n>` override for `BSYNC` register settle distance.
+fn bsync_settle_override() -> Option<u8> {
+    crate::sched_config::env_var("CUBIT_BSYNC_SETTLE").and_then(|v| v.parse::<u8>().ok())
+}
+
+fn is_half_ipc_sm103a(op: &str) -> bool {
+    matches!(
+        op,
+        "FMUL2"
+            | "FFMA2"
+            | "FADD2"
+            | "FMNMX3"
+            | "LEA"
+            | "UIADD3"
+            | "ULEA"
+            | "ULOP3"
+            | "UPRMT"
+            | "UIMAD"
+            | "USEL"
+            | "UISETP"
+            | "USHF"
+    )
+}
+
+/// Raise stalls along the linear fall-through segment `[def, c)` until the distance from
 /// `def` reaches `need`: the instruction right before `c` first, then backwards down to the
-/// producer itself. Returns the cycles that could not be placed.
-fn raise_linear(insns: &mut [Instruction], binding: &mut [bool], def: usize, c: usize, mut deficit: u8, rep: &mut Report) -> u8 {
-    let mut j = c;
-    while deficit > 0 && j > def {
-        j -= 1;
-        let add = room(&insns[j]).min(deficit);
+/// producer itself. When `sm103_opt` is true (`sm_103a`), smooth `0.5`-IPC words (`FMUL2`/
+/// `FFMA2`/`FADD2`/`FMNMX3`/`LEA`/`uALU`) at `stall == 1` up to `2` when `deficit >= 2`, and
+/// prefer avoiding multi-predecessor CFG join nodes (`pred[j].len() > 1`) and immediately
+/// preceding `STTM`/`LDTM` slots (`P0-1`) before dumping remaining deficit onto `c - 1`.
+/// Returns the cycles that could not be placed.
+#[allow(clippy::too_many_arguments)]
+fn raise_linear(
+    insns: &mut [Instruction],
+    binding: &mut [bool],
+    def: usize,
+    c: usize,
+    mut deficit: u8,
+    rep: &mut Report,
+    sm103_opt: bool,
+    pred: &[Vec<usize>],
+) -> u8 {
+    let place = |j: usize, insns: &mut [Instruction], binding: &mut [bool], deficit: &mut u8, rep: &mut Report| {
+        let add = room(&insns[j]).min(*deficit);
         if add > 0 {
             insns[j].ctrl.stall += add;
             binding[j] = true;
             rep.raised += 1;
             rep.added_cycles += add as usize;
-            deficit -= add;
+            *deficit -= add;
+        }
+    };
+    if !sm103_opt {
+        let mut j = c;
+        while deficit > 0 && j > def {
+            j -= 1;
+            place(j, insns, binding, &mut deficit, rep);
+        }
+        return deficit;
+    }
+    // Pass 0 (sm_103a): when `deficit >= 2`, smooth `0.5`-IPC words (`FMUL2`/`FFMA2`/`FADD2`/
+    // `FMNMX3`/`LEA`/`uALU`) in `[def + 1, c)` from `stall == 1` to `2` (up to `deficit`) before
+    // dumping remaining cycles onto `c - 1`. Each smoothed word already occupies 2 HW issue cycles
+    // at `S01`, so absorbing 1 cycle of deficit into `1 -> 2` saves real cycles without perturbing
+    // `.reuse` or breaking `DEP_VERIFY`.
+    let skip_tmem = c > def + 1 && matches!(insns[c - 1].opcode.as_str(), "STTM" | "LDTM");
+    if deficit >= 2 {
+        let mut j = c;
+        while deficit > 0 && j > def + 1 {
+            j -= 1;
+            if pred[j].len() > 1
+                || (skip_tmem && j == c - 1)
+                || crate::sync_class::never_executes(&insns[j])
+                || insns[j].ctrl.stall != 1
+                || !is_half_ipc_sm103a(insns[j].opcode.as_str())
+                || room(&insns[j]) == 0
+            {
+                continue;
+            }
+            insns[j].ctrl.stall += 1;
+            binding[j] = true;
+            rep.raised += 1;
+            rep.added_cycles += 1;
+            deficit -= 1;
+        }
+    }
+    // Pass 1 (sm_103a): non-join slots, skipping STTM/LDTM at c - 1 when def < c - 1 so shared
+    // stalls land on overlapping words (e.g. ISETP in R2UR -> ISETP -> STTM -> BRA), and skipping
+    // never-executed `@!UPT`/`@!PT` pads so S11/S12 stalls stay on the preceding producer rather
+    // than dumping onto the pad and leaving unpaced S01 uALU pairs behind.
+    let has_pad = (def..c).any(|k| crate::sync_class::never_executes(&insns[k]));
+    let pad_room: u8 = if has_pad {
+        (def..c)
+            .filter(|&k| crate::sync_class::never_executes(&insns[k]))
+            .map(|k| room(&insns[k]))
+            .fold(0u8, u8::saturating_add)
+    } else {
+        0
+    };
+    let mut j = c;
+    while deficit > 0 && j > def {
+        j -= 1;
+        if pred[j].len() > 1
+            || (skip_tmem && j == c - 1)
+            || crate::sync_class::never_executes(&insns[j])
+        {
+            continue;
+        }
+        // When a `@!UPT` pad sits in `(def..c)` and keeping the producer at `<= S11` (yield-safe)
+        // leaves only 1..=2 cycles for the pad (e.g. R2UR S11:Y + @!UPT pad S02:Y -> UTCBAR = 13),
+        // split cleanly instead of pushing the producer to S12:- or dumping S12 on the pad.
+        if has_pad && insns[j].ctrl.stall < 11 {
+            let y_room = 11 - insns[j].ctrl.stall;
+            if deficit > y_room && deficit - y_room <= 2 && deficit - y_room <= pad_room {
+                insns[j].ctrl.stall += y_room;
+                binding[j] = true;
+                rep.raised += 1;
+                rep.added_cycles += y_room as usize;
+                deficit -= y_room;
+                continue;
+            }
+        }
+        place(j, insns, binding, &mut deficit, rep);
+    }
+    // Pass 2: allow STTM/LDTM at c - 1 and never-executed pads if deficit remains.
+    if deficit > 0 && skip_tmem && pred[c - 1].len() <= 1 && !crate::sync_class::never_executes(&insns[c - 1]) {
+        place(c - 1, insns, binding, &mut deficit, rep);
+    }
+    if deficit > 0 && has_pad {
+        let mut j = c;
+        while deficit > 0 && j > def {
+            j -= 1;
+            if pred[j].len() <= 1 && crate::sync_class::never_executes(&insns[j]) {
+                place(j, insns, binding, &mut deficit, rep);
+            }
+        }
+    }
+    // Pass 3: fall back to join slots only if no non-join room existed in [def, c).
+    if deficit > 0 {
+        let mut j = c;
+        while deficit > 0 && j > def {
+            j -= 1;
+            if pred[j].len() > 1 {
+                place(j, insns, binding, &mut deficit, rep);
+            }
         }
     }
     deficit
@@ -1532,7 +2024,9 @@ pub fn blind_spots(insns: &[Instruction]) -> Vec<(usize, &'static str)> {
 /// pads and the MMA discipline that `cubit asm` builds around it. Returns `None` when
 /// `CUBIT_SCHED2` is off (the default path is untouched).
 pub fn apply_library_path(insns: &mut [Instruction]) -> Option<Report> {
-    if std::env::var("CUBIT_SCHED2").is_err() || std::env::var("CUBIT_SCHED2_NOARM").is_ok() {
+    if crate::sched_config::env_var("CUBIT_SCHED2").is_none()
+        || crate::sched_config::env_var("CUBIT_SCHED2_NOARM").is_some()
+    {
         return None;
     }
     Some(apply(insns, &DepLatTable::barriers_only(2)))
@@ -1550,6 +2044,7 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
     let sem = semantics(insns, t);
     let mut binding = vec![false; n];
     let mut defaulted: HashSet<String> = HashSet::new();
+    let sm103_opt = t.arch == "sm_103a";
 
     // Phase 1 — the fall-through paths, tight: one forward walk with the linear reaching
     // definitions (reset where the text is not an execution path).
@@ -1567,7 +2062,7 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
                     }
                 }
                 if (have as u8) < nd.need && have < CAP as u32 {
-                    let _ = raise_linear(insns, &mut binding, nd.def, c, nd.need - have as u8, &mut rep);
+                    let _ = raise_linear(insns, &mut binding, nd.def, c, nd.need - have as u8, &mut rep, sm103_opt, &flow.pred);
                 }
             }
             if flow.falls[c] {
@@ -1605,10 +2100,102 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
                     if e >= nd.need {
                         continue;
                     }
+                    // sm_103a join-node avoidance: when `p` is a multi-predecessor CFG join
+                    // (e.g. `L_join: NOP` before `BSYNC` or a post-join consumer) and not the
+                    // producer itself, place each offending branch arm's deficit on its incoming
+                    // predecessor before falling back to raising the shared join node `p`.
+                    if sm103_opt && p != nd.def && flow.pred[p].len() > 1 {
+                        let p_stall = insns[p].ctrl.stall;
+                        let mut arm_fixed = false;
+                        let mut arm_all_ok = true;
+                        for &pp in &flow.pred[p] {
+                            let Some(ppst) = &an.ins[pp] else { continue };
+                            let pp_out = transfer(pp, ppst, &sem[pp], insns[pp].ctrl.stall);
+                            let Some(e_pp) = elapsed_in(&pp_out, nd.key, nd.def) else { continue };
+                            let via_p = e_pp.saturating_add(p_stall);
+                            if via_p >= nd.need {
+                                continue;
+                            }
+                            let mut d_arm = nd.need - via_p;
+                            let mut q = pp;
+                            loop {
+                                if flow.pred[q].len() > 1 && q != nd.def {
+                                    break;
+                                }
+                                let add = room(&insns[q]).min(d_arm);
+                                if add > 0 {
+                                    insns[q].ctrl.stall += add;
+                                    binding[q] = true;
+                                    rep.raised += 1;
+                                    rep.added_cycles += add as usize;
+                                    d_arm -= add;
+                                    touched = true;
+                                    arm_fixed = true;
+                                }
+                                if d_arm == 0 || q == nd.def {
+                                    break;
+                                }
+                                if q > 0 && flow.pred[q].len() == 1 && flow.pred[q][0] == q - 1 {
+                                    q -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if d_arm > 0 {
+                                arm_all_ok = false;
+                            }
+                        }
+                        if arm_fixed && arm_all_ok {
+                            continue;
+                        }
+                    }
                     let mut deficit = nd.need - e;
+                    // sm_103a pad avoidance in Phase 2: if `p` is a never-executed `@!UPT`/`@!PT`
+                    // pad on a single-predecessor fall-through chain behind `nd.def`, place the
+                    // stall on the preceding producer first (keeping `<= S11` when the pad can
+                    // carry a 1..=2 cycle remainder) before falling back to `p`.
+                    if sm103_opt
+                        && crate::sync_class::never_executes(&insns[p])
+                        && p != nd.def
+                        && p > 0
+                        && flow.pred[p].len() == 1
+                        && flow.pred[p][0] == p - 1
+                    {
+                        let mut q = p - 1;
+                        loop {
+                            if !crate::sync_class::never_executes(&insns[q]) {
+                                let p_room = room(&insns[p]);
+                                let add = if insns[q].ctrl.stall < 11
+                                    && deficit > (11 - insns[q].ctrl.stall)
+                                    && deficit - (11 - insns[q].ctrl.stall) <= 2
+                                    && deficit - (11 - insns[q].ctrl.stall) <= p_room
+                                {
+                                    11 - insns[q].ctrl.stall
+                                } else {
+                                    room(&insns[q]).min(deficit)
+                                };
+                                if add > 0 {
+                                    insns[q].ctrl.stall += add;
+                                    binding[q] = true;
+                                    rep.raised += 1;
+                                    rep.added_cycles += add as usize;
+                                    deficit -= add;
+                                    touched = true;
+                                }
+                            }
+                            if deficit == 0 || q == nd.def {
+                                break;
+                            }
+                            if q > 0 && flow.pred[q].len() == 1 && flow.pred[q][0] == q - 1 {
+                                q -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     // walk back from p along single-predecessor fall-through links
                     let mut q = p;
-                    loop {
+                    while deficit > 0 {
                         let add = room(&insns[q]).min(deficit);
                         if add > 0 {
                             insns[q].ctrl.stall += add;
@@ -1764,6 +2351,8 @@ mod tests {
         let unp = ins("F2FP.BF16.E4M3.UNPACK_B R6, R4.H1, R17.B0");
         assert_eq!(dep_class(&unp), "F2FP.UNPACK");
         assert_eq!(dep_class(&ins("F2FP.BF16.E2M1.UNPACK_B R6, R4.B3, R18.B0")), "F2FP.UNPACK");
+        assert_eq!(dep_class(&ins("F2FP.BF16.E0M3.UNPACK_B R6, R4.B3, R18.B0")), "F2FP.UNPACK");
+        assert_eq!(dep_class(&ins("F2FP.SATFINITE.E0M3.F32.PACK_AB_MERGE_C R6, R2, R4, R5")), "F2FP.PACK");
         // (latency, priced with a default). Into its source (r1): SHF has a cell (floor 4), SEL the default (floor 5)
         assert_eq!(t.latency(&ins("SHF.R.U32.HI R4, RZ, 0x8, R5"), &unp, 4), (4, false));
         assert_eq!(t.latency(&ins("SEL R4, R5, R7, P2"), &unp, 4), (6, true));
@@ -2158,12 +2747,12 @@ mod tests {
         assert_eq!((t.producer_forms[1].producer.as_str(), t.producer_forms[1].l), ("CS2UR", 6));
         let f = &t.producer_forms[0];
         assert_eq!((f.producer.as_str(), f.without.as_slice(), f.l), ("CS2R", &[".32".to_string()][..], 7));
-        assert_eq!(f.except.iter().map(|e| (e.consumer.as_str(), e.role.as_str())).collect::<Vec<_>>(), [("STS", "r1")]);
+        assert_eq!(f.except.iter().map(|e| (e.consumer.as_str(), e.role.as_str())).collect::<Vec<_>>(), [("STS", "r1"), ("STG", "r1")]);
     }
 
     /// A table without `producer_forms` (every table written before it, a deployment's own copy)
     /// loads and prices the pair form with the pair's cell or the default, as before; the section
-    /// touches no cell (a binary that does not know it reads the same 573 cells).
+    /// touches no cell (a binary that does not know it reads the same 612 cells).
     #[test]
     fn a_table_without_the_producer_forms_prices_the_pair_form_by_its_cell() {
         let mut j: serde_json::Value = serde_json::from_str(SM120_TABLE).unwrap();
@@ -2173,8 +2762,8 @@ mod tests {
         assert_eq!(section[0]["producer"], "CS2R");
         assert_eq!(section[0]["without"], serde_json::json!([".32"]));
         assert_eq!(section[0]["L"], 7);
-        assert_eq!(section[0]["except"], serde_json::json!([{"consumer": "STS", "role": "r1"}]));
-        assert_eq!(j["cells"].as_array().unwrap().len(), 573);
+        assert_eq!(section[0]["except"], serde_json::json!([{"consumer": "STS", "role": "r1"}, {"consumer": "STG", "role": "r1"}]));
+        assert_eq!(j["cells"].as_array().unwrap().len(), 611);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let pair = ins("CS2R R6, SRZ");
         assert_eq!(old.latency(&pair, &ins("IMAD R8, R6, R5, R4"), 6), (6, false));
@@ -2184,15 +2773,15 @@ mod tests {
 
     /// A table without the section (every table written before it, a deployment's own copy) loads
     /// and prices both registers with the pair's cell, as before; the section does not touch the
-    /// pair cells (a binary that does not know it reads the same 573 cells).
+    /// pair cells (a binary that does not know it reads the same 611 cells).
     #[test]
     fn a_table_without_the_result_split_prices_the_pair() {
         let mut j: serde_json::Value = serde_json::from_str(SM120_TABLE).unwrap();
         let section = j.as_object_mut().unwrap().remove("result_high").expect("the bundled table has the section");
         assert_eq!(section["producers"], serde_json::json!(["IMAD.WIDE"]));
         assert_eq!(section["floor"], 5);
-        assert_eq!(section["cells"].as_array().unwrap().len(), 7);
-        assert_eq!(j["cells"].as_array().unwrap().len(), 573);
+        assert_eq!(section["cells"].as_array().unwrap().len(), 8);
+        assert_eq!(j["cells"].as_array().unwrap().len(), 611);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let wide = ins("IMAD.WIDE.U32 R6, R4, R5, RZ");
         let lop3 = ins("LOP3.LUT R8, R7, R5, RZ, 0x3c, !PT");
@@ -2260,5 +2849,46 @@ mod tests {
         assert_eq!(t.latency(&ins("R2UR UR4, R6"), &ins("IMAD.U32 R8, R4, 0x3, UR4"), KEY_UNI + 4), (10, false));
         assert_eq!(t.latency(&ins("ISETP.NE.U32.AND P0, PT, R4, RZ, PT"), &ins("@P0 IADD3 R8, PT, PT, R4, 0x1, RZ"), KEY_PRED), (13, false));
         assert_eq!(t.latency(&ins("UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT"), &ins("@UP0 UIADD3 UR5, UPT, UPT, UR4, 0x1, URZ"), KEY_UPRED), (10, false));
+    }
+
+    /// Structural soundness invariant: every opcode listed in `"variable_latency"` of a bundled
+    /// dependency-latency table must be genuinely scoreboarded by `scheduling_pass` under
+    /// `CUBIT_SCHED2=1`. Listing a fixed-latency (`W-`) opcode in `"variable_latency"` causes
+    /// `dep_stall` and `CUBIT_DEP_VERIFY` to skip it silently while `scheduling_pass` assigns
+    /// no write barrier (`CS2R`, `I2FP`, `VOTEU`, `VOTE`, `FRND`, `UFLO`).
+    #[test]
+    fn variable_latency_tables_match_sched2_scoreboarded_producers() {
+        let sm120 = DepLatTable::from_json(SM120_TABLE).expect("parse sm120 table");
+        let bad_sm120: Vec<&str> = sm120
+            .variable_latency_opcodes()
+            .into_iter()
+            .filter(|op| !sp::is_scoreboarded_producer_sched2(op, false))
+            .collect();
+        assert!(
+            bad_sm120.is_empty(),
+            "tables/dep_latency_sm120.json variable_latency lists non-barriered sched2 opcodes: {bad_sm120:?}"
+        );
+
+        let sm103a = DepLatTable::from_json(SM103A_TABLE).expect("parse sm103a table");
+        let bad_sm103a: Vec<&str> = sm103a
+            .variable_latency_opcodes()
+            .into_iter()
+            .filter(|op| !sp::is_scoreboarded_producer_sched2(op, true))
+            .collect();
+        assert!(
+            bad_sm103a.is_empty(),
+            "tables/dep_latency_sm103a.json variable_latency lists non-barriered sched2 opcodes: {bad_sm103a:?}"
+        );
+        // Only sync-class-gated scoreboard producers (F2F, SYNCS) may differ from unconditional sched2.
+        let sync_only_sm103a: Vec<&str> = sm103a
+            .variable_latency_opcodes()
+            .into_iter()
+            .filter(|op| !sp::is_scoreboarded_producer_sched2(op, false))
+            .collect();
+        assert_eq!(
+            sync_only_sm103a,
+            vec!["F2F", "SYNCS"],
+            "unexpected CUBIT_SYNC_CLASSES-only entries in sm103a variable_latency"
+        );
     }
 }

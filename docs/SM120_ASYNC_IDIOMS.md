@@ -244,3 +244,14 @@ producer on it. With the scoreboards shared as counters (`CUBIT_SB_SHARE`, the p
    (`tools/sbcheck.py`) is clean: an unfrozen producer does not take the scoreboard its frozen reader waits — and
    item 1 says that a clean check is not the whole story.
 10. The stall behind `BAR.ARV` is 8 (ptxas's value in the megakernel probe); the measured floor is 1.
+
+## Decoded 64-bit `desc[UR]` L2 cache policy bitfield (`bits[63:52]`)
+
+Global loads/stores using `desc[URm][Rn.64]` pass a 64-bit L2 cache eviction policy in the even uniform pair `URm:URm+1` (verified on SM120 silicon via PTX `createpolicy.{fractional,range,cvt}.L2.b64`, 2026-12-07):
+
+- `bits[63:60] = 0x1`: L2 cache policy descriptor tag.
+- `bit 59`: mode (`0` = fractional policy, `1` = address-range policy).
+- `bits[58:57]`: primary L2 eviction priority (`00` = `evict_unchanged` [`0x10..`], `01` = `evict_first` [`0x12..` frac / `0x1a..` range], `10` = `evict_last` [`0x14..` frac / `0x1c..` range], `11` = `evict_normal` [`0x16..`]).
+- `bit 56`: `0` in fractional mode.
+- `bits[55:52]`: 4-bit fractional ratio (`0x1` = `0.125`, `0x3` = `0.25`, `0x7` = `0.50`, `0xb` = `0.75`, `0xf` = `1.0`, matching `clamp(floor(16*f) - 1, 0, 15)`); in range mode (`bit 59 = 1`), `bits[55:32]` carry the range-window parameters.
+- Hand-authored SASS shortcut: `UMOV URm, 0x0 ; UMOV UR(m+1), 0x12f00000` (`evict_first 1.0`) or `0x14f00000` (`evict_last 1.0`).

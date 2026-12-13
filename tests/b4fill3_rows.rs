@@ -197,17 +197,23 @@ fn b4fill3_efl2_parity_guard() {
             "missing BUG-060 in: {err}"
         );
     }
-    for dead in [
-        "LDG.E.NA.EFL2.256.STRONG.GPU R204, R200, desc[UR14][R4.64]",
-        "LDG.E.NA.EFL2.256.STRONG.GPU.HINT R64, R60, desc[UR12][R4.64]",
-    ] {
-        assert!(
-            parse_sass(&format!("{dead} ;"), 0x180)
-                .and_then(|i| encode_instruction(&i, &t))
-                .is_err(),
-            "era desc spelling must be dead post-447: {dead}"
-        );
-    }
+    // `.HINT` is not a legal modifier post-447 (the policy byte prints as `, 0x3f`).
+    // Plain `desc[UR14][R4.64]` is a genuine measured 64-bit `LDG_R_R_dARI` word (bit76=1, bit75=1;
+    // NOT the era 32-bit `[R4.U32+UR14]` word) and encodes cleanly once BUG-060 is scoped to `.U32`.
+    let dead_hint = "LDG.E.NA.EFL2.256.STRONG.GPU.HINT R64, R60, desc[UR12][R4.64]";
+    assert!(
+        parse_sass(&format!("{dead_hint} ;"), 0x180)
+            .and_then(|i| encode_instruction(&i, &t))
+            .is_err(),
+        "era .HINT desc spelling must be dead post-447: {dead_hint}"
+    );
+    let desc64 = parse_sass(
+        "LDG.E.NA.EFL2.256.STRONG.GPU R204, R200, desc[UR14][R4.64] ;",
+        0x180,
+    )
+    .unwrap();
+    let w_desc64 = encode_instruction(&desc64, &t).expect("64-bit desc[UR][R4.64] encodes cleanly");
+    assert_eq!((w_desc64 >> 75) & 3, 3, "desc64 sets bits 75 and 76 (dARI, not ARURI)");
     // escape hatch exists for RE tooling (probe assembly); byte-mapping
     // rownowazna ze zlotem era (0180) modulo dead-set (healed 447).
     std::env::set_var("CUBIT_DISABLE_ERRATA", "1");

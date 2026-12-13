@@ -289,6 +289,27 @@ pub fn sm_from_ef_flags(flags: u32) -> u32 {
     parse_sm_version(flags).sm
 }
 
+/// Canonical Blackwell architecture name for a numeric SM value (`120` -> `"sm_120"`,
+/// `103` -> `"sm_103a"`, `100` -> `"sm_100a"`, `121` -> `"sm_121a"`).
+pub fn arch_name_from_sm(sm: u32) -> Result<&'static str> {
+    match sm {
+        120 => Ok("sm_120"),
+        103 => Ok("sm_103a"),
+        100 => Ok("sm_100a"),
+        121 => Ok("sm_121a"),
+        other => bail!("unsupported or unknown SM architecture in ELF e_flags: sm_{other}"),
+    }
+}
+
+/// Inspect CUDA ELF `e_flags` in `cubin_bytes` and return the canonical architecture name
+/// (`"sm_120"`, `"sm_103a"`, `"sm_100a"`, or `"sm_121a"`).
+pub fn cubin_arch(cubin_bytes: &[u8]) -> Result<&'static str> {
+    let elf: ElfFile<'_, elf::FileHeader64<Endianness>> =
+        ElfFile::parse(cubin_bytes).context("failed to parse cubin ELF")?;
+    let flags = elf.elf_header().e_flags.get(elf.endian());
+    arch_name_from_sm(sm_from_ef_flags(flags))
+}
+
 fn parse_sm_version(flags: u32) -> SmVersion {
     // Two e_flags layouts: the old one keeps the SM number in the low byte
     // (sm_20 .. sm_90, always >= 20); the current one keeps feature flag bits

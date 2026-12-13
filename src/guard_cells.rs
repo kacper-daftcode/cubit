@@ -100,12 +100,12 @@ type State = (u32, usize, u8, Vec<u16>, usize);
 /// `guard-settled` cells (`Some(false)`); `all` = every read of a scoreboarded result with its
 /// cover (`Some(true)`).
 pub fn mode() -> Result<Option<bool>, String> {
-    match std::env::var("CUBIT_DEP_CELLS_GUARD") {
-        Err(_) => Ok(None),
-        Ok(v) if v.is_empty() || v == "0" => Ok(None),
-        Ok(v) if v == "1" => Ok(Some(false)),
-        Ok(v) if v == "all" => Ok(Some(true)),
-        Ok(v) => Err(format!(
+    match crate::sched_config::env_var("CUBIT_DEP_CELLS_GUARD") {
+        None => Ok(None),
+        Some(v) if v.is_empty() || v == "0" => Ok(None),
+        Some(v) if v == "1" => Ok(Some(false)),
+        Some(v) if v == "all" => Ok(Some(true)),
+        Some(v) => Err(format!(
             "CUBIT_DEP_CELLS_GUARD={v}: the values are `1` (the reads that rest solely on a wait under a guard) and `all` (every read of a scoreboarded result with its cover, and the reads behind a load the text leaves without a barrier); it adds lines to the file CUBIT_DEP_CELLS names and changes no word"
         )),
     }

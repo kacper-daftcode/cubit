@@ -35,11 +35,11 @@ pub const PACE: u8 = 2;
 /// `CUBIT_SCHED2_PACE` as written: `Ok(true)` for `tensor`, `Ok(false)` when unset, empty or
 /// `0`, the message of the refusal for any other value.
 pub fn request() -> Result<bool, String> {
-    match std::env::var("CUBIT_SCHED2_PACE") {
-        Err(_) => Ok(false),
-        Ok(v) if v.is_empty() || v == "0" => Ok(false),
-        Ok(v) if v == "tensor" => Ok(true),
-        Ok(v) => Err(format!(
+    match crate::sched_config::env_var("CUBIT_SCHED2_PACE") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "tensor" => Ok(true),
+        Some(v) => Err(format!(
             "CUBIT_SCHED2_PACE={v}: the only value is `tensor` (in a tensor loop a word of the unit IADD3 | LEA | LOP3 | PRMT | SHF stands at a stall of 2 at least in front of another word of the unit, set in front of the legaliser); unset = the stalls as the scheduler writes them"
         )),
     }

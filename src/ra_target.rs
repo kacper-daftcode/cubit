@@ -131,7 +131,7 @@ pub fn target_xfer(target: RaTarget, ins: &Instruction) -> RegXfer {
             };
             if let Some(d) = dest {
                 let has = |m: &str| ins.modifiers.iter().any(|x| x == m);
-                if (ins.opcode == "CS2R" && !has(".32")) || (ins.opcode == "LDSM" && has(".2")) {
+                if ins.opcode == "CS2R" && !has(".32") {
                     add_span(&mut x, RegDom::R, d, 2, true);
                 }
             }

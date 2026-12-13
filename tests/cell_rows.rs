@@ -121,9 +121,17 @@ const A_SUM_BEHIND_A_MOVE: &str = "    S2R R2, SR_TID.X ;
     EXIT ;
 ";
 
-/// The same sum with the `MOV` of the UPPER register of its source right in front of it: the role scan does not
-/// resolve the upper half of a 64-bit source of `IADD.64` -- the requirement's role is `*`. The move of the low
-/// register stands four words in front of the sum: its own requirement does not hold the stall.
+/// A predicate producer immediately in front of `P2R`: `P2R` reads `P0` implicitly through the `PR`
+/// mask operand rather than by a named predicate operand, so the role scan emits `*`.
+const AN_UNRESOLVED_PRED_IN_FRONT_OF_P2R: &str = "    S2R R2, SR_TID.X ;
+    ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    P2R R6, PR, RZ, 0x7f ;
+    STG.E desc[UR8][R2.64], R6 ;
+    EXIT ;
+";
+
+/// The same sum with the `MOV` of the UPPER register of its source right in front of it: with
+/// explicit `IADD.64` 64-bit operand widths (`A99`), `R5` resolves to `r1h` and `R9` resolves to `r2h`.
 const THE_UPPER_HALF_IN_FRONT_OF_A_SUM: &str = "    S2R R2, SR_TID.X ;
     S2R R3, SR_CTAID.X ;
     MOV R4, R3 ;
@@ -140,7 +148,7 @@ fn without_the_variable_the_default_prices_the_pair() {
     let b = build(A_SUM_BEHIND_A_MOVE, &[], &[]);
     assert!(b.ok, "{}", b.log);
     assert_eq!(b.stall("MOV R4, R3"), 6);
-    assert_eq!(b.stall("IADD.64 R6, R4, R8"), 6);
+    assert_eq!(b.stall("IADD.64 R6, R4, R8"), 4); // IADD -> IADD r1 = 4 (b115a three-column silicon law)
     assert!(!b.log.contains("cell rows"), "{}", b.log);
 }
 
@@ -169,14 +177,14 @@ fn a_row_is_the_cell_of_a_table_that_holds_it() {
 
 #[test]
 fn a_requirement_outside_the_forms_of_a_row_keeps_todays_number() {
-    let row = |forms: &str| format!(r#""kind":"trial","producer":"IADD","consumer":"IADD","role":"r1","L":4,"consumer_forms":[{forms}]"#);
-    // the reader of the sum is the form with an immediate: a row of the form with two registers leaves it at 6
-    let other = build(A_SUM_BEHIND_A_MOVE, &with("rr", &[&row(r#""IADD.64 R,R""#)]), &SWITCH);
+    let row = |forms: &str| format!(r#""kind":"trial","producer":"MOV","consumer":"IADD","role":"r1","L":5,"consumer_forms":[{forms}]"#);
+    // the reader of the move is `IADD.64 R6, R4, R8` (two registers): a row restricted to the immediate form leaves it at 6
+    let other = build(A_SUM_BEHIND_A_MOVE, &with("ri", &[&row(r#""IADD.64 R,imm""#)]), &SWITCH);
     assert!(other.ok, "{}", other.log);
-    assert_eq!(other.stall("IADD.64 R6, R4, R8"), 6);
-    let own = build(A_SUM_BEHIND_A_MOVE, &with("ri", &[&row(r#""IADD.64 R,imm""#)]), &SWITCH);
+    assert_eq!(other.stall("MOV R4, R3"), 6);
+    let own = build(A_SUM_BEHIND_A_MOVE, &with("rr", &[&row(r#""IADD.64 R,R""#)]), &SWITCH);
     assert!(own.ok, "{}", own.log);
-    assert_eq!(own.stall("IADD.64 R6, R4, R8"), 4);
+    assert_eq!(own.stall("MOV R4, R3"), 5);
     // and a producer's form likewise: the move of a register is not the move of the zero register
     let zero = format!(r#"{MOV_R1},"producer_forms":["MOV RZ"]"#);
     let b = build(A_SUM_BEHIND_A_MOVE, &with("z", &[&zero]), &SWITCH);
@@ -186,16 +194,27 @@ fn a_requirement_outside_the_forms_of_a_row_keeps_todays_number() {
 
 #[test]
 fn the_unresolved_role_takes_the_largest_row_whose_forms_hold_the_word() {
+    // Unresolved `*` role via `ISETP P0 -> P2R R6, PR, RZ, 0x7f` (implicit `PR` read).
+    let plain_p2r = build(AN_UNRESOLVED_PRED_IN_FRONT_OF_P2R, &[], &[]);
+    assert_eq!(plain_p2r.stall("ISETP.NE.AND P0"), 6);
+    let p_hi = r#""kind":"trial","producer":"ISETP","consumer":"P2R","role":"p","L":5,"read_at":"a test text""#;
+    let p_lo = r#""kind":"trial","producer":"ISETP","consumer":"P2R","role":"r1","L":4,"read_at":"a test text""#;
+    // the rows p 5 and r1 4: the requirement `*` takes 5, the larger
+    let b = build(AN_UNRESOLVED_PRED_IN_FRONT_OF_P2R, &with("two", &[p_hi, p_lo]), &SWITCH);
+    assert!(b.ok, "{}", b.log);
+    assert_eq!(b.stall("ISETP.NE.AND P0"), 5);
+    // a row whose consumer_forms do not hold the word is no row of the pair for it
+    let other_form = format!(r#"{p_hi},"consumer_forms":["P2R PR,R,imm"]"#);
+    let b = build(AN_UNRESOLVED_PRED_IN_FRONT_OF_P2R, &with("other", &[&other_form, p_lo]), &SWITCH);
+    assert!(b.ok, "{}", b.log);
+    assert_eq!(b.stall("ISETP.NE.AND P0"), 4);
+
+    // Explicit `IADD.64` upper-half resolution (`A99`): `MOV R5` resolves `r1h` and `MOV R9` resolves `r2h`.
     let plain = build(THE_UPPER_HALF_IN_FRONT_OF_A_SUM, &[], &[]);
     assert_eq!(plain.stall("MOV R5, RZ"), 6);
-    let high = r#""kind":"trial","producer":"MOV","consumer":"IADD","role":"r1h","L":4"#;
-    // the rows r1 5 and r1h 4: the requirement `*` takes 5, the larger -- not the upper half's own 4
-    let b = build(THE_UPPER_HALF_IN_FRONT_OF_A_SUM, &with("two", &[MOV_R1, high]), &SWITCH);
-    assert!(b.ok, "{}", b.log);
-    assert_eq!(b.stall("MOV R5, RZ"), 5);
-    // a row whose forms do not hold the word is no row of the pair for it
-    let wide = format!(r#"{MOV_R1},"consumer_forms":["IADD.64 R,UR"]"#);
-    let b = build(THE_UPPER_HALF_IN_FRONT_OF_A_SUM, &with("ru", &[&wide, high]), &SWITCH);
+    let r1h = r#""kind":"trial","producer":"MOV","consumer":"IADD","role":"r1h","L":4,"read_at":"a test text""#;
+    let r2h = r#""kind":"trial","producer":"MOV","consumer":"IADD","role":"r2h","L":4,"read_at":"a test text""#;
+    let b = build(THE_UPPER_HALF_IN_FRONT_OF_A_SUM, &with("iadd64_hi", &[r1h, r2h]), &SWITCH);
     assert!(b.ok, "{}", b.log);
     assert_eq!(b.stall("MOV R5, RZ"), 4);
 }

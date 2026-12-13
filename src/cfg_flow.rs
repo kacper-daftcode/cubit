@@ -317,7 +317,46 @@ impl Cfg {
         stop_at: &[usize],
         early: Option<(usize, &[bool])>,
     ) -> (Vec<usize>, Vec<usize>) {
+        self.first_overwriters_ex(writes, i, opk, stop_at, early, false)
+    }
+
+    /// Extended variant of [`first_overwriters`]: when `skip_immutable` is true and `early` is
+    /// `Some`, checks whether any reachable instruction after `i` (before `stop_at` or cycling
+    /// back to `i`) writes any register in `opk` (e.g. stack pointer `R1` written only in the
+    /// prologue); if none does, returns `(vec![], vec![i])` instead of letting `rb_early`
+    /// fabricate phantom `:R` barriers and waits.
+    pub(crate) fn first_overwriters_ex(
+        &self,
+        writes: &[Vec<u16>],
+        i: usize,
+        opk: &[u16],
+        stop_at: &[usize],
+        early: Option<(usize, &[bool])>,
+        skip_immutable: bool,
+    ) -> (Vec<usize>, Vec<usize>) {
         let n = self.succ.len();
+        if skip_immutable && early.is_some() {
+            let mut seen = vec![false; n];
+            let mut stk: Vec<usize> = self.succ[i].clone();
+            let mut has_overwriter = false;
+            while let Some(j) = stk.pop() {
+                if j == i || seen[j] {
+                    continue;
+                }
+                seen[j] = true;
+                if writes[j].iter().any(|w| opk.contains(w)) {
+                    has_overwriter = true;
+                    break;
+                }
+                if stop_at.contains(&j) {
+                    continue;
+                }
+                stk.extend(self.succ[j].iter().copied());
+            }
+            if !has_overwriter {
+                return (Vec::new(), vec![i]);
+            }
+        }
         let mut waiters: Vec<usize> = Vec::new();
         let mut live_on = vec![false; n];
         live_on[i] = true;
@@ -355,6 +394,109 @@ impl Cfg {
         let on: Vec<usize> = if waiters.is_empty() { vec![i] } else { (0..n).filter(|&k| live_on[k]).collect() };
         (waiters, on)
     }
+
+    /// Variant of [`first_overwriters`] for `sm_10x` Mode A stores: when walking out of the
+    /// store's loop/region, drain once at an unguarded waitable pre-header `j != i` before
+    /// stepping into a foreign inner loop `[ltop[s]..=lback[s]]` that either overwrites `opk`
+    /// or would trigger `rb_early` inside that loop (preventing outer/consumer store `:R` edges
+    /// from spraying spurious `B0` waits inside an inner producer K-loop). Triggers only when `s`
+    /// is an actual inner-loop header (`s == ltop[s]`) and `j` is not a `BRA.DIV` cold exit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn first_overwriters_with_loop_stop(
+        &self,
+        writes: &[Vec<u16>],
+        i: usize,
+        opk: &[u16],
+        stop_at: &[usize],
+        early: Option<(usize, &[bool])>,
+        ltop: &[usize],
+        lback: &[usize],
+        guarded: &[bool],
+        hand_sched: &[bool],
+        can_wait: &[bool],
+        is_bra_div: &[bool],
+    ) -> (Vec<usize>, Vec<usize>) {
+        let n = self.succ.len();
+        if early.is_some() {
+            let mut seen = vec![false; n];
+            let mut stk: Vec<usize> = self.succ[i].clone();
+            let mut has_overwriter = false;
+            while let Some(j) = stk.pop() {
+                if j == i || seen[j] {
+                    continue;
+                }
+                seen[j] = true;
+                if writes[j].iter().any(|w| opk.contains(w)) {
+                    has_overwriter = true;
+                    break;
+                }
+                if stop_at.contains(&j) {
+                    continue;
+                }
+                stk.extend(self.succ[j].iter().copied());
+            }
+            if !has_overwriter {
+                return (Vec::new(), vec![i]);
+            }
+        }
+        let mut waiters: Vec<usize> = Vec::new();
+        let mut live_on = vec![false; n];
+        live_on[i] = true;
+        let mut depth = vec![usize::MAX; n];
+        let mut work: std::collections::VecDeque<(usize, usize)> = self.succ[i].iter().map(|&s| (s, 1usize)).collect();
+        while let Some((j, d)) = work.pop_front() {
+            if j == i || depth[j] <= d {
+                continue;
+            }
+            depth[j] = d;
+            live_on[j] = true;
+            if writes[j].iter().any(|w| opk.contains(w)) {
+                if !waiters.contains(&j) {
+                    waiters.push(j);
+                }
+                continue;
+            }
+            if stop_at.contains(&j) {
+                continue;
+            }
+            if let Some((dist, cw)) = early {
+                if d >= dist && cw[j] {
+                    if !waiters.contains(&j) {
+                        waiters.push(j);
+                    }
+                    continue;
+                }
+            }
+            if !guarded[j] && can_wait[j] && !hand_sched[j] && !is_bra_div[j] {
+                let enters_foreign_loop = self.succ[j].iter().any(|&s| {
+                    let lt = ltop[s];
+                    if lt == usize::MAX || lt == ltop[j] || s != lt {
+                        return false;
+                    }
+                    let lb = lback[s];
+                    if i >= lt && i <= lb {
+                        return false;
+                    }
+                    let writes_in_loop = (lt..=lb.min(n - 1))
+                        .any(|m| writes[m].iter().any(|w| opk.contains(w)));
+                    let early_in_loop = early.is_some_and(|(dist, _)| d + (lb.saturating_sub(lt)) >= dist);
+                    writes_in_loop || early_in_loop
+                });
+                if enters_foreign_loop {
+                    if !waiters.contains(&j) {
+                        waiters.push(j);
+                    }
+                    continue;
+                }
+            }
+            for &s in &self.succ[j] {
+                work.push_back((s, d + 1));
+            }
+        }
+        waiters.sort_unstable();
+        let on: Vec<usize> = if waiters.is_empty() { vec![i] } else { (0..n).filter(|&k| live_on[k]).collect() };
+        (waiters, on)
+    }
 }
 
 /// An index set as the runs the colouring iterates (`(first, last)` inclusive).
@@ -367,6 +509,270 @@ pub fn runs(on: &[usize]) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// One maximal straight-line basic block over `0..Cfg::tail`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicBlock {
+    pub id: usize,
+    /// Inclusive first instruction index in the block.
+    pub start: usize,
+    /// Exclusive end instruction index (`start..end`).
+    pub end: usize,
+    /// Successor basic-block IDs (sorted, deduplicated).
+    pub succ: Vec<usize>,
+    /// Predecessor basic-block IDs (sorted, deduplicated).
+    pub pred: Vec<usize>,
+}
+
+/// One natural loop identified by a dominating header and its backedge(s) inside `0..Cfg::tail`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaturalLoop {
+    /// Header instruction index (start of the header basic block).
+    pub header: usize,
+    /// Backedges `(latch_insn, header)` whose source is dominated by `header`.
+    pub backedges: Vec<(usize, usize)>,
+    /// Sorted instruction indices belonging to the loop body (header included).
+    pub body_insns: Vec<usize>,
+    /// Minimum instruction index in `body_insns`.
+    pub start: usize,
+    /// Exclusive upper bound (`max(body_insns) + 1`).
+    pub end: usize,
+    /// 1-based nesting depth (`1` for outermost loops, `2` for directly nested loops, ...).
+    pub depth: usize,
+}
+
+/// Basic-block decomposition and natural-loop tree computed from a [`Cfg`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfgAnalysis {
+    pub blocks: Vec<BasicBlock>,
+    pub loops: Vec<NaturalLoop>,
+}
+
+impl Cfg {
+    /// Partition `0..self.tail` into maximal basic blocks and compute natural loops
+    /// via dominator / backedge analysis (Cooper, Harvey, Kennedy) over `self.succ`/`self.pred`.
+    pub fn analyze(&self) -> CfgAnalysis {
+        let tail = self.tail.min(self.succ.len());
+        if tail == 0 {
+            return CfgAnalysis {
+                blocks: Vec::new(),
+                loops: Vec::new(),
+            };
+        }
+
+        // 1. Identify basic-block leaders inside 0..tail.
+        let mut is_leader = vec![false; tail];
+        is_leader[0] = true;
+        for &t in &self.indirect_targets {
+            if t < tail {
+                is_leader[t] = true;
+            }
+        }
+        for i in 0..tail {
+            let mut has_fallthrough = false;
+            let mut has_non_fallthrough = false;
+            for &s in &self.succ[i] {
+                if s == i + 1 && s < tail {
+                    has_fallthrough = true;
+                } else {
+                    has_non_fallthrough = true;
+                    if s < tail {
+                        is_leader[s] = true;
+                    }
+                }
+            }
+            if (!has_fallthrough || has_non_fallthrough) && i + 1 < tail {
+                is_leader[i + 1] = true;
+            }
+        }
+
+        let leaders: Vec<usize> = (0..tail).filter(|&i| is_leader[i]).collect();
+        let nb = leaders.len();
+        let mut insn_to_block = vec![0usize; tail];
+        let mut blocks: Vec<BasicBlock> = Vec::with_capacity(nb);
+        for (bid, &start) in leaders.iter().enumerate() {
+            let end = if bid + 1 < nb { leaders[bid + 1] } else { tail };
+            for slot in &mut insn_to_block[start..end] {
+                *slot = bid;
+            }
+            blocks.push(BasicBlock {
+                id: bid,
+                start,
+                end,
+                succ: Vec::new(),
+                pred: Vec::new(),
+            });
+        }
+
+        for bid in 0..nb {
+            let last = blocks[bid].end - 1;
+            let mut s: Vec<usize> = self.succ[last]
+                .iter()
+                .copied()
+                .filter(|&t| t < tail)
+                .map(|t| insn_to_block[t])
+                .collect();
+            s.sort_unstable();
+            s.dedup();
+            blocks[bid].succ = s;
+        }
+        for bid in 0..nb {
+            let succs = blocks[bid].succ.clone();
+            for s in succs {
+                blocks[s].pred.push(bid);
+            }
+        }
+        for b in &mut blocks {
+            b.pred.sort_unstable();
+            b.pred.dedup();
+        }
+
+        // 2. Reverse postorder from entry block 0 for dominator analysis.
+        let mut seen = vec![false; nb];
+        let mut rpo: Vec<usize> = Vec::with_capacity(nb);
+        let mut dfs: Vec<(usize, usize)> = vec![(0, 0)];
+        seen[0] = true;
+        while let Some(&(v, k)) = dfs.last() {
+            if k < blocks[v].succ.len() {
+                dfs.last_mut().unwrap().1 += 1;
+                let w = blocks[v].succ[k];
+                if !seen[w] {
+                    seen[w] = true;
+                    dfs.push((w, 0));
+                }
+            } else {
+                rpo.push(v);
+                dfs.pop();
+            }
+        }
+        rpo.reverse();
+        let mut rpo_num = vec![usize::MAX; nb];
+        for (idx, &b) in rpo.iter().enumerate() {
+            rpo_num[b] = idx;
+        }
+
+        // 3. Immediate dominators (Cooper, Harvey, Kennedy).
+        let mut idom = vec![usize::MAX; nb];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &v in rpo.iter().skip(1) {
+                let mut new_idom = usize::MAX;
+                for &p in &blocks[v].pred {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    if new_idom == usize::MAX {
+                        new_idom = p;
+                        continue;
+                    }
+                    let (mut a, mut b) = (new_idom, p);
+                    while a != b {
+                        while rpo_num[a] > rpo_num[b] {
+                            a = idom[a];
+                        }
+                        while rpo_num[b] > rpo_num[a] {
+                            b = idom[b];
+                        }
+                    }
+                    new_idom = a;
+                }
+                if new_idom != usize::MAX && idom[v] != new_idom {
+                    idom[v] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+
+        let dominates = |h: usize, mut n_blk: usize| -> bool {
+            loop {
+                if n_blk == h {
+                    return true;
+                }
+                let next = idom[n_blk];
+                if next == usize::MAX || next == n_blk {
+                    return false;
+                }
+                n_blk = next;
+            }
+        };
+
+        // 4. Natural loops grouped by header block.
+        use std::collections::{BTreeMap, BTreeSet};
+        type HeaderLoopEntry = (Vec<(usize, usize)>, BTreeSet<usize>);
+        let mut by_header: BTreeMap<usize, HeaderLoopEntry> = BTreeMap::new();
+        for latch in (0..nb).filter(|&b| seen[b]) {
+            let latch_insn = blocks[latch].end - 1;
+            for &hdr in &blocks[latch].succ {
+                if !dominates(hdr, latch) {
+                    continue;
+                }
+                let hdr_insn = blocks[hdr].start;
+                let entry = by_header.entry(hdr).or_insert_with(|| {
+                    let mut set = BTreeSet::new();
+                    set.insert(hdr);
+                    (Vec::new(), set)
+                });
+                entry.0.push((latch_insn, hdr_insn));
+                if entry.1.insert(latch) {
+                    let mut work = vec![latch];
+                    while let Some(cur) = work.pop() {
+                        for &p in &blocks[cur].pred {
+                            if seen[p] && entry.1.insert(p) {
+                                work.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Convert to NaturalLoop records and compute nesting depths.
+        let mut raw_loops: Vec<(BTreeSet<usize>, NaturalLoop)> = Vec::with_capacity(by_header.len());
+        for (hdr_blk, (mut backedges, body_blks)) in by_header {
+            backedges.sort_unstable();
+            backedges.dedup();
+            let mut body_insns: Vec<usize> = Vec::new();
+            for &b in &body_blks {
+                body_insns.extend(blocks[b].start..blocks[b].end);
+            }
+            body_insns.sort_unstable();
+            let header = blocks[hdr_blk].start;
+            let start = body_insns.first().copied().unwrap_or(header);
+            let end = body_insns.last().map_or(header + 1, |&x| x + 1);
+            raw_loops.push((
+                body_blks,
+                NaturalLoop {
+                    header,
+                    backedges,
+                    body_insns,
+                    start,
+                    end,
+                    depth: 1,
+                },
+            ));
+        }
+
+        for i in 0..raw_loops.len() {
+            let mut depth = 1usize;
+            for j in 0..raw_loops.len() {
+                if i != j
+                    && raw_loops[i].0.len() < raw_loops[j].0.len()
+                    && raw_loops[i].0.is_subset(&raw_loops[j].0)
+                {
+                    depth += 1;
+                }
+            }
+            raw_loops[i].1.depth = depth;
+        }
+
+        let mut loops: Vec<NaturalLoop> = raw_loops.into_iter().map(|(_, l)| l).collect();
+        loops.sort_by_key(|l| (l.header, l.start));
+
+        CfgAnalysis { blocks, loops }
+    }
 }
 
 #[cfg(test)]
@@ -442,5 +848,51 @@ mod tests {
         let guarded_all = vec![true; k.len()];
         let (w, _) = c.first_consumers(&reads, &writes, &guarded_all, &[0], &[4], false, &[2]);
         assert_eq!(w, vec![2]);
+    }
+
+    #[test]
+    fn analyze_blocks_and_nested_loops() {
+        let k = kernel(
+            "    MOV R0, 0x0 ;
+L_outer:
+    MOV R1, 0x0 ;
+L_inner:
+    IADD3 R1, PT, PT, R1, 0x1, RZ ;
+    ISETP.LT.U32.AND P0, PT, R1, 0x4, PT ;
+    @P0 BRA L_inner ;
+    IADD3 R0, PT, PT, R0, 0x1, RZ ;
+    ISETP.LT.U32.AND P1, PT, R0, 0x8, PT ;
+    @P1 BRA L_outer ;
+    EXIT ;
+L_dead:
+    BRA L_dead ;
+    NOP ;
+",
+        );
+        let c = Cfg::build(&k);
+        assert_eq!(c.tail, 9);
+        let a = c.analyze();
+        // Blocks: [0,1), [1,2), [2,5), [5,8), [8,9)
+        assert_eq!(a.blocks.len(), 5);
+        assert_eq!(a.blocks[0].start, 0);
+        assert_eq!(a.blocks[0].end, 1);
+        assert_eq!(a.blocks[4].start, 8);
+        assert_eq!(a.blocks[4].end, 9);
+        for w in a.blocks.windows(2) {
+            assert_eq!(w[0].end, w[1].start);
+        }
+        assert_eq!(a.loops.len(), 2);
+        // Outer loop: header 1, backedge (7, 1), body 1..8, depth 1
+        assert_eq!(a.loops[0].header, 1);
+        assert_eq!(a.loops[0].backedges, vec![(7, 1)]);
+        assert_eq!(a.loops[0].body_insns, (1..8).collect::<Vec<_>>());
+        assert_eq!((a.loops[0].start, a.loops[0].end), (1, 8));
+        assert_eq!(a.loops[0].depth, 1);
+        // Inner loop: header 2, backedge (4, 2), body 2..5, depth 2
+        assert_eq!(a.loops[1].header, 2);
+        assert_eq!(a.loops[1].backedges, vec![(4, 2)]);
+        assert_eq!(a.loops[1].body_insns, vec![2, 3, 4]);
+        assert_eq!((a.loops[1].start, a.loops[1].end), (2, 5));
+        assert_eq!(a.loops[1].depth, 2);
     }
 }

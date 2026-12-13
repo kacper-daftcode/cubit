@@ -246,7 +246,7 @@ fn t289_1_structure_census_tags() {
         // FLIP-ride (BUG-469, canonical bd48e63): +6 sm121a keys (widthless ARURI) = 11405 / 19233 / 10267 (loader 121a = 19231).
         // RIDE474 (F2-iter285 BUG-474, canonical PENDING-474): +3454 keys (twins _ARURI U32 b75=0; loader-visible 22688-2) = 16003 / 23821 / 14865 (loader 121a = 23821). [was: 14859/22686/13721 RIDE474-pre] RIDE475 iter288 +1146/-2 (dARI modsub lattice b76=1 + rekanon 462-mgs ENL2); raw 14865/14865/16003/23823
         let want = if arch == "sm120" {
-            15908 // 2026-12-04: +UIMNMX_II, +WARPSYNC_P_R_II, +WARPSYNC_P_II, +UMEMSETS, +UTMAPF x2, +LDCU.256
+            15932 // 2026-12-07: +24 OMMA.SF E0M3 4X // 2026-12-04: +UIMNMX_II, +WARPSYNC_P_R_II, +WARPSYNC_P_II, +UMEMSETS, +UTMAPF x2, +LDCU.256
         } else if arch == "sm121a" {
             23854 // 2026-12-04: +UIMNMX_II, +UMEMSETS, +UTMAPF x2, +LDCU.256 (net +5)
         } else {

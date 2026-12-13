@@ -153,15 +153,22 @@ fn t450_4_mints_x4() {
     }
 }
 
-/// t450_5: refuse grid -- raw encode of the guard cells on sm103a refuses
-/// with the BUG-060 citation (keeper parity; REFUSE450 x2).
+/// t450_5: 64-bit desc[UR][R28.64] pairs now encode cleanly on sm103a (BUG-060
+/// is scoped strictly to 32-bit `.U32` address forms), while the `.U32` twins
+/// keep refusing even bases with the BUG-060 citation.
 #[test]
 fn t450_5_refuse_grid() {
     let _test_env_guard = ERRATA_LOCK.lock().unwrap();
     let t = tab("sm103a");
     for (text, leg) in REFUSE450 {
         assert_eq!(*leg, "sm103a");
-        let e = enc(&t, text).expect_err("[sm103a] guard must refuse even desc-base");
+        enc(&t, text).unwrap_or_else(|e| panic!("[sm103a] 64-bit desc even pair must encode: {text}: {e}"));
+    }
+    for u32_text in [
+        "@P1 LDG.E.EFL2.256 R44, R48, [R28.U32+UR38]",
+        "@P1 LDG.E.EFL2.256 R44, R48, [R28.U32+UR38], !PT",
+    ] {
+        let e = enc(&t, u32_text).expect_err("[sm103a] BUG-060 must refuse 32-bit .U32 even base");
         assert!(e.to_string().contains("BUG-060"), "guard msg: {e}");
     }
 }
@@ -183,7 +190,7 @@ fn t450_6_census() {
 #[test]
 fn t450_7_canonical_pin() {
     // Current byte-pinned cut; historical fixture provenance remains unchanged.
-    const CURRENT_VENDORED_CANON: &str = "224a67ae02b7ae6f33934018b070a17449fa99cb" /* 2026-11-06 T-11 (was c258f8a, T-10) */ /* 2026-11-06 T-10 (was b75cc20, T-9) */;
+    const CURRENT_VENDORED_CANON: &str = "a7cd0d3b4339066aab1e37e87b6a939587a285fa" /* 2026-11-06 T-11 (was c258f8a, T-10) */ /* 2026-11-06 T-10 (was b75cc20, T-9) */;
     assert_eq!(CANON450, "9c0e4ce", "historical fixture revision drift");
 
     let _test_env_guard = ERRATA_LOCK.lock().unwrap();

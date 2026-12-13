@@ -65,35 +65,14 @@ fn reencode(table: &IsaTable, word: u128, text: &str) -> u128 {
     cubit::encoder::encode_instruction(&parsed, table).unwrap_or_else(|e| panic!("{source}: {e}"))
 }
 
-/// BUG-060 (silicon, B300 krun probes 7/7): on sm_103a an `EFL2.256` load with an EVEN base register traps
-/// CUDA_ERROR_ILLEGAL_INSTRUCTION, so the encoder refuses to mint such a word there (decode and print stay vendor-true);
-/// the sweep's canonical base R2 is even. The law is silicon's, not the table's: the refusal is the measured behaviour.
-fn bug060_refuses(i: usize, word: u128, text: &str) -> bool {
-    TABLES[i].1 == "SM103" && text.contains(".EFL2.") && text.contains(".256") && (word >> 24) & 0xff != 255 && (word >> 24) & 1 == 0
-}
-
-fn reencode_or_bug060(i: usize, table: &IsaTable, word: u128, text: &str) -> Option<u128> {
-    if !bug060_refuses(i, word, text) {
-        return Some(reencode(table, word, text));
-    }
-    let control = cubit::scheduling::format_control_code(&cubit::scheduling::decode_sched_upper32((word >> 96) as u32));
-    let parsed = cubit::parse_cuasm_line(&format!("[{control}] {text} ;"), 0).unwrap();
-    match cubit::encoder::encode_instruction(&parsed, table) {
-        Err(e) => assert!(e.to_string().contains("BUG-060"), "{text}: {e}"),
-        Ok(w) => panic!("{text}: an even-base EFL2.256 load assembled on sm_103a ({w:032x}) -- BUG-060 must refuse it"),
-    }
-    None
-}
-
 fn check(i: usize, word: u128, vendor: &str) -> (String, String) {
     let (table, index) = table_and_index(i);
     let decoded = index.decode(word, 0, table).unwrap_or_else(|e| panic!("{}: {word:032x}: {e}", TABLES[i].0));
     assert!(is_family_key(&decoded.key), "{word:032x}: {}", decoded.key);
     assert_eq!(cubit::printer::to_sass_lossless(&decoded), vendor, "{word:032x}");
     assert_eq!(cubit::printer::to_sass(&decoded), vendor, "{word:032x} (display print)");
-    if let Some(w) = reencode_or_bug060(i, table, word, vendor) {
-        assert_eq!(w, word, "{vendor}");
-    }
+    // 64-bit `[Rn.64+URm]` EFL2.256 even bases assemble cleanly on sm_103a too (BUG-060 is scoped to `.U32`).
+    assert_eq!(reencode(table, word, vendor), word, "{vendor}");
     (decoded.key.clone(), decoded.mod_group.clone())
 }
 

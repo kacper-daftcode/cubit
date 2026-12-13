@@ -1,0 +1,565 @@
+{
+ "anti_pairing": [],
+ "arch": "sm_120",
+ "ceilings_smsp_ipc": {
+  "fp32": 0.5,
+  "hfma2": 0.5,
+  "imad_lop3_overlap": 0.66,
+  "int32": 0.5,
+  "note": "SM120 Blackwell consumer/workstation SMSP issue ceilings (1 issue slot/cycle per SMSP across FMA, INT, XU, TC, LSU, and UDP pipes)"
+ },
+ "credits": {
+  "ATOM": 2,
+  "ATOMG": 2,
+  "ATOMS": 2,
+  "BMSK": 1,
+  "BREV": 1,
+  "CREDUX": 2,
+  "CS2R": 1,
+  "CS2UR": 1,
+  "DADD": 2,
+  "DFMA": 2,
+  "DMMA": 16,
+  "DMUL": 2,
+  "DSETP": 2,
+  "ELECT": 1,
+  "F2F": 2,
+  "F2FP": 1,
+  "F2I": 2,
+  "F2IP": 1,
+  "FADD": 1,
+  "FADD2": 1,
+  "FFMA": 1,
+  "FFMA2": 1,
+  "FLO": 2,
+  "FMNMX": 1,
+  "FMNMX3": 1,
+  "FMUL": 1,
+  "FMUL2": 1,
+  "FRND": 1,
+  "FSEL": 1,
+  "FSETP": 1,
+  "HADD2": 1,
+  "HFMA2": 1,
+  "HMMA": 16,
+  "HMUL2": 1,
+  "HSET2": 1,
+  "HSETP2": 1,
+  "I2F": 2,
+  "I2FP": 1,
+  "IABS": 1,
+  "IADD": 1,
+  "IADD.64": 2,
+  "IADD3": 1,
+  "IADD3.X": 1,
+  "IDP": 1,
+  "IMAD": 1,
+  "IMAD.HI": 1,
+  "IMAD.WIDE": 2,
+  "IMAD.X": 1,
+  "IMMA": 16,
+  "IMNMX": 1,
+  "ISETP": 1,
+  "LD": 2,
+  "LDC": 2,
+  "LDCU": 2,
+  "LDG": 2,
+  "LDGSTS": 2,
+  "LDL": 1,
+  "LDS": 1,
+  "LDSM": 2,
+  "LEA": 1,
+  "LOP3": 1,
+  "MATCH": 2,
+  "MOV": 1,
+  "MOV.64": 2,
+  "MUFU": 2,
+  "OMMA": 16,
+  "P2R": 1,
+  "PLOP3": 1,
+  "POPC": 2,
+  "PRMT": 1,
+  "QMMA": 16,
+  "R2P": 1,
+  "R2UR": 1,
+  "RED": 2,
+  "REDG": 2,
+  "REDUX": 2,
+  "S2R": 2,
+  "S2UR": 2,
+  "SEL": 1,
+  "SGXT": 1,
+  "SHF": 1,
+  "SHFL": 2,
+  "ST": 2,
+  "STG": 2,
+  "STL": 1,
+  "STS": 1,
+  "STSM": 2,
+  "UBREV": 1,
+  "UF2FP": 1,
+  "UFADD": 1,
+  "UFFMA": 1,
+  "UFLO": 1,
+  "UFMUL": 1,
+  "UFSEL": 1,
+  "UFSETP": 1,
+  "UIADD3": 1,
+  "UIADD3.64": 2,
+  "UIMAD": 1,
+  "UIMAD.WIDE": 2,
+  "UIMNMX": 1,
+  "UISETP": 1,
+  "ULEA": 1,
+  "ULOP3": 1,
+  "UMOV": 1,
+  "UPLOP3": 1,
+  "UPOPC": 1,
+  "UPRMT": 1,
+  "USEL": 1,
+  "USHF": 1,
+  "UVIMNMX": 1,
+  "VIADD": 1,
+  "VIADDMNMX": 1,
+  "VIMNMX": 1,
+  "VIMNMX3": 1,
+  "VOTE": 1,
+  "VOTEU": 1
+ },
+ "credits_default": 1,
+ "dep_latency_cy": [
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "FFMA",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "FADD",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "FMUL",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "HFMA2",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "HMUL2",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "HADD2",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "IADD3",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "IADD3.X",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 5.0,
+   "consumer_kind": "data",
+   "producer_class": "IMAD",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 5.0,
+   "consumer_kind": "data",
+   "producer_class": "IMAD.WIDE",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "LEA",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "LOP3",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "SHF",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "PRMT",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 5.0,
+   "consumer_kind": "data",
+   "producer_class": "MOV",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 5.0,
+   "consumer_kind": "data",
+   "producer_class": "SEL",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "F2FP.PACK",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 5.0,
+   "consumer_kind": "data",
+   "producer_class": "F2FP.UNPACK",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 13.0,
+   "consumer_kind": "guard",
+   "producer_class": "ISETP",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 13.0,
+   "consumer_kind": "guard",
+   "producer_class": "FSETP",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 13.0,
+   "consumer_kind": "guard",
+   "producer_class": "LOP3",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 11.0,
+   "consumer_kind": "guard",
+   "producer_class": "UISETP",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 2.0,
+   "consumer_kind": "uniform",
+   "producer_class": "UMOV",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "uniform",
+   "producer_class": "UIADD3",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "uniform",
+   "producer_class": "ULEA",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "uniform",
+   "producer_class": "UIMAD",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "uniform",
+   "producer_class": "ULOP3",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 6.0,
+   "consumer_kind": "xread",
+   "producer_class": "ULEA",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 6.0,
+   "consumer_kind": "xread",
+   "producer_class": "UIADD3",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 2.0,
+   "consumer_kind": "xread",
+   "producer_class": "UMOV",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 28.0,
+   "consumer_kind": "data",
+   "producer_class": "QMMA",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 28.0,
+   "consumer_kind": "data",
+   "producer_class": "HMMA",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": null,
+   "consumer_kind": "data",
+   "producer_class": "LDG",
+   "scoreboard_only": true
+  },
+  {
+   "L_cy": null,
+   "consumer_kind": "data",
+   "producer_class": "LDS",
+   "scoreboard_only": true
+  },
+  {
+   "L_cy": null,
+   "consumer_kind": "data",
+   "producer_class": "LDSM",
+   "scoreboard_only": true
+  },
+  {
+   "L_cy": null,
+   "consumer_kind": "data",
+   "producer_class": "LDC",
+   "scoreboard_only": true
+  },
+  {
+   "L_cy": null,
+   "consumer_kind": "data",
+   "producer_class": "MUFU",
+   "scoreboard_only": true
+  },
+  {
+   "L_cy": null,
+   "consumer_kind": "data",
+   "producer_class": "SHFL",
+   "scoreboard_only": true
+  }
+ ],
+ "dep_latency_default_cy": {
+  "note": "SM120 default ALU data latency floor from tables/dep_latency_sm120.json",
+  "value": 6.0
+ },
+ "dep_link_latency_slots": 4,
+ "model": {
+  "assumptions": [
+   "Tier-2 intra-block list scheduling operates strictly within basic blocks bounded by labels, control flow, and sync barriers",
+   "Scoreboard barrier-producing ops are unpinned during Tier-2 reordering because barrier allocation and dep_stall legalisation re-derive fresh legal control words immediately after",
+   "Memory aliasing is partitioned across disjoint Global, Shared, Local, and read-only Const spaces; same-space stores fence same-space ops",
+   "Live register pressure is capped at or below the original basic-block peak (0 spills invariant)"
+  ],
+  "kind": "sm120 Tier-2 intra-block latency, resource, and register-pressure-capped list scheduler"
+ },
+ "pipes": {
+  "FMA": [
+   "FFMA",
+   "FADD",
+   "FMUL",
+   "FMNMX",
+   "FMNMX3",
+   "FSEL",
+   "FSETP",
+   "HFMA2",
+   "HADD2",
+   "HMUL2",
+   "HSET2",
+   "HSETP2",
+   "FFMA2",
+   "FADD2",
+   "FMUL2",
+   "F2FP",
+   "I2FP",
+   "F2IP",
+   "FRND",
+   "DFMA",
+   "DADD",
+   "DMUL",
+   "DSETP"
+  ],
+  "INT": [
+   "IADD3",
+   "IADD",
+   "IMAD",
+   "LEA",
+   "LOP3",
+   "MOV",
+   "PRMT",
+   "SEL",
+   "SHF",
+   "ISETP",
+   "IMNMX",
+   "IABS",
+   "VIADD",
+   "VIMNMX",
+   "VIADDMNMX",
+   "VIMNMX3",
+   "PLOP3",
+   "SGXT",
+   "BMSK",
+   "BREV",
+   "IDP",
+   "VOTE",
+   "VOTEU",
+   "R2UR"
+  ],
+  "LSU": [
+   "LDG",
+   "LD",
+   "LDS",
+   "LDSM",
+   "LDL",
+   "LDC",
+   "STG",
+   "ST",
+   "STS",
+   "STSM",
+   "STL",
+   "LDGSTS",
+   "ATOM",
+   "ATOMG",
+   "ATOMS",
+   "RED",
+   "REDG"
+  ],
+  "TC": [
+   "QMMA",
+   "HMMA",
+   "IMMA",
+   "DMMA",
+   "OMMA"
+  ],
+  "UDP": [
+   "UIADD3",
+   "UIMAD",
+   "ULEA",
+   "ULOP3",
+   "UMOV",
+   "USHF",
+   "USEL",
+   "UISETP",
+   "UPLOP3",
+   "UVIMNMX",
+   "UIMNMX",
+   "UPRMT",
+   "UFLO",
+   "UPOPC",
+   "UBREV",
+   "UFFMA",
+   "UFADD",
+   "UFMUL",
+   "UF2FP",
+   "UFSETP",
+   "UFSEL",
+   "S2UR",
+   "CS2UR"
+  ],
+  "XU": [
+   "MUFU",
+   "SHFL",
+   "REDUX",
+   "CREDUX",
+   "I2F",
+   "F2I",
+   "F2F",
+   "FLO",
+   "POPC",
+   "MATCH",
+   "S2R"
+  ]
+ },
+ "provenance": {
+  "convention": "SM120 SMSP pipe credits, resource spacings, and variable-latency hiding targets aligned with tables/dep_latency_sm120.json",
+  "derived": "2026-12-08 SM120 Blackwell SMSP resource and latency cost model for opt-in Tier-2 intra-block list scheduling"
+ },
+ "quantum_cy": 4.0,
+ "resources": {
+  "ldc": {
+   "members": [
+    "LDC"
+   ],
+   "spacing": 8
+  },
+  "mem": {
+   "members": [
+    "LDS",
+    "LDSM",
+    "STS",
+    "STSM",
+    "LDG",
+    "STG",
+    "LDL",
+    "STL",
+    "LD",
+    "ST",
+    "LDGSTS",
+    "SHFL",
+    "ATOM",
+    "ATOMG",
+    "ATOMS",
+    "RED",
+    "REDG"
+   ],
+   "spacing": 4
+  },
+  "mma": {
+   "members": [
+    "HMMA",
+    "QMMA",
+    "IMMA",
+    "DMMA",
+    "OMMA"
+   ],
+   "spacing": 16
+  },
+  "mul": {
+   "members": [
+    "IMAD",
+    "IMAD.WIDE",
+    "IMAD.HI"
+   ],
+   "spacing": 2,
+   "spacing_wide": 4
+  }
+ },
+ "schema": 2,
+ "var_latency_hide_cy": {
+  "F2F": 16.0,
+  "F2I": 16.0,
+  "FLO": 14.0,
+  "I2F": 16.0,
+  "LD": 300.0,
+  "LDC": 20.0,
+  "LDG": 300.0,
+  "LDGSTS": 150.0,
+  "LDL": 24.0,
+  "LDS": 48.0,
+  "LDSM": 48.0,
+  "MUFU": 16.0,
+  "POPC": 14.0,
+  "REDUX": 16.0,
+  "S2R": 14.0,
+  "S2UR": 14.0,
+  "SHFL": 16.0
+ }
+}

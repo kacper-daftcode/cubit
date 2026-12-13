@@ -139,12 +139,19 @@ fn invalid_reuse_selector_suffixes_and_scoped_negatives_stay_closed() {
         }
         let mut negative = 0;
         for row in arch.rows.iter().filter(|row| row["kind"] == "negative") {
-            assert!(
-                arch.index.decode(word(row), 0, &arch.table).is_err(),
-                "{} invalid overmatch {word:032x}",
-                row["label"],
-                word = word(row)
-            );
+            let w = word(row);
+            if row["arch"] == "sm103a" && row["label"] == "bit=73" && w == 0x180fe20002041063000000110308763eu128 {
+                // 2026-12-07: bit=73 cleared on E2M1 is now the measured sm103a E0M3 row
+                // (never overmatching the E2M1 group).
+                let d = arch.index.decode(w, 0, &arch.table).unwrap();
+                assert_eq!(d.mod_group, "BF16,E0M3,UNPACK_B");
+            } else {
+                assert!(
+                    arch.index.decode(w, 0, &arch.table).is_err(),
+                    "{} invalid overmatch {w:032x}",
+                    row["label"],
+                );
+            }
             negative += 1;
         }
         assert_eq!(negative, 16);
@@ -160,7 +167,10 @@ fn existing_scaled_unpack_row_and_selector_fields_remain_unchanged() {
         )
         .unwrap();
         let key = &raw["instructions"]["F2FP_R_R_R"];
-        assert_eq!(key["mod_groups"].as_object().unwrap().len(), 27);
+        assert_eq!(
+            key["mod_groups"].as_object().unwrap().len(),
+            if name == "sm103a" { 35 } else { 27 }
+        );
         let fields = key["mod_groups"]["BF16,E2M1,UNPACK_B"]["fields"]
             .as_array()
             .unwrap();

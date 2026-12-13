@@ -231,7 +231,7 @@ fn pending(paths: &[Vec<usize>], fields: &[(u8, u8, u8)], s: usize) -> Vec<u8> {
 /// its waiters.
 pub(crate) fn moves(paths: &[Vec<usize>], words: &[Word], uses: &[UseView], lowest: u8) -> Vec<Move> {
     let n = words.len();
-    let dump = std::env::var("CUBIT_DUMP_USES").is_ok();
+    let dump = crate::sched_config::env_var("CUBIT_DUMP_USES").is_some();
     let mut fields: Vec<(u8, u8, u8)> = words.iter().map(|w| (w.waits, w.rb, w.wb)).collect();
     // does word `x` read or rewrite a register word `s` writes
     let touches = |x: usize, s: usize| words[s].writes.iter().any(|k| words[x].reads.contains(k) || words[x].writes.contains(k));

@@ -188,22 +188,30 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             true
         }
         "VOTE" => {
-            // VOTE.ANY/ALL/EQ Pd, Ps(, ...): first predicate operand is the
-            // warp-aggregate DEF, remaining predicate operands are
-            // vote-source USEs (negation does not change the read; PT drops
-            // out via pred_num_at). BUG-072 / sm120 REQ-063 (i139/i140):
-            // hopb divstep loop-exit `VOTE.ALL P1, !P0` previously stood
-            // outside every family -> known=false -> sched fail-closed.
-            if p.first() == Some(&0) {
-                def_at(&mut x, 0);
+            // VOTE.ANY/ALL/EQ Pd, Ps(, ...) (or Rd, Pd, Ps in Strict mode):
+            // first predicate destination is the warp-aggregate DEF, remaining
+            // predicate operands are vote-source USEs (negation does not change
+            // the read; PT drops out via pred_num_at).
+            let dst_slot = if p.first() == Some(&0) {
+                Some(0)
+            } else if mode == XferMode::Strict
+                && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
+                && p.first() == Some(&1)
+            {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(ds) = dst_slot {
+                def_at(&mut x, ds);
             }
-            for &idx in p.iter().skip(if p.first() == Some(&0) { 1 } else { 0 }) {
+            for &idx in p.iter().skip(if dst_slot.is_some() { 1 } else { 0 }) {
                 use_at(&mut x, idx);
             }
             true
         }
         "VOTEU" => {
-            // VOTEU.{ANY,ALL,EQ} UPd, Ps (or URd, UP_in, Ps): in Strict mode, vector
+            // VOTEU.{ANY,ALL,EQ} UPd, Ps (or URd, UPd, Ps): in Strict mode, vector
             // predicate operands (Ps) are ALWAYS vote-source USEs, never DEFs; Compat
             // preserves legacy predcheck.py behavior.
             for &idx in p {
@@ -341,7 +349,7 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             }
             true
         }
-        "UISETP" => {
+        "UISETP" | "UFSETP" => {
             for (ord, &idx) in has_up.iter().enumerate() {
                 if mode != XferMode::Strict { break; }
                 if let Some(n) = pred_num_at(insn, idx, true) {
@@ -378,15 +386,11 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
                             x.uuses.insert(n);
                         }
                     }
-                } else if let Some(&last) = has_up.last() {
-                    if let Some(n) = pred_num_at(insn, last, true) {
-                        // In ULOP3_UR_UR_UR_UR_II_UP (0x292, reg-reg-reg form, e.g.
-                        // `ULOP3.LUT URZ, UR9, UR66, URZ, 0xc0, !UP4`), bits[81..84]
-                        // at the trailing UP operand are the destination UPd, NOT an input!
-                        let is_reg3_upd = matches!(insn.operands.get(2), Some(Operand::UReg { .. }));
-                        if is_reg3_upd {
-                            x.udefs.insert(n);
-                        } else {
+                } else {
+                    // Canonical BUG-045 layout across all four Blackwell targets: without a
+                    // leading UPd at operand 0, trailing UP at [90:87] is always source UPin.
+                    for &idx in &has_up {
+                        if let Some(n) = pred_num_at(insn, idx, true) {
                             x.uuses.insert(n);
                         }
                     }
@@ -398,16 +402,10 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
     };
 
     if handled && op == "VOTEU" && mode == XferMode::Strict {
-        // VOTEU.ANY/ALL UPd, Ps: slot 0 UP is destination; remaining UPs (if any, e.g.
-        // VOTEU.ANY URd, UP_in, Ps) are inputs.
-        if has_up.first() == Some(&0) {
-            if let Some(n) = pred_num_at(insn, 0, true) {
-                x.udefs.insert(n);
-            }
-        }
-        for &idx in has_up.iter().skip(if has_up.first() == Some(&0) { 1 } else { 0 }) {
+        // VOTEU writes its UP destination too (e.g. VOTEU.ANY UP0, P0).
+        for &idx in &has_up {
             if let Some(n) = pred_num_at(insn, idx, true) {
-                x.uuses.insert(n);
+                x.udefs.insert(n);
             }
         }
     }

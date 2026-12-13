@@ -21,6 +21,7 @@ fn cost() -> CostModel {
         credits: [("IADD3".to_string(), 1.0)].into_iter().collect(),
         dep_latency_cy: None,
         dep_latency_default_cy: None,
+        anti_pairing: Vec::new(),
     }
 }
 

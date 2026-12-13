@@ -144,7 +144,7 @@ fn sm120_footprints() {
     assert_eq!(x("CS2R.32 R5, SR_CLOCKHI ;").rdefs, set(&[5]));
     // LDSM: .2 two registers, .4 four
     assert_eq!(x("LDSM.16.MT88.2 R72, [R80+0x80] ;").rdefs, set(&[72, 73]));
-    assert_eq!(base("LDSM.16.MT88.2 R72, [R80+0x80] ;").rdefs, set(&[72]));
+    assert_eq!(base("LDSM.16.MT88.2 R72, [R80+0x80] ;").rdefs, set(&[72, 73]), "the role table's reading has the pair too (A101)");
     assert_eq!(x("LDSM.16.M88.4 R64, [R76] ;").rdefs, set(&[64, 65, 66, 67]));
     // the grid: every span of two registers on 2, of four on 4
     for (t, want) in [

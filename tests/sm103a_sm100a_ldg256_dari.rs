@@ -65,35 +65,14 @@ fn reencode(table: &IsaTable, word: u128, text: &str) -> u128 {
     cubit::encoder::encode_instruction(&parsed, table).unwrap_or_else(|e| panic!("{source}: {e}"))
 }
 
-/// BUG-060 (silicon, B300 krun probes 7/7): on sm_103a an `EFL2.256` load with an EVEN base register traps
-/// CUDA_ERROR_ILLEGAL_INSTRUCTION, so the encoder refuses to mint such a word there (decode and print stay vendor-true);
-/// the sweep's canonical base R2 is even. The law is silicon's, not the table's: the refusal is the measured behaviour.
-fn bug060_refuses(i: usize, word: u128, text: &str) -> bool {
-    TABLES[i].1 == "SM103" && text.contains(".EFL2.") && text.contains(".256") && (word >> 24) & 0xff != 255 && (word >> 24) & 1 == 0
-}
-
-fn reencode_or_bug060(i: usize, table: &IsaTable, word: u128, text: &str) -> Option<u128> {
-    if !bug060_refuses(i, word, text) {
-        return Some(reencode(table, word, text));
-    }
-    let control = cubit::scheduling::format_control_code(&cubit::scheduling::decode_sched_upper32((word >> 96) as u32));
-    let parsed = cubit::parse_cuasm_line(&format!("[{control}] {text} ;"), 0).unwrap();
-    match cubit::encoder::encode_instruction(&parsed, table) {
-        Err(e) => assert!(e.to_string().contains("BUG-060"), "{text}: {e}"),
-        Ok(w) => panic!("{text}: an even-base EFL2.256 load assembled on sm_103a ({w:032x}) -- BUG-060 must refuse it"),
-    }
-    None
-}
-
 fn check(i: usize, word: u128, vendor: &str) -> (String, String) {
     let (table, index) = table_and_index(i);
     let decoded = index.decode(word, 0, table).unwrap_or_else(|e| panic!("{}: {word:032x}: {e}", TABLES[i].0));
     assert!(is_family_key(&decoded.key), "{word:032x}: {}", decoded.key);
     assert_eq!(cubit::printer::to_sass_lossless(&decoded), vendor, "{word:032x}");
     assert_eq!(cubit::printer::to_sass(&decoded), vendor, "{word:032x} (display print)");
-    if let Some(w) = reencode_or_bug060(i, table, word, vendor) {
-        assert_eq!(w, word, "{vendor}");
-    }
+    // 64-bit `desc[UR][Rn.64]` EFL2.256 even bases assemble cleanly on sm_103a too (BUG-060 is scoped to `.U32`).
+    assert_eq!(reencode(table, word, vendor), word, "{vendor}");
     (decoded.key.clone(), decoded.mod_group.clone())
 }
 
@@ -275,16 +254,14 @@ fn every_alias_round_trips_through_the_plain_key() {
         let raw: Value = serde_json::from_slice(&cubit::table::read_table_bytes(table_path(i)).unwrap()).unwrap();
         let aliases = raw["_meta"]["key_aliases"].as_object().unwrap();
         let mut n = 0;
-        let mut refused = 0;
         for (old, new) in aliases {
             if !(old.starts_with("LDG.") && old.contains("_R_R_dARI")) {
                 continue;
             }
             n += 1;
             let (mn, sig) = old.split_once('_').unwrap();
-            // the descriptor form's base parity is a silicon law on sm_103a with two halves: the true-pair classes
-            // (E / 64 / 128 / STRONG / EF / U16 / ENL2.256) need an EVEN base (BUG-077: an odd base traps) and the
-            // EFL2.256 class an ODD one (BUG-060) -- R2 is the even base; the EFL2.256 spellings are refused there.
+            // 64-bit `desc[UR4][R2.64]` uses an EVEN base R2, legal across every dARI class on sm_103a and sm_100a
+            // (BUG-060 is scoped strictly to 32-bit `.U32` address forms).
             let mut text = format!("{mn} R4, R6, desc[UR4][R2.64]");
             if sig.contains("_II") {
                 text.push_str(", 0x0");
@@ -293,12 +270,6 @@ fn every_alias_round_trips_through_the_plain_key() {
                 text.push_str(", P6");
             }
             let parsed = cubit::parser::parse_sass(&text, 0).unwrap_or_else(|e| panic!("{text}: {e}"));
-            if TABLES[i].1 == "SM103" && text.contains(".EFL2.") {
-                let e = cubit::encoder::encode_instruction(&parsed, table).expect_err("an even-base EFL2.256 desc load must be refused on sm_103a (BUG-060)");
-                assert!(e.to_string().contains("BUG-060"), "{text}: {e}");
-                refused += 1;
-                continue;
-            }
             let word = cubit::encoder::encode_instruction(&parsed, table).unwrap_or_else(|e| panic!("{text}: {e}")) | CTRL;
             let d = index.decode(word, 0, table).unwrap_or_else(|e| panic!("{text}: {word:032x}: {e}"));
             assert_eq!(d.key, new.as_str().unwrap(), "{text}");
@@ -308,6 +279,5 @@ fn every_alias_round_trips_through_the_plain_key() {
             assert_eq!(cubit::printer::to_sass(&d), text, "{old}");
         }
         assert_eq!(n, 782);
-        assert_eq!(refused > 0, TABLES[i].1 == "SM103", "{}: {refused} EFL2.256 spellings refused by BUG-060", TABLES[i].0);
     }
 }

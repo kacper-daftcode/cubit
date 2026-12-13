@@ -75,7 +75,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 
 /// `CUBIT_VERIFY_FLOW=1`.
 pub fn enabled() -> bool {
-    std::env::var("CUBIT_VERIFY_FLOW").ok().as_deref() == Some("1")
+    crate::sched_config::env_var("CUBIT_VERIFY_FLOW").as_deref() == Some("1")
 }
 
 /// One finding of the view.
@@ -88,7 +88,7 @@ pub struct FlowFinding {
     /// the producer / the memory word
     pub other: usize,
     /// the register, as the scheduler keys it: `(uniform, key)` — a general register, `256 + n`
-    /// a predicate, a uniform register, `64 + n` a uniform predicate
+    /// a predicate, a uniform register, `UPRED_KEY + n` a uniform predicate
     pub reg: (bool, u16),
     /// the barrier nothing waited: the producer's write barrier / the memory word's read barrier
     /// (`None`: the probe's view of a memory word without one)

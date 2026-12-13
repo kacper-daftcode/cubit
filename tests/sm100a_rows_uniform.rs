@@ -38,8 +38,8 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ("ULEA_UR_UR_UR_II_UP", "HI,SX32,X", "cubit mishandles the row's words (not tagged; T-23): field word bit 72: cubit 'ULEA.HI.X.SX32 UR16, -UR32, UR48, 0x1a, UPT' re-encode ok for 'ULEA.HI.X.SX32 UR16, ~UR32, UR48, 0x1a, UPT' (+1 more)"),
     ("ULEA_UR_UR_UR_UR_II_UP", "HI,X", "cubit mishandles the row's words (not tagged; T-23): field word bit 63: cubit 'ULEA.HI.X UR32, UR48, -UR64, UR80, 0x1a, UPT' re-encode ok for 'ULEA.HI.X UR32, UR48, ~UR64, UR80, 0x1a, UPT' (+2 more)"),
     ("ULOP3_UP_UR_UR_II_UR_II_UP", "LUT", "cubit mishandles the row's words (not tagged; T-23): cubit prints 'ULOP3.LUT UP3, UR48, UR64, 0x5a5a5a5a, UR96, 0x5a, UP4' for 'ULOP3.LUT UP3, UR48, UR64, 0x5a5a5a5a, UR96, 0x5a, UP3' (+3 more)"),
-    ("ULOP3_UP_UR_UR_UR_UR_II_UP", "LUT", "bit 16 outside the fields moves operand 2 of the same form: 'ULOP3.LUT UP5, UR254, UR16, UR160, UR56, 0x5a, UPT'"),
-    ("ULOP3_UR_UR_UR_UR_II_UP", "LUT", "cubit mishandles the row's words (not tagged; T-23): cubit does not decode the canonical word: no instruction matches code 0x000000000b8e5a500000004030207292 at opcode 0x0292 (+3 more)"),
+    ("ULOP3_UP_UR_UR_UR_UR_II_UP", "LUT", "re-measured since: rows-ulop3-bug045-2026-12-07 (BUG-045 parity with sm120, tests/sm103a_bug045_ulop3_updest.rs); this pass had found: bit 16 outside the fields moves operand 2 of the same form: 'ULOP3.LUT UP5, UR254, UR16, UR160, UR56, 0x5a, UPT'"),
+    ("ULOP3_UR_UR_UR_UR_II_UP", "LUT", "re-measured since: rows-ulop3-bug045-2026-12-07 (BUG-045 parity with sm120, tests/sm103a_bug045_ulop3_updest.rs); this pass had found: cubit mishandles the row's words (not tagged; T-23): cubit does not decode the canonical word: no instruction matches code 0x000000000b8e5a500000004030207292 at opcode 0x0292 (+3 more)"),
     ("UPOPC_UR_UR", "", "cubit mishandles the row's words (not tagged; T-23): field word bit 63: cubit 'UPOPC UR16, UR32' re-encode mismatch:000fe2000800000000000020001072bf for 'UPOPC UR16, ~UR32'"),
 ];
 

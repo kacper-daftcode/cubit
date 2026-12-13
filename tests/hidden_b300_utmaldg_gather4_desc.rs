@@ -128,7 +128,7 @@ fn scoped_row_fields_and_provenance_match_measurement() {
         let entry = &raw["instructions"][KEY];
         assert_eq!(entry["base_op"], "UTMALDG");
         assert_eq!(entry["operand_sig"], "AURI_AURI_II");
-        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 9);
+        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 12);
         let row = &entry["mod_groups"][GROUP];
         assert_eq!(row["_src"], SOURCE);
         assert_eq!(hex(&row["and_base"]) >> 96, 0);

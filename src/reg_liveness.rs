@@ -609,22 +609,21 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                 }
             }
         }
-        // on the .4 row (LDSM.16.M88.4 R20, [R16]); x1 is a single
-        // register. Address bracket is a plain 32-bit shared offset.
+        // LDSM writes `ldsm_stsm_width(insn)` consecutive GPRs (`LDSM.8.MT1616.2` = 4,
+        // `LDSM.16.M88.4` = 4, `LDSM.16.M88.2` = 2, `LDSM.16.M88` = 1).
         "ldsm" => {
-            let w4 = insn.modifiers.iter().any(|m| m == ".4");
-            def_operand0(insn, &mut x, if w4 { 4 } else { 1 });
+            let w = crate::scheduling_pass::ldsm_stsm_width(insn) as usize;
+            def_operand0(insn, &mut x, w);
             for o in &insn.operands[1.min(insn.operands.len())..] {
                 use_operand(o, &mut x, 1);
             }
         }
-        // stmatrix (mirror of ldsm): no register def; the data source is a
-        // quad on .4, single register otherwise; address is a use.
+        // stmatrix (mirror of ldsm): no register def; data source spans `ldsm_stsm_width(insn)`.
         "stsm" => {
-            let w4 = insn.modifiers.iter().any(|m| m == ".4");
+            let w = crate::scheduling_pass::ldsm_stsm_width(insn) as usize;
             for o in &insn.operands {
                 match o {
-                    Operand::Reg { .. } => use_operand(o, &mut x, if w4 { 4 } else { 1 }),
+                    Operand::Reg { .. } => use_operand(o, &mut x, w),
                     _ => use_operand(o, &mut x, 1),
                 }
             }

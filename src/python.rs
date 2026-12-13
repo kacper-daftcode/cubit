@@ -19,7 +19,7 @@
 use pyo3::prelude::*;
 
 #[cfg(feature = "python")]
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 #[cfg(feature = "python")]
 use std::collections::HashMap;
@@ -378,13 +378,13 @@ fn to_sass(lo: u64, hi: u64, addr: u32) -> PyResult<String> {
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (code, addr=0))]
-fn asm(py: Python<'_>, code: &str, addr: u32) -> PyResult<PyObject> {
+fn asm<'py>(py: Python<'py>, code: &str, addr: u32) -> PyResult<(Bound<'py, PyBytes>, usize)> {
     let table = get_table();
     let (bytes, count) = crate::assemble(code, addr, &table)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(
             format!("assembly error: {e}")))?;
-    let py_bytes = pyo3::types::PyBytes::new_bound(py, &bytes);
-    Ok((py_bytes, count).into_py(py))
+    let py_bytes = PyBytes::new(py, &bytes);
+    Ok((py_bytes, count))
 }
 
 /// Select the active ISA table by arch name ("sm120", "sm103a", ...) or an
@@ -960,6 +960,391 @@ fn verify_report<'py>(py: Python<'py>, text: &str) -> PyResult<Vec<Bound<'py, Py
     Ok(out)
 }
 
+// ─────────────────────────── PyO3 v2 In-Memory API ───────────────────────────
+
+#[cfg(feature = "python")]
+fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    if obj.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+    // Check PyBool before PyInt because Python `bool` is a subclass of `int`.
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(serde_json::Value::Bool(obj.extract::<bool>()?));
+    }
+    if obj.is_instance_of::<PyInt>() {
+        if let Ok(i) = obj.extract::<i64>() {
+            return Ok(serde_json::Value::Number(i.into()));
+        }
+        if let Ok(u) = obj.extract::<u64>() {
+            return Ok(serde_json::Value::Number(u.into()));
+        }
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "integer out of 64-bit JSON range",
+        ));
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        let f = obj.extract::<f64>()?;
+        let n = serde_json::Number::from_f64(f).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("non-finite float not allowed in JSON")
+        })?;
+        return Ok(serde_json::Value::Number(n));
+    }
+    if obj.is_instance_of::<PyString>() {
+        return Ok(serde_json::Value::String(obj.extract::<String>()?));
+    }
+    if let Ok(list) = obj.downcast::<PyList>() {
+        let mut out = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            out.push(py_to_json(&item)?);
+        }
+        return Ok(serde_json::Value::Array(out));
+    }
+    if let Ok(tup) = obj.downcast::<PyTuple>() {
+        let mut out = Vec::with_capacity(tup.len());
+        for item in tup.iter() {
+            out.push(py_to_json(&item)?);
+        }
+        return Ok(serde_json::Value::Array(out));
+    }
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        let mut map = serde_json::Map::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let ks: String = k.extract().map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err("JSON object keys must be strings")
+            })?;
+            map.insert(ks, py_to_json(&v)?);
+        }
+        return Ok(serde_json::Value::Object(map));
+    }
+    Err(pyo3::exceptions::PyValueError::new_err(format!(
+        "unsupported Python value for JSON conversion: {}",
+        obj.get_type().name()?
+    )))
+}
+
+#[cfg(feature = "python")]
+fn json_to_py<'py>(py: Python<'py>, v: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
+    match v {
+        serde_json::Value::Null => Ok(py.None().into_bound(py)),
+        serde_json::Value::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any()),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.into_pyobject(py)?.into_any())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.into_pyobject(py)?.into_any())
+            } else if let Some(f) = n.as_f64() {
+                Ok(f.into_pyobject(py)?.into_any())
+            } else {
+                Err(pyo3::exceptions::PyValueError::new_err(
+                    "invalid JSON number",
+                ))
+            }
+        }
+        serde_json::Value::String(s) => Ok(PyString::new(py, s).into_any()),
+        serde_json::Value::Array(arr) => {
+            let list = PyList::empty(py);
+            for item in arr {
+                list.append(json_to_py(py, item)?)?;
+            }
+            Ok(list.into_any())
+        }
+        serde_json::Value::Object(map) => {
+            let dict = PyDict::new(py);
+            for (k, val) in map {
+                dict.set_item(k, json_to_py(py, val)?)?;
+            }
+            Ok(dict.into_any())
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+fn json_obj_to_pydict<'py>(py: Python<'py>, v: &serde_json::Value) -> PyResult<Bound<'py, PyDict>> {
+    let Some(map) = v.as_object() else {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "expected JSON object",
+        ));
+    };
+    let dict = PyDict::new(py);
+    for (k, val) in map {
+        dict.set_item(k, json_to_py(py, val)?)?;
+    }
+    Ok(dict)
+}
+
+#[cfg(feature = "python")]
+fn parse_py_config(config: Option<&Bound<'_, PyDict>>) -> PyResult<crate::sched_config::SchedConfig> {
+    match config {
+        None => Ok(crate::sched_config::SchedConfig::default()),
+        Some(d) => {
+            let val = py_to_json(d.as_any())?;
+            crate::sched_config::SchedConfig::from_json_value(&val)
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}")))
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+fn asm_meta_to_py<'py>(
+    py: Python<'py>,
+    res: &crate::pipeline::AsmResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let meta = PyDict::new(py);
+    meta.set_item("arch", &res.arch)?;
+    let kernels = PyList::empty(py);
+    for k in &res.kernels {
+        let kd = PyDict::new(py);
+        kd.set_item("name", &k.name)?;
+        kd.set_item("n_insns", k.n_insns)?;
+        kd.set_item("regcount", k.regcount)?;
+        kd.set_item("text_sha256", &k.text_sha256)?;
+        kernels.append(kd)?;
+    }
+    meta.set_item("kernels", kernels)?;
+    Ok(meta)
+}
+
+/// Inspect ELF `e_flags` of a cubin and return its canonical SM architecture name
+/// (`"sm_120"`, `"sm_103a"`, `"sm_100a"`, or `"sm_121a"`).
+#[cfg(feature = "python")]
+#[pyfunction]
+fn cubin_arch(cubin_bytes: &[u8]) -> PyResult<String> {
+    crate::elf::cubin_arch(cubin_bytes)
+        .map(|s| s.to_string())
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}")))
+}
+
+/// Disassemble `cubin_bytes` in memory using the active table and return
+/// `{kernel_name: frozen_sass_text}` matching `cubit disassemble --frozen`.
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (cubin_bytes, kernel=None, allow_arch_mismatch=false))]
+fn disassemble_frozen<'py>(
+    py: Python<'py>,
+    cubin_bytes: &[u8],
+    kernel: Option<&str>,
+    allow_arch_mismatch: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let table = get_table();
+    let index = get_index();
+    let pairs = py
+        .allow_threads(|| {
+            crate::pipeline::disassemble_frozen_kernels(
+                cubin_bytes,
+                &table,
+                &index,
+                kernel,
+                allow_arch_mismatch,
+                false,
+            )
+        })
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}")))?;
+
+    let dict = PyDict::new(py);
+    for (name, text) in pairs {
+        dict.set_item(name, text)?;
+    }
+    Ok(dict)
+}
+
+/// Assemble directive-format `.sass` against `template_bytes` in memory under an
+/// explicit `SchedConfig` dict (isolated per thread via `with_config`).
+/// Returns `(cubin_bytes, {"arch": ..., "kernels": [...]})`.
+#[cfg(feature = "python")]
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (sass_text, template_bytes, config=None, kernel=None, allow_regcount_change=false, allow_stale_metadata=false, driver_abi=13))]
+fn asm_template<'py>(
+    py: Python<'py>,
+    sass_text: &str,
+    template_bytes: &[u8],
+    config: Option<&Bound<'py, PyDict>>,
+    kernel: Option<&str>,
+    allow_regcount_change: bool,
+    allow_stale_metadata: bool,
+    driver_abi: u32,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
+    let cfg = parse_py_config(config)?;
+    let table = get_table();
+    let res = py
+        .allow_threads(|| {
+            crate::sched_config::with_config(&cfg, || {
+                let opts = crate::pipeline::AsmOptions {
+                    template_bytes: Some(template_bytes),
+                    eiattr_bytes: None,
+                    only_kernel: kernel,
+                    mercury_stub: None,
+                    allow_regcount_change,
+                    allow_stale_metadata,
+                    driver_abi,
+                    verbose: false,
+                    output_label: None,
+                };
+                crate::pipeline::assemble_directive_to_bytes(&table, sass_text, &opts)
+            })
+        })
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}")))?;
+
+    let py_bytes = PyBytes::new(py, &res.cubin_bytes);
+    let meta = asm_meta_to_py(py, &res)?;
+    Ok((py_bytes, meta))
+}
+
+/// Assemble standalone directive-format `.sass` to ELF cubin bytes in memory under
+/// an explicit `SchedConfig` dict (isolated per thread via `with_config`).
+/// Returns `(cubin_bytes, {"arch": ..., "kernels": [...]})`.
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (sass_text, config=None, driver_abi=13))]
+fn asm_standalone<'py>(
+    py: Python<'py>,
+    sass_text: &str,
+    config: Option<&Bound<'py, PyDict>>,
+    driver_abi: u32,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
+    let cfg = parse_py_config(config)?;
+    let table = get_table();
+    let res = py
+        .allow_threads(|| {
+            crate::sched_config::with_config(&cfg, || {
+                let opts = crate::pipeline::AsmOptions {
+                    template_bytes: None,
+                    eiattr_bytes: None,
+                    only_kernel: None,
+                    mercury_stub: None,
+                    allow_regcount_change: false,
+                    allow_stale_metadata: false,
+                    driver_abi,
+                    verbose: false,
+                    output_label: None,
+                };
+                crate::pipeline::assemble_directive_to_bytes(&table, sass_text, &opts)
+            })
+        })
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}")))?;
+
+    let py_bytes = PyBytes::new(py, &res.cubin_bytes);
+    let meta = asm_meta_to_py(py, &res)?;
+    Ok((py_bytes, meta))
+}
+
+/// Parse `sass_text`, schedule any non-frozen kernels under `config` (preserving
+/// frozen instructions verbatim), and run `legality::report` with `CUBIT_VERIFY_FLOW`
+/// controlled by `flow` and `dep_table` (or auto-resolved from the active ISA table).
+/// Returns per-kernel `cubit-legality-1` dicts.
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (sass_text, config=None, flow=true, dep_table=None))]
+fn legality_report<'py>(
+    py: Python<'py>,
+    sass_text: &str,
+    config: Option<&Bound<'py, PyDict>>,
+    flow: bool,
+    dep_table: Option<&str>,
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let mut cfg = parse_py_config(config)?;
+    cfg.verify_flow = Some(flow);
+    let table = get_table();
+    let index = get_index();
+    let reports = py
+        .allow_threads(|| {
+            crate::sched_config::with_config(&cfg, || {
+                crate::pipeline::legality_report_for_sass(&table, &index, sass_text, dep_table)
+            })
+        })
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}")))?;
+
+    let mut out = Vec::with_capacity(reports.len());
+    for rep in &reports {
+        out.push(json_obj_to_pydict(py, rep)?);
+    }
+    Ok(out)
+}
+
+/// Compare two `cubit-legality-1` report dicts (`seed_report` vs `cand_report`)
+/// using `legality::compare`, returning the `cubit-legality-diff-1` dict with `"ok": bool`.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn legality_diff<'py>(
+    py: Python<'py>,
+    seed_report: &Bound<'py, PyDict>,
+    cand_report: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let seed_val = py_to_json(seed_report.as_any())?;
+    let cand_val = py_to_json(cand_report.as_any())?;
+    let kernel_name = cand_val
+        .get("kernel")
+        .and_then(|v| v.as_str())
+        .or_else(|| seed_val.get("kernel").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let diff = crate::legality::compare(&seed_val, &cand_val);
+    let mut out = crate::legality::difference_json(kernel_name, &diff);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("ok".to_string(), serde_json::Value::Bool(diff.is_clean()));
+    }
+    json_obj_to_pydict(py, &out)
+}
+
+/// Analyze control-flow graphs (basic blocks and natural loops) for each kernel
+/// in `sass_text` via `cfg_flow::Cfg::build` + dominator/backedge analysis over `0..tail`.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn cfg_analyze<'py>(py: Python<'py>, sass_text: &str) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let kernels_data = py
+        .allow_threads(|| -> anyhow::Result<_> {
+            let f = crate::sass_file::parse_sass_file_str_strict(sass_text)?;
+            let mut res = Vec::with_capacity(f.kernels.len());
+            for k in f.kernels {
+                let n_insns = k.instructions.len();
+                let cfg = crate::cfg_flow::Cfg::build(&k.instructions);
+                let analysis = cfg.analyze();
+                res.push((k.name, n_insns, cfg.tail, cfg.indirect_targets, analysis));
+            }
+            Ok(res)
+        })
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}")))?;
+
+    let mut out = Vec::with_capacity(kernels_data.len());
+    for (name, n_insns, tail, indirect_targets, analysis) in kernels_data {
+        let kd = PyDict::new(py);
+        kd.set_item("name", &name)?;
+        kd.set_item("n_insns", n_insns)?;
+        kd.set_item("tail", tail)?;
+        kd.set_item("indirect_targets", indirect_targets)?;
+
+        let blocks = PyList::empty(py);
+        for b in &analysis.blocks {
+            let bd = PyDict::new(py);
+            bd.set_item("id", b.id)?;
+            bd.set_item("start", b.start)?;
+            bd.set_item("end", b.end)?;
+            bd.set_item("succ", &b.succ)?;
+            bd.set_item("pred", &b.pred)?;
+            blocks.append(bd)?;
+        }
+        kd.set_item("blocks", blocks)?;
+
+        let loops = PyList::empty(py);
+        for l in &analysis.loops {
+            let ld = PyDict::new(py);
+            ld.set_item("header", l.header)?;
+            let be_list = PyList::empty(py);
+            for &(src, hdr) in &l.backedges {
+                be_list.append((src, hdr))?;
+            }
+            ld.set_item("backedges", be_list)?;
+            ld.set_item("body_insns", &l.body_insns)?;
+            ld.set_item("start", l.start)?;
+            ld.set_item("end", l.end)?;
+            ld.set_item("depth", l.depth)?;
+            loops.append(ld)?;
+        }
+        kd.set_item("loops", loops)?;
+        out.push(kd);
+    }
+    Ok(out)
+}
+
 
 #[pymodule]
 fn cubit(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -984,5 +1369,13 @@ fn cubit(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(stallfix_run, m)?)?;
     m.add_function(wrap_pyfunction!(verify_report, m)?)?;
+
+    m.add_function(wrap_pyfunction!(cubin_arch, m)?)?;
+    m.add_function(wrap_pyfunction!(disassemble_frozen, m)?)?;
+    m.add_function(wrap_pyfunction!(asm_template, m)?)?;
+    m.add_function(wrap_pyfunction!(asm_standalone, m)?)?;
+    m.add_function(wrap_pyfunction!(legality_report, m)?)?;
+    m.add_function(wrap_pyfunction!(legality_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(cfg_analyze, m)?)?;
     Ok(())
 }
