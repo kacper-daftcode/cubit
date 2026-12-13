@@ -155,6 +155,9 @@ pub struct SchedConfig {
     /// `CUBIT_SETTLE_SHFL_MUFU`: opt-in settling of non-recycling same-pipe `SHFL`/`MUFU` recycle drains on `sm_120` (`CR17-R5`).
     #[serde(default)]
     pub settle_shfl_mufu: Option<bool>,
+    /// `CUBIT_SM120_SHFL_FFMA_Y0`: opt-in `sm_120`-only 1-bit `yield=0` (`hi[45]: 1->0`) pass on vector `FFMA` loops co-resident with `SHFL` (`"1"`, `"s2"`, or `"0"`).
+    #[serde(default, deserialize_with = "de_opt_mode_string")]
+    pub sm120_shfl_ffma_y0: Option<String>,
     /// `CUBIT_SB_SM120`: `"v5"`, `"1"`, or `"0"`.
     #[serde(default, deserialize_with = "de_opt_mode_string")]
     pub sb_sm120: Option<String>,
@@ -265,6 +268,7 @@ impl SchedConfig {
             shfl_sts_rb_elide: env_bool_eq1("CUBIT_SHFL_STS_RB_ELIDE"),
             lds_debatch: env_bool_eq1("CUBIT_LDS_DEBATCH"),
             settle_shfl_mufu: env_bool_eq1("CUBIT_SETTLE_SHFL_MUFU"),
+            sm120_shfl_ffma_y0: std::env::var("CUBIT_SM120_SHFL_FFMA_Y0").ok(),
             sb_sm120: std::env::var("CUBIT_SB_SM120").ok(),
             sb_no_early_alias: std::env::var("CUBIT_SB_NO_EARLY_ALIAS").ok(),
             rb_skip_immutable: env_bool_eq1("CUBIT_RB_SKIP_IMMUTABLE"),
@@ -333,6 +337,7 @@ impl SchedConfig {
             "CUBIT_SHFL_STS_RB_ELIDE" => bool_to_01(self.shfl_sts_rb_elide),
             "CUBIT_LDS_DEBATCH" => bool_to_01(self.lds_debatch),
             "CUBIT_SETTLE_SHFL_MUFU" => bool_to_01(self.settle_shfl_mufu),
+            "CUBIT_SM120_SHFL_FFMA_Y0" => self.sm120_shfl_ffma_y0.clone(),
             "CUBIT_SB_SM120" => self.sb_sm120.clone(),
             "CUBIT_SB_NO_EARLY_ALIAS" => self.sb_no_early_alias.clone(),
             "CUBIT_RB_SKIP_IMMUTABLE" => bool_to_01(self.rb_skip_immutable),
@@ -588,6 +593,39 @@ mod tests {
         with_config(&cfg_off, || {
             assert_eq!(crate::sb_dealias::lds_debatch_request(), Ok(false));
             assert_eq!(crate::scheduling_pass::settle_shfl_mufu_request(), Ok(false));
+        });
+    }
+
+    #[test]
+    fn cr18_knobs_json_and_thread_local_scoping() {
+        let v1 = json!({"sm120_shfl_ffma_y0": "1"});
+        let c1 = SchedConfig::from_json_value(&v1).unwrap();
+        assert_eq!(c1.sm120_shfl_ffma_y0.as_deref(), Some("1"));
+        with_config(&c1, || {
+            assert_eq!(
+                crate::scheduling_pass::sm120_shfl_ffma_y0_request(),
+                Ok(Some(crate::scheduling_pass::Sm120ShflFfmaY0Mode::KeepStall))
+            );
+        });
+
+        let v2 = json!({"sm120_shfl_ffma_y0": "s2"});
+        let c2 = SchedConfig::from_json_value(&v2).unwrap();
+        with_config(&c2, || {
+            assert_eq!(
+                crate::scheduling_pass::sm120_shfl_ffma_y0_request(),
+                Ok(Some(crate::scheduling_pass::Sm120ShflFfmaY0Mode::MinStall2))
+            );
+        });
+
+        let vbad = json!({"sm120_shfl_ffma_y0": "bogus"});
+        let cbad = SchedConfig::from_json_value(&vbad).unwrap();
+        with_config(&cbad, || {
+            assert!(crate::scheduling_pass::sm120_shfl_ffma_y0_request().is_err());
+        });
+
+        let coff = SchedConfig::default();
+        with_config(&coff, || {
+            assert_eq!(crate::scheduling_pass::sm120_shfl_ffma_y0_request(), Ok(None));
         });
     }
 }

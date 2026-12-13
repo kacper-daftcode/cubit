@@ -826,6 +826,16 @@ fn schedule_directive_kernel_pre(
     if let Err(e) = scheduling_pass::settle_shfl_mufu_request() {
         bail!(e);
     }
+    let shfl_ffma_y0 = match scheduling_pass::sm120_shfl_ffma_y0_request() {
+        Err(e) => bail!(e),
+        Ok(v) => v,
+    };
+    if shfl_ffma_y0.is_some() && table.target_sm() != 120 {
+        bail!(
+            "CUBIT_SM120_SHFL_FFMA_Y0 is strictly SM120-only (target_sm={}): never apply on sm_103a where FFMA2 auto-yields and Y=0 breaks .reuse (+41.2% RF-port cycles)",
+            table.target_sm()
+        );
+    }
 
     let flag_rule = match crate::flag_rule::request_opts() {
         Err(e) => bail!(e),
@@ -845,6 +855,11 @@ fn schedule_directive_kernel_pre(
         if env_var("CUBIT_TENSOR_YIELD").is_some_and(|v| !v.is_empty() && v != "0") {
             bail!(
                 "CUBIT_FLAG_RULE cannot be combined with CUBIT_TENSOR_YIELD: the flag rule writes the flag of every word and would overwrite CUBIT_TENSOR_YIELD"
+            );
+        }
+        if shfl_ffma_y0.is_some() {
+            bail!(
+                "CUBIT_FLAG_RULE cannot be combined with CUBIT_SM120_SHFL_FFMA_Y0: the flag rule writes the flag of every word and would overwrite CUBIT_SM120_SHFL_FFMA_Y0"
             );
         }
     }
@@ -1784,6 +1799,21 @@ fn schedule_directive_kernel_post(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if table.target_sm() == 120 && !sk.fully_frozen {
+        if let Some(y0_mode) =
+            scheduling_pass::sm120_shfl_ffma_y0_request().map_err(anyhow::Error::msg)?
+        {
+            let (flipped, rdrop) =
+                scheduling_pass::apply_sm120_shfl_ffma_y0(&mut sk.insns, y0_mode);
+            if verbose && flipped > 0 {
+                println!(
+                    "  {}: sm120 shfl||ffma yield=0 ({:?}): {} FFMA(s) cleared hi[45] (1->0), {} .reuse dropped",
+                    def.name, y0_mode, flipped, rdrop
+                );
             }
         }
     }

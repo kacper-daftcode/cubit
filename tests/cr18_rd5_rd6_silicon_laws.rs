@@ -1,8 +1,11 @@
 //! Red-first tests for `cr18` RD5-RD6 silicon laws (`A116` / `A117` / `A118`):
-//! 1. `R2UR` ignores hardware `W0..W5`/`B0..B5` scoreboards (`left_to_its_barrier` soundness fix);
+//! 1. `R2UR` ignores hardware `W0..W5`/`B0..B5` scoreboards (`left_to_its_barrier` + `legality` advisory);
 //! 2. `FHADD` 4-cycle silicon latency cells on both `sm_103a` and `sm_120`;
-//! 3. `cost_sm103a.json` & `cost_sm120.json` RD5-RD6 credits, ceilings, anti-pairing, and I$ limits;
-//! 4. `isa9` backfills on `sm121a` (`MXINT8`, `E3M4`, `OMMA.SF` `4X` `E0M3`, `F2FP` `E0M3`) & `sm100a` (`F2FP` `E0M3` non-`.RS`).
+//! 3. Single 64-bit-pair URF read port cost model (`max(II_ALU, r_64)`) on `sm_120` & `sm_103a`;
+//! 4. `cost_sm103a.json` & `cost_sm120.json` RD5-RD6 credits, ceilings, anti-pairing, and I$ limits;
+//! 5. `BAR.SYNC.DEFER_BLOCKING` slip-past + `sm_103a` `STS.128` throttle & 32 KB I$ advisories;
+//! 6. Opt-in `sm_120`-only `CUBIT_SM120_SHFL_FFMA_Y0=1|s2` 1-bit `hi[45]: 1->0` pass;
+//! 7. `isa9` backfills on `sm121a` (`MXINT8`, `E3M4`, `OMMA.SF` `4X` `E0M3`, `F2FP` `E0M3`) & `sm100a` (`F2FP` `E0M3` non-`.RS`).
 
 use cubit::{
     decoder::DecodeIndex,
@@ -10,12 +13,14 @@ use cubit::{
     encoder::encode_instruction,
     legality,
     parser::parse_sass,
+    pipeline::{self, AsmOptions},
     printer::to_sass_lossless,
     sass_file::parse_sass_file_str_strict,
     sched::{urf_distinct_64b_source_pairs, CostModel, Tier2CostHints},
+    sched_config::{self, SchedConfig},
     table::IsaTable,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 
 const INSN_MASK: u128 = (1u128 << 105) - 1;
@@ -482,4 +487,239 @@ fn cr18_bar_sync_defer_blocking_slip_past_and_b300_advisories() {
     assert_eq!(info_hits[0].coupled_ops_before_block, 5);
     assert!(legality::sm103a_icache_32kb_warning(&big_insns).is_some());
     assert_eq!(legality::sm103a_sts128_throttle_bursts(&sts_insns).len(), 1);
+}
+
+#[test]
+fn cr18_sm120_shfl_ffma_y0_flips_bit45_and_leaves_default_and_tensor_loops_untouched() {
+    let (sm120, idx120) = load_arch("sm120");
+    let (sm103a, _) = load_arch("sm103a");
+
+    // Split-warp SM120 kernel:
+    //  - L_ffma: non-tensor natural loop with 6 scalar vector FFMAs (including `.reuse`)
+    //  - L_hmma: separate HMMA tensor natural loop with FFMAs (must stay untouched!)
+    //  - L_shfl: SHFL.BFLY warp branch (satisfies kernel-level SHFL co-residency gate)
+    let sass = "\
+.entry split_shfl_ffma
+    .reg R0-R63
+    .param u64 out
+    S2R R2, SR_TID.X ;
+    ISETP.GE.AND P0, PT, R2, 0x10, PT ;
+    MOV R3, 0x0 ;
+    MOV R12, 0x3f800000 ;
+    MOV R13, 0x3f800000 ;
+    MOV R4, RZ ;
+    MOV R5, RZ ;
+    MOV R6, RZ ;
+    MOV R7, RZ ;
+    MOV R8, RZ ;
+    MOV R9, RZ ;
+    @P0 BRA L_shfl ;
+L_ffma:
+    FFMA R4, R12.reuse, R13, R4 ;
+    FFMA R5, R12.reuse, R13, R5 ;
+    FFMA R6, R12.reuse, R13, R6 ;
+    FFMA R7, R12.reuse, R13, R7 ;
+    FFMA R8, R12.reuse, R13, R8 ;
+    FFMA R9, R12, R13, R9 ;
+    IADD3 R3, PT, PT, R3, 0x1, RZ ;
+    ISETP.LT.AND P1, PT, R3, 0x20, PT ;
+    @P1 BRA L_ffma ;
+    MOV R3, 0x0 ;
+L_hmma:
+    HMMA.16816.F32.BF16 R32, R16, R24, R32 ;
+    FFMA R4, R12, R13, R4 ;
+    FFMA R5, R12, R13, R5 ;
+    FFMA R6, R12, R13, R6 ;
+    FFMA R7, R12, R13, R7 ;
+    IADD3 R3, PT, PT, R3, 0x1, RZ ;
+    ISETP.LT.AND P2, PT, R3, 0x8, PT ;
+    @P2 BRA L_hmma ;
+    EXIT ;
+L_shfl:
+    SHFL.BFLY PT, R20, R4, 0x1, 0x1f ;
+    EXIT ;
+.endentry
+";
+
+    let asm_opts = AsmOptions {
+        template_bytes: None,
+        eiattr_bytes: None,
+        only_kernel: None,
+        mercury_stub: None,
+        allow_regcount_change: false,
+        allow_stale_metadata: false,
+        driver_abi: 12,
+        verbose: false,
+        output_label: None,
+    };
+
+    let extract_words = |elf: &[u8]| -> Vec<u128> {
+        let secs = pipeline::elf64_sections(elf).unwrap();
+        let (_, off, sz) = secs
+            .into_iter()
+            .find(|(n, _, _)| n.starts_with(".text."))
+            .expect(".text section");
+        let bytes = &elf[off as usize..(off + sz) as usize];
+        bytes
+            .chunks_exact(16)
+            .map(|c| u128::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+
+    // 1. Default SM120 recipe (flag OFF): all 6 FFMAs in L_ffma keep hi[45] == 1 (:Y:).
+    let cfg_off = SchedConfig::from_json_value(&json!({
+        "sync_classes": true,
+        "sched2": true,
+        "sched2_lat": "sm120",
+        "wait_policy": true,
+        "verify_flow": true
+    }))
+    .unwrap();
+    let res_off = sched_config::with_config(&cfg_off, || {
+        pipeline::assemble_directive_to_bytes(&sm120, sass, &asm_opts).unwrap()
+    });
+    let words_off = extract_words(&res_off.cubin_bytes);
+    let ffma_indices_loop: Vec<usize> = words_off
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &w)| {
+            let d = idx120.decode(w, (i * 16) as u32, &sm120).ok()?;
+            if d.opcode == "FFMA" { Some(i) } else { None }
+        })
+        .collect();
+    assert_eq!(ffma_indices_loop.len(), 10, "6 non-tensor FFMAs + 4 tensor-loop FFMAs");
+    let non_tensor_ffmas = &ffma_indices_loop[..6];
+    let tensor_ffmas = &ffma_indices_loop[6..];
+    for &i in non_tensor_ffmas {
+        assert_eq!(
+            (words_off[i] >> 109) & 1,
+            1,
+            "default (flag OFF) FFMA[{i}] must keep hi[45]==1 (:Y:)"
+        );
+    }
+
+    // 2. SchedConfig JSON parsing & unknown-key fail-closed check.
+    let cfg_y0 = SchedConfig::from_json_value(&json!({
+        "sync_classes": true,
+        "sched2": true,
+        "sched2_lat": "sm120",
+        "wait_policy": true,
+        "verify_flow": true,
+        "sm120_shfl_ffma_y0": "1"
+    }))
+    .expect("SchedConfig must accept sm120_shfl_ffma_y0");
+    assert!(
+        SchedConfig::from_json_value(&json!({"sm120_shfl_ffma_y0": "1", "bogus_key": true})).is_err(),
+        "SchedConfig must fail closed on unknown keys"
+    );
+
+    // 3. Opt-in CUBIT_SM120_SHFL_FFMA_Y0=1 flips all 6 non-tensor FFMAs to hi[45]==0 (:-:),
+    //    clears .reuse, leaves tensor-loop FFMAs & barrier setters untouched, and passes
+    //    CUBIT_VERIFY + CUBIT_VERIFY_FLOW + CUBIT_DEP_VERIFY + roundtrip-strict!
+    let (res_y0, rep_y0) = sched_config::with_config(&cfg_y0, || {
+        let r = pipeline::assemble_directive_to_bytes(&sm120, sass, &asm_opts).unwrap();
+        let l = pipeline::legality_report_for_sass(&sm120, &idx120, sass, Some("sm120")).unwrap();
+        (r, l)
+    });
+    let words_y0 = extract_words(&res_y0.cubin_bytes);
+    assert_eq!(words_y0.len(), words_off.len());
+    for &i in non_tensor_ffmas {
+        assert_eq!(
+            (words_y0[i] >> 109) & 1,
+            0,
+            "Y0=1 non-tensor FFMA[{i}] must flip hi[45] to 0 (:-:)"
+        );
+        // .reuse bits [124:122] must be cleared on every flipped FFMA
+        assert_eq!(
+            (words_y0[i] >> 122) & 0x7,
+            0,
+            "Y0=1 non-tensor FFMA[{i}] must clear .reuse bits"
+        );
+        // Strict decode/re-encode roundtrip on each flipped word
+        let dec = idx120.decode(words_y0[i], (i * 16) as u32, &sm120).unwrap();
+        let txt = to_sass_lossless(&dec);
+        assert!(!txt.contains(".reuse"), "decoded flipped FFMA[{i}] must not print .reuse: {txt}");
+        let re = encode_instruction(&parse_sass(&txt, 0).unwrap(), &sm120).unwrap();
+        assert_eq!(re & INSN_MASK, words_y0[i] & INSN_MASK);
+    }
+    for &i in tensor_ffmas {
+        assert_eq!(
+            words_y0[i], words_off[i],
+            "HMMA tensor-loop FFMA[{i}] must remain 100% untouched under Y0=1"
+        );
+    }
+    // Barrier setters (e.g. S2R / SHFL) must stay untouched
+    for (i, (&wo, &wy)) in words_off.iter().zip(&words_y0).enumerate() {
+        if !non_tensor_ffmas.contains(&i) {
+            assert_eq!(wy, wo, "non-FFMA / out-of-loop word[{i}] must stay untouched");
+        }
+    }
+    // Legality: 0 RAW/WAR/FLOW/DEP/REUSE errors
+    let r0 = &rep_y0[0];
+    assert_eq!(r0["scoreboard"]["raw"].as_u64(), Some(0), "{r0}");
+    assert_eq!(r0["scoreboard"]["war"].as_u64(), Some(0), "{r0}");
+    assert_eq!(r0["flow"]["raw"].as_u64(), Some(0), "{r0}");
+    assert_eq!(r0["flow"]["war"].as_u64(), Some(0), "{r0}");
+    assert_eq!(r0["dep"]["below_cell"].as_u64(), Some(0), "{r0}");
+    assert_eq!(r0["dep"]["barrier_arm"].as_u64(), Some(0), "{r0}");
+    assert_eq!(r0["dep"]["below_resource"].as_u64(), Some(0), "{r0}");
+    assert_eq!(r0["dep"]["below_default"].as_u64(), Some(0), "{r0}");
+    assert_eq!(r0["reuse"]["rewritten"].as_u64(), Some(0), "{r0}");
+
+    // 4. Mode "s2" additionally raises S01 -> S02 on flipped FFMAs
+    let cfg_s2 = SchedConfig::from_json_value(&json!({
+        "sync_classes": true,
+        "sched2": true,
+        "sched2_lat": "sm120",
+        "wait_policy": true,
+        "sm120_shfl_ffma_y0": "s2"
+    }))
+    .unwrap();
+    let res_s2 = sched_config::with_config(&cfg_s2, || {
+        pipeline::assemble_directive_to_bytes(&sm120, sass, &asm_opts).unwrap()
+    });
+    let words_s2 = extract_words(&res_s2.cubin_bytes);
+    for &i in non_tensor_ffmas {
+        assert_eq!((words_s2[i] >> 109) & 1, 0, "s2 FFMA[{i}] hi[45]==0");
+        let stall = ((words_s2[i] >> 105) & 0xf) as u8;
+        assert!(stall >= 2, "s2 FFMA[{i}] stall must be >= 2, got {stall}");
+    }
+
+    // 5. Conflict vs CUBIT_FLAG_RULE=1 must fail closed
+    let cfg_conflict = SchedConfig::from_json_value(&json!({
+        "sync_classes": true,
+        "sched2": true,
+        "sched2_lat": "sm120",
+        "flag_rule": "1",
+        "sm120_shfl_ffma_y0": "1"
+    }))
+    .unwrap();
+    let err_conflict = sched_config::with_config(&cfg_conflict, || {
+        pipeline::assemble_directive_to_bytes(&sm120, sass, &asm_opts)
+    });
+    assert!(
+        err_conflict.is_err(),
+        "combining CUBIT_SM120_SHFL_FFMA_Y0 with CUBIT_FLAG_RULE=1 must fail closed"
+    );
+
+    // 6. SM103a must fail closed on CUBIT_SM120_SHFL_FFMA_Y0=1
+    let sm103_sass = "\
+.entry sm103_no_y0
+    .reg R0-R15
+    .param u64 out
+    EXIT ;
+.endentry
+";
+    let cfg_103 = SchedConfig::from_json_value(&json!({
+        "sync_classes": true,
+        "sm120_shfl_ffma_y0": "1"
+    }))
+    .unwrap();
+    let err_103 = sched_config::with_config(&cfg_103, || {
+        pipeline::assemble_directive_to_bytes(&sm103a, sm103_sass, &asm_opts)
+    });
+    assert!(
+        err_103.is_err(),
+        "sm_103a must fail closed when CUBIT_SM120_SHFL_FFMA_Y0=1 is requested"
+    );
 }

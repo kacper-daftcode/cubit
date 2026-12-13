@@ -5527,6 +5527,102 @@ pub fn nest_words_nodiv(insns: &[Instruction]) -> Vec<bool> {
     nest
 }
 
+/// Opt-in `sm_120`-only 1-bit `yield=0` (`hi[45]: 1 -> 0`) mode for vector `FFMA`
+/// loops co-resident with `SHFL` warps (`CUBIT_SM120_SHFL_FFMA_Y0`, RD6 #023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sm120ShflFfmaY0Mode {
+    /// `"1"`: clear `yield_flag` (`hi[45]: 1 -> 0`) on qualifying `FFMA`s keeping `stall` (`S01`/`S02`).
+    KeepStall,
+    /// `"s2"`: clear `yield_flag` (`hi[45]: 1 -> 0`) and raise `S01 -> S02` on qualifying `FFMA`s.
+    MinStall2,
+}
+
+/// Parse `CUBIT_SM120_SHFL_FFMA_Y0` strictly through [`crate::sched_config::env_var`].
+/// Unset / `""` / `"0"` -> `Ok(None)`; `"1"` -> `KeepStall`; `"s2"` -> `MinStall2`;
+/// any other value fails closed.
+pub fn sm120_shfl_ffma_y0_request() -> Result<Option<Sm120ShflFfmaY0Mode>, String> {
+    match crate::sched_config::env_var("CUBIT_SM120_SHFL_FFMA_Y0").as_deref() {
+        None | Some("") | Some("0") => Ok(None),
+        Some("1") => Ok(Some(Sm120ShflFfmaY0Mode::KeepStall)),
+        Some("s2") => Ok(Some(Sm120ShflFfmaY0Mode::MinStall2)),
+        Some(other) => Err(format!(
+            "CUBIT_SM120_SHFL_FFMA_Y0: expected 1, s2, or 0, got `{other}`"
+        )),
+    }
+}
+
+/// Opt-in SM120 1-bit `yield=0` (`hi[45]: 1 -> 0`) pass for split-warp `SHFL || FFMA`
+/// kernels (RD6 #020 / #023):
+/// - Requires at least one `SHFL` instruction in the kernel.
+/// - Targets every non-`hand_sched` scalar vector `FFMA` inside any natural loop holding
+///   `>= 4` vector `FFMA`s and `0` warp-MMA (`HMMA`/`QMMA`/`IMMA`/`DMMA`/`OMMA`) instructions
+///   (and outside any enclosing warp-MMA natural loop), where `ctrl.yield_flag == true`,
+///   `ctrl.write_bar == 7 && ctrl.read_bar == 7`, and `(1..=2).contains(&ctrl.stall)`.
+/// - Clears `ctrl.yield_flag = false` (`hi[45]: 1 -> 0`), optionally raises `S01 -> S02`
+///   under `MinStall2`, and strips `.reuse` operand marks / residue via
+///   [`crate::sync_class::drop_reuse`].
+///
+/// Returns `(flipped_count, reuse_dropped_count)`.
+pub fn apply_sm120_shfl_ffma_y0(
+    insns: &mut [Instruction],
+    mode: Sm120ShflFfmaY0Mode,
+) -> (usize, usize) {
+    let n = insns.len();
+    if n == 0 || !insns.iter().any(|i| i.opcode == "SHFL") {
+        return (0, 0);
+    }
+    let is_any_warp_mma = |op: &str| is_warp_mma(op) || op == "OMMA";
+    let loops = natural_loops(insns);
+    let mut in_tensor_loop = vec![false; n];
+    let mut in_ffma_loop = vec![false; n];
+    for body in loops.values() {
+        let has_mma = (0..n).any(|i| body[i] && is_any_warp_mma(insns[i].opcode.as_str()));
+        if has_mma {
+            for (t, &b) in in_tensor_loop.iter_mut().zip(body) {
+                if b {
+                    *t = true;
+                }
+            }
+        } else {
+            let ffma_cnt = (0..n)
+                .filter(|&i| body[i] && insns[i].opcode == "FFMA")
+                .count();
+            if ffma_cnt >= 4 {
+                for (f, &b) in in_ffma_loop.iter_mut().zip(body) {
+                    if b {
+                        *f = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut flipped = 0usize;
+    let mut reuse_dropped = 0usize;
+    for (i, w) in insns.iter_mut().enumerate() {
+        if !in_ffma_loop[i] || in_tensor_loop[i] || w.hand_sched {
+            continue;
+        }
+        if w.opcode != "FFMA"
+            || !w.ctrl.yield_flag
+            || w.ctrl.write_bar != 7
+            || w.ctrl.read_bar != 7
+            || !(1..=2).contains(&w.ctrl.stall)
+        {
+            continue;
+        }
+        w.ctrl.yield_flag = false;
+        if mode == Sm120ShflFfmaY0Mode::MinStall2 && w.ctrl.stall == 1 {
+            w.ctrl.stall = 2;
+        }
+        if crate::sync_class::drop_reuse(w) {
+            reuse_dropped += 1;
+        }
+        flipped += 1;
+    }
+    (flipped, reuse_dropped)
+}
+
 /// The natural loops of a kernel's text on the flow graph [`nest_words`] describes, each by its
 /// header: the words it holds (the header among them).
 pub(crate) fn natural_loops(insns: &[Instruction]) -> std::collections::BTreeMap<usize, Vec<bool>> {

@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-13 (Opt-in `sm_120`-only 1-bit `yield=0` pass for `FFMA || SHFL` via `SchedConfig`, A118)
+
+- **Implement strictly opt-in `sm_120`-only `CUBIT_SM120_SHFL_FFMA_Y0=1|s2` (`hi[45]: 1 -> 0`) pass wired through `SchedConfig` & `src/pipeline.rs` with zero raw `std::env::var` bypasses** (`src/sched_config.rs`, `src/scheduling_pass.rs`, `src/pipeline.rs`, `tests/cr18_rd5_rd6_silicon_laws.rs`, `docs/KNOWN_ISSUES.md` A118):
+  - Adds `SchedConfig.sm120_shfl_ffma_y0: Option<String>` (`"1"` keeping stalls, `"s2"` raising `S01 -> S02`, `"0"`/unset off) and `scheduling_pass::apply_sm120_shfl_ffma_y0()`, strictly fail-closed on non-SM120 targets and conflicting `CUBIT_FLAG_RULE`, targeting non-`hand_sched`, non-barrier-setter scalar vector `FFMA`s (`stall 1..=2`) inside natural loops with `>= 4` `FFMA`s and `0` warp-MMA ops in kernels containing `SHFL`, clearing `hi[45]` (`yield_flag = false`) and stripping `.reuse` via `sync_class::drop_reuse()`.
+
 ## Unreleased — 2026-12-13 (Single 64-bit-pair URF read port cost model & 4 read-only RD5–RD6 silicon verifier advisories, A117)
 
 - **Model Blackwell's single 64-bit-pair URF read port in `src/sched.rs` and surface 4 read-only RD5–RD6 silicon verifier advisories in `src/legality.rs` with zero ELF byte changes** (`src/sched.rs`, `src/legality.rs`, `tests/cr18_rd5_rd6_silicon_laws.rs`, `docs/KNOWN_ISSUES.md` A117):
