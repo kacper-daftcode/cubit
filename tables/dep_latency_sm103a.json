@@ -1,7 +1,7 @@
 {
   "arch": "sm_103a",
   "schema": 1,
-  "comment": "B300 sm_103a silicon stall-floor dependency table for cubit's opt-in dependency-latency legaliser (CUBIT_SCHED2_LAT=sm103a / CUBIT_DEP_TABLE=sm103a). Built from all 75 silicon-measured K4-L (22/22), K4-L2 (10/10), K4-L3 (13/13; 162 rows), and K4-L4 (30/30; 90 rows; 252 total exported rows) correctness/timing cells at 1 and 8 warps/SMSP (655 360 thread-runs per kernel) plus live B300 silicon soundness guardrails (2026-12-04..2026-12-05). d0/d1/d2 floor semantics: @P guard without yield = 13/11/9/7/5/3 (d0..d5); @UP guard = 10/8/6/4/0/0 (d0..d5); VOTEU -> @UP guard = 5/4/0; R2UR -> vector & UMOV = 10/8/6; R2UR -> uniform = 8/6/4; ULEA -> LDS u1 = 8/6/4; UIADD3 -> UMOV = 6/4/2; UMOV -> UMOV = 0/0/0 (L=1); xread / USHF -> IMAD u2 = 6/4/2; 64-bit CS2R -> IADD3 low/high = 6/4/0 (producer_forms L=6); I2FP -> FMUL = 5/4/0; LEA/IADD3/IMAD -> LDS a1 = 5/4/0; LEA -> STS.128 a0 = 5/3/0 (bare 32-bit STS = 2/0/0, combined STS a0 locked at 5 to prevent 0xe30 STS.128 aliasing; HMUL2 / F2FP.PACK -> STS.128 store data r1h = 2/0/0); IMAD/IMAD.SHL -> LOP3 = 5/3/0; ALU -> IMAD = 5/4/0; LOP3.LUT -> VIADD = 5/4/0; FMUL -> F2FP = 5/3/0; IMAD/VIADD -> VIADD, FFMA2 -> MUFU, FADD2 -> FADD2, FADD -> FMUL2/FFMA, FMUL2 -> IMAD r3, IMAD -> IMAD/FMUL/FFMA, FMA -> FMA, and uniform ALU / UIADD3 -> UIADD3.X carry = 4/3/0; FMNMX3 -> FMNMX3, LOP3 -> ISETP/FSEL, SHF -> F2FP.UNPACK = 4/0/0; IMAD.WIDE low -> R2UR/LEA/LOP3 = 3 vs signed/upper result word -> IADD3/LDG.E/STG.E = 5 (result_high). YIELD HAZARD GUARD (K4-L L5-2 + carry guardrail): never set Y on predicate-to-@P-guard holds (S12..S15) or fixed-latency predicate-carry holds (S03..S11) on sm_103a; dep_stall::apply clears Y on stalls >= 12 and flag_rule::guard_sm103a_carry_yield guards non-frozen sm_103a carry/guard holds at stall >= 3. All 8 UMOV -> BRA.DIV listing pairs remain explicitly unmeasured (hang-risk boundary) and keep conservative defaults. Conservative VOTEU predicate-input soundness floor (A89, 2026-12-06; NOT a K4-L silicon sweep): ISETP/FSETP/DSETP/HSETP2/PLOP3/ELECT/LOP3 -> VOTEU (role p) = 13 (ptxas=13; prevents lowering to defaults.pred_operand=5 after live sm_103a k3_fullreg_prefill Xid 13 @ S05). R2UR / uniform-ALU -> tcgen05 & TMA/bulk-copy sm_103a silicon sweep (A93, 2026-12-07; 25 silicon-measured + 24 conservative sibling cells = +49, 675 -> 724 cells; k4l4_export stays 75/252): R2UR -> 10x {UTCHMMA, UTCQMMA, UTCBAR, UTCCP, UTCATOMSWS, LDTM, UBLKCP, UTMALDG, UTMASTG} Stage-0 L=13 (silicon floor=12, ptxas=13, automatic no-Y on S12..S15), secondary roles L=6..8, and UIADD3 / uniform-ALU -> UTCQMMA u0 L=9 (silicon floor=8, ptxas=9; closes defaults.mma_input=7 < 8 soundness bug). Two-destination LDTM.F32.MAX.STAT.xN tmem[UR] role LDTM:u2 conservative sibling closure (A95, 2026-12-07; +2 conservative cells omitting silicon, 724 -> 726 cells; k4l4_export stays 75/252): R2UR -> LDTM u2 L=13 (sibling LDTM:u1 silicon floor=12) and UIADD3 -> LDTM u2 L=9 (sibling LDTM:u1 silicon floor=8).",
+  "comment": "B300 sm_103a silicon stall-floor dependency table for cubit's opt-in dependency-latency legaliser (CUBIT_SCHED2_LAT=sm103a / CUBIT_DEP_TABLE=sm103a). Built from all 75 silicon-measured K4-L (22/22), K4-L2 (10/10), K4-L3 (13/13; 162 rows), and K4-L4 (30/30; 90 rows; 252 total exported rows) correctness/timing cells at 1 and 8 warps/SMSP (655 360 thread-runs per kernel) plus live B300 silicon soundness guardrails (2026-12-04..2026-12-05). d0/d1/d2 floor semantics: @P guard without yield = 13/11/9/7/5/3 (d0..d5); @UP guard = 10/8/6/4/0/0 (d0..d5); VOTEU -> @UP guard = 5/4/0; R2UR -> vector & UMOV = 10/8/6; R2UR -> uniform = 8/6/4; ULEA -> LDS u1 = 8/6/4; UIADD3 -> UMOV = 6/4/2; UMOV -> UMOV = 0/0/0 (L=1); xread / USHF -> IMAD u2 = 6/4/2; 64-bit CS2R -> IADD3 low/high = 6/4/0 (producer_forms L=6); I2FP -> FMUL = 5/4/0; LEA/IADD3/IMAD -> LDS a1 = 5/4/0; LEA -> STS.128 a0 = 5/3/0 (bare 32-bit STS = 2/0/0, combined STS a0 locked at 5 to prevent 0xe30 STS.128 aliasing; HMUL2 / F2FP.PACK -> STS.128 store data r1h = 2/0/0); IMAD/IMAD.SHL -> LOP3 = 5/3/0; ALU -> IMAD = 5/4/0; LOP3.LUT -> VIADD = 5/4/0; FMUL -> F2FP = 5/3/0; IMAD/VIADD -> VIADD, FFMA2 -> MUFU, FADD2 -> FADD2, FADD -> FMUL2/FFMA, FMUL2 -> IMAD r3, IMAD -> IMAD/FMUL/FFMA, FMA -> FMA, and uniform ALU / UIADD3 -> UIADD3.X carry = 4/3/0; FMNMX3 -> FMNMX3, LOP3 -> ISETP/FSEL, SHF -> F2FP.UNPACK = 4/0/0; IMAD.WIDE low -> R2UR/LEA/LOP3 = 3 vs signed/upper result word -> IADD3/LDG.E/STG.E = 5 (result_high). YIELD HAZARD GUARD (K4-L L5-2 + carry guardrail): never set Y on predicate-to-@P-guard holds (S12..S15) or fixed-latency predicate-carry holds (S03..S11) on sm_103a; dep_stall::apply clears Y on stalls >= 12 and flag_rule::guard_sm103a_carry_yield guards non-frozen sm_103a carry/guard holds at stall >= 3. All 8 UMOV -> BRA.DIV listing pairs remain explicitly unmeasured (hang-risk boundary) and keep conservative defaults. Conservative VOTEU predicate-input soundness floor (A89, 2026-12-06; NOT a K4-L silicon sweep): ISETP/FSETP/DSETP/HSETP2/PLOP3/ELECT/LOP3 -> VOTEU (role p) = 13 (ptxas=13; prevents lowering to defaults.pred_operand=5 after live sm_103a k3_fullreg_prefill Xid 13 @ S05). R2UR / uniform-ALU -> tcgen05 & TMA/bulk-copy sm_103a silicon sweep (A93, 2026-12-07; 25 silicon-measured + 24 conservative sibling cells = +49, 675 -> 724 cells; k4l4_export stays 75/252): R2UR -> 10x {UTCHMMA, UTCQMMA, UTCBAR, UTCCP, UTCATOMSWS, LDTM, UBLKCP, UTMALDG, UTMASTG} Stage-0 L=13 (silicon floor=12, ptxas=13, automatic no-Y on S12..S15), secondary roles L=6..8, and UIADD3 / uniform-ALU -> UTCQMMA u0 L=9 (silicon floor=8, ptxas=9; closes defaults.mma_input=7 < 8 soundness bug). Two-destination LDTM.F32.MAX.STAT.xN tmem[UR] role LDTM:u2 conservative sibling closure (A95, 2026-12-07; +2 conservative cells omitting silicon, 724 -> 726 cells; k4l4_export stays 75/252): R2UR -> LDTM u2 L=13 (sibling LDTM:u1 silicon floor=12) and UIADD3 -> LDTM u2 L=9 (sibling LDTM:u1 silicon floor=8). RD5-RD6 silicon laws (A116, 2026-12-13; +8 silicon FHADD cells 897 -> 905, 792 -> 800 silicon): FHADD/FHADD.BF16 -> {FADD, FFMA, FHADD, FMUL} exact 4c floor (st1..3=FAIL, st4=PASS, 0/2,097,152 IEEE RNE subnormal mismatches, NO FTZ); RD6 #020 also proves R2UR ignores hardware W0..W5/B0..B5 scoreboards on both sm_103a and sm_120 (enforced in dep_stall::left_to_its_barrier).",
   "provenance": {
     "method": "B300 sm_103a silicon stall-floor sweeps (K4-L 22/22 + K4-L2 10/10 + K4-L3 13/13 + K4-L4 30/30 = 75 source cells / 252 exported rows, 2026-12-03..2026-12-05): correctness floors at 1 warp/SMSP and 8 warps/SMSP (655 360 thread-runs/kernel, d0/d1/d2 and guard d0..d5; K4-L4 32/32 100% negative stale-control sensitivity, 0 memcheck errors, 0 probe Xids), closing all 6 safe tensor pairs, 30 additional non-BRA.DIV hot-loop pairs, and 3 live B300 silicon floor guardrails (signed IMAD.WIDE high-word -> LDG.E >= 5 real cycles, LOP3.LUT -> VIADD @ d0 >= 5, IMAD.SHL -> LOP3 @ d1 >= 5/3/0).",
     "k4l3_export": {
@@ -2195,6 +2195,70 @@
       "L": 4,
       "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L4 K4L4_04_ffma2_mufu_r1)",
       "silicon": "K4-L4 K4L4_04_ffma2_mufu_r1: FFMA2 R20, R16.F32x2.HI_LO, R18.F32, R19.F32 -> MUFU.EX2 R24, R20 4/0/0 @1w, 4/3/0 @8w (dirty d0: S03:654976/655360; stale 655360/655360)"
+    },
+    {
+      "producer": "FHADD",
+      "consumer": "FADD",
+      "role": "r1",
+      "L": 4,
+      "basis": "RD5 #018 sm_103a silicon floor 4 (st1..3=FAIL, st4=PASS; 1.00x FP32 pipe, NO FTZ)",
+      "silicon": "RD5 #018 sm_103a: FHADD/FHADD.BF16 -> FP32 ALU exact 4c floor (st1..3=FAIL, st4=PASS; 0/2,097,152 IEEE mismatches)"
+    },
+    {
+      "producer": "FHADD",
+      "consumer": "FADD",
+      "role": "r2",
+      "L": 4,
+      "basis": "RD5 #018 sm_103a silicon floor 4 (st1..3=FAIL, st4=PASS; 1.00x FP32 pipe, NO FTZ)",
+      "silicon": "RD5 #018 sm_103a: FHADD/FHADD.BF16 -> FP32 ALU exact 4c floor (st1..3=FAIL, st4=PASS; 0/2,097,152 IEEE mismatches)"
+    },
+    {
+      "producer": "FHADD",
+      "consumer": "FFMA",
+      "role": "r1",
+      "L": 4,
+      "basis": "RD5 #018 sm_103a silicon floor 4 (st1..3=FAIL, st4=PASS; 1.00x FP32 pipe, NO FTZ)",
+      "silicon": "RD5 #018 sm_103a: FHADD/FHADD.BF16 -> FP32 ALU exact 4c floor (st1..3=FAIL, st4=PASS; 0/2,097,152 IEEE mismatches)"
+    },
+    {
+      "producer": "FHADD",
+      "consumer": "FFMA",
+      "role": "r2",
+      "L": 4,
+      "basis": "RD5 #018 sm_103a silicon floor 4 (st1..3=FAIL, st4=PASS; 1.00x FP32 pipe, NO FTZ)",
+      "silicon": "RD5 #018 sm_103a: FHADD/FHADD.BF16 -> FP32 ALU exact 4c floor (st1..3=FAIL, st4=PASS; 0/2,097,152 IEEE mismatches)"
+    },
+    {
+      "producer": "FHADD",
+      "consumer": "FFMA",
+      "role": "r3",
+      "L": 4,
+      "basis": "RD5 #018 sm_103a silicon floor 4 (st1..3=FAIL, st4=PASS; 1.00x FP32 pipe, NO FTZ)",
+      "silicon": "RD5 #018 sm_103a: FHADD/FHADD.BF16 -> FP32 ALU exact 4c floor (st1..3=FAIL, st4=PASS; 0/2,097,152 IEEE mismatches)"
+    },
+    {
+      "producer": "FHADD",
+      "consumer": "FHADD",
+      "role": "r1",
+      "L": 4,
+      "basis": "RD5 #018 sm_103a silicon floor 4 (st1..3=FAIL, st4=PASS; 1.00x FP32 pipe, NO FTZ)",
+      "silicon": "RD5 #018 sm_103a: FHADD/FHADD.BF16 -> FHADD chain exact 4c floor (st1..3=FAIL, st4=PASS; 0/2,097,152 IEEE mismatches)"
+    },
+    {
+      "producer": "FHADD",
+      "consumer": "FHADD",
+      "role": "r2",
+      "L": 4,
+      "basis": "RD5 #018 sm_103a silicon floor 4 (st1..3=FAIL, st4=PASS; 1.00x FP32 pipe, NO FTZ)",
+      "silicon": "RD5 #018 sm_103a: FHADD/FHADD.BF16 -> FHADD chain exact 4c floor (st1..3=FAIL, st4=PASS; 0/2,097,152 IEEE mismatches)"
+    },
+    {
+      "producer": "FHADD",
+      "consumer": "FMUL",
+      "role": "r1",
+      "L": 4,
+      "basis": "RD5 #018 sm_103a silicon floor 4 (st1..3=FAIL, st4=PASS; 1.00x FP32 pipe, NO FTZ)",
+      "silicon": "RD5 #018 sm_103a: FHADD/FHADD.BF16 -> FP32 ALU exact 4c floor (st1..3=FAIL, st4=PASS; 0/2,097,152 IEEE mismatches)"
     },
     {
       "producer": "FMNMX3",

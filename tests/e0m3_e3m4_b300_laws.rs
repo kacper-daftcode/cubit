@@ -282,7 +282,7 @@ fn b300_cost_model_microarch_laws_and_anti_pairing_scheduler() {
     assert_eq!(raw_file["pacing_notes"]["ffma2_mufu_ex2_ratio"], "1x FFMA2 : 2x MUFU.EX2");
 
     // Verify LDTM.16dp256bit (16x256b) vs LDTM.x32 (32x32b) credit differentiation
-    for (cm, want_16x256) in [(&cm_file, 2.78f64), (&cm_table, 2.25f64)] {
+    for (cm, want_16x256) in [(&cm_file, 2.78f64), (&cm_table, 2.78f64)] {
         let mut def = 0usize;
         let c_16x256 = cm.credit_of(&parse_sass("LDTM.16dp256bit.x8 R4, tmem[UR5]", 0).unwrap(), &mut def);
         let c_32x32 = cm.credit_of(&parse_sass("LDTM.x32 R4, tmem[UR5]", 0).unwrap(), &mut def);

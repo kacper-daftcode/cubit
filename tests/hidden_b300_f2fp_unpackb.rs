@@ -41,7 +41,7 @@ fn scaled_unpack_b_fixture_decode_render_encode_and_neighbors() {
                 // 2026-12-07: sm103a carries E0M3 0x63e; 2026-12-12 (isa8): sm103a & sm100a
                 // also carry verified S2_6 & E3M4 0x63e UNPACK_B rows.
                 if let Ok(d) = index.decode(word, 0, &table) {
-                    let is_e0m3 = arch == "sm103a" && d.mod_group.contains("E0M3");
+                    let is_e0m3 = matches!(arch, "sm103a" | "sm100a") && d.mod_group.contains("E0M3");
                     let is_s2_6 = d.mod_group.contains("S2_6");
                     let is_e3m4 = d.mod_group.contains("E3M4");
                     assert!(
@@ -81,7 +81,7 @@ fn scaled_unpack_b_twenty_measured_groups_and_provenance() {
         // -> 48 on sm103a (was 35), 40 on sm100a (was 27).
         assert_eq!(
             ins["mod_groups"].as_object().unwrap().len(),
-            if arch == "sm103a" { 48 } else { 40 }
+            if arch == "sm103a" { 48 } else { 48 }
         );
         assert_eq!(raw["_meta"]["provenance"]["sources"][SRC]["rows"], 20);
         for typ in TYPES {

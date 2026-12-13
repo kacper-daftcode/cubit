@@ -318,7 +318,7 @@ fn sm120_isetp_s64_and_u64_predicate_floor_6_while_u32_stays_5() {
 fn sm120_b115a_b115b_three_column_law_cells_present_and_enforced() {
     let t: Value = serde_json::from_str(SM120_TABLE).unwrap();
     let cells = t["cells"].as_array().unwrap();
-    assert_eq!(cells.len(), 611, "587 + 24 new b115a/b115b 3-column LAW cells (F2FP.UNPACK->STS r1h gated behind CUBIT_CELL_ROWS; MOV->IADD r1 bridge kept outside base table)");
+    assert_eq!(cells.len(), 627, "611 + 16 RD5-RD6 silicon cells (F2FP.UNPACK->STS r1h gated behind CUBIT_CELL_ROWS; MOV->IADD r1 bridge kept outside base table)");
 
     let find = |p: &str, c: &str, r: &str| {
         cells

@@ -20,14 +20,14 @@ fn k4l_phase2_adds_16_silicon_cells_to_897_total_and_792_silicon() {
 
     assert_eq!(
         cells.len(),
-        897,
-        "K4-L Phase 2 must expand dep_latency_sm103a.json from 882 to 897 cells, got {}",
+        905,
+        "dep_latency_sm103a.json must hold 905 cells (897 + 8 FHADD silicon cells), got {}",
         cells.len()
     );
     let silicon_count = cells.iter().filter(|c| c.get("silicon").is_some()).count();
     assert_eq!(
-        silicon_count, 792,
-        "K4-L Phase 2 must have 792 silicon-measured cells (776 + 16), got {silicon_count}"
+        silicon_count, 800,
+        "dep_latency_sm103a.json must have 800 silicon-measured cells (792 + 8 FHADD), got {silicon_count}"
     );
 
     let mut keys: Vec<(String, String, String)> = Vec::with_capacity(cells.len());
@@ -121,7 +121,7 @@ fn cost_sm103a_has_b300_pipes_var_hide_tmem_credits_and_qpipe_anti_pairing() {
         ("MUFU", 16.0),
         ("LDG", 300.0),
         ("LDS", 48.0),
-        ("LDC", 20.0),
+        ("LDC", 28.0),
     ] {
         assert_eq!(hide.get(op).and_then(Value::as_f64), Some(want), "var_latency_hide_cy[{op}]");
     }

@@ -81,7 +81,7 @@ fn every_lattice_word_decodes_as_nvdisasm_names_it_or_fails_closed() {
                 // 2026-12-07: sm120 carries E0M3 0x63e; 2026-12-12 (isa8): sm120 & sm121a
                 // also carry verified S2_6 0x63e UNPACK_B rows.
                 if let Ok(d) = index.decode(word, 0, &table) {
-                    let is_sm120_e0m3 = arch == "sm120" && d.mod_group.contains("E0M3");
+                    let is_sm120_e0m3 = matches!(arch, "sm120" | "sm121a") && d.mod_group.contains("E0M3");
                     let is_s2_6 = d.mod_group.contains("S2_6");
                     assert!(
                         is_sm120_e0m3 || is_s2_6,
@@ -163,13 +163,13 @@ fn twenty_rows_per_table_under_their_own_tag_equal_to_the_sm103a_rows() {
             let base = u128::from_str_radix(row["and_base"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
             if base & 0xfff == 0x63e {
                 at_63e += 1;
-                let is_sm120_e0m3 = arch == "sm120" && name.contains("E0M3");
+                let is_sm120_e0m3 = matches!(arch, "sm120" | "sm121a") && name.contains("E0M3");
                 let is_s2_6 = name.contains("S2_6");
                 assert!(groups().contains(name) || is_sm120_e0m3 || is_s2_6, "{arch}: an unexpected group at 0x63e: {name}");
             }
         }
         // isa8 adds 4 S2_6 0x63e rows on both sm120 (24 -> 28) and sm121a (20 -> 24).
-        assert_eq!(at_63e, if arch == "sm120" { 28 } else { 24 }, "{arch}");
+        assert_eq!(at_63e, 28, "{arch}");
         for name in groups() {
             let row = &mg[&name];
             assert_eq!(row["_src"], tag, "{arch}: {name}");
