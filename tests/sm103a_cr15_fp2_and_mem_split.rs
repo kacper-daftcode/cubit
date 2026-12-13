@@ -82,7 +82,7 @@ fn sm103a_cr15_1_removes_fp2_resource_keeps_pass0_and_882_cells() {
     let doc: Value =
         serde_json::from_str(&std::fs::read_to_string(TABLE_SM103A).unwrap()).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells");
-    assert_eq!(cells.len(), 882, "all 882 sm_103a cells must remain intact");
+    assert_eq!(cells.len(), 897, "all 897 sm_103a cells must remain intact");
     let res = doc["resources"].as_array().expect("resources");
     assert!(
         !res.iter().any(|r| r["name"] == "fp2"),

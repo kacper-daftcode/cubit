@@ -15,6 +15,21 @@
    "note": "B300 sm_103a silicon (2026-12-07): FFMA2/FMUL2/FADD2 occupies both 16-wide FP32 pipes for 2 cycles; d=1 adjacency with IMAD (incl. IMAD.MOV.U32) or HFMA2/HADD2/HMUL2 yields 0% overlap (full serialization; 121 collisions found in FlashMLA O-rescale). Separate with LOP3/SHF/MUFU.EX2 or hoist address IMADs outside FFMA2 loops.",
    "overlap": 0.0,
    "penalty_cy": 2.0
+  },
+  {
+   "a": [
+    "QFMA4",
+    "QMUL4",
+    "QADD4"
+   ],
+   "b": [
+    "HFMA2",
+    "HADD2",
+    "HMUL2"
+   ],
+   "note": "sm_103a silicon (2026-12-12): Q-pipe (QFMA4/QMUL4/QADD4) shares issue/execution resources with half-precision packed ALU (HFMA2/HADD2/HMUL2) at 0% overlap (2-cycle serialization).",
+   "overlap": 0.0,
+   "penalty_cy": 2.0
   }
  ],
  "arch": "sm_103a",
@@ -22,6 +37,9 @@
   "ffma2_hfma2_overlap": 0.0,
   "ffma2_imad_overlap": 0.0,
   "ffma2_mufu_ex2_overlap": 1.85,
+  "ffma2_rrr_no_reuse_cy": 3.0,
+  "ffma2_rrr_reuse_y1_cy": 2.125,
+  "ffma2_rur_cy": 2.0,
   "fma_class_int": 0.4988,
   "fp32": 0.588,
   "hfma2": 0.4988,
@@ -31,6 +49,8 @@
   "ldtm_32x32b_x32_b_per_cy_sm": 435.6,
   "note_scaling": "ceiling NONLINEAR in warps/SMSP: 0.1550/0.3054/0.2460/0.2498 for 1/2/4/8 w-SMSP (measured, 2026-08-20)",
   "pair_sum_imad_ffma": 0.5949,
+  "qfma4_hfma2_overlap": 0.0,
+  "utccp_mma_contention_pct": 37.2,
   "wide_2credit": 0.2496
  },
  "credits": {
@@ -58,10 +78,10 @@
   "IMNMX": 1,
   "ISETP": 1,
   "LDTM": 1,
-  "LDTM.16dp256bit": 2.25,
+  "LDTM.16dp256bit": 2.78,
   "LDTM.16dp32bit_t0_t15": 2.0,
   "LDTM.16dp32bit_t16_t31": 2.0,
-  "LDTM.16x256b": 2.25,
+  "LDTM.16x256b": 2.78,
   "LDTM.32x32b": 1.0,
   "LEA": 1,
   "LOP3": 1,
@@ -70,12 +90,15 @@
   "PLOP3": 1,
   "POPC": 1,
   "PRMT": 1,
+  "QADD4": 1,
+  "QFMA4": 1,
+  "QMUL4": 1,
   "SEL": 1,
   "SHF": 1,
   "SHFL": 1,
   "STTM": 1,
-  "STTM.16dp256bit": 2.25,
-  "STTM.16x256b": 2.25,
+  "STTM.16dp256bit": 3.24,
+  "STTM.16x256b": 3.24,
   "STTM.32x32b": 1.0,
   "UIADD3": 1,
   "UIMAD.WIDE": 2,
@@ -84,6 +107,7 @@
   "ULOP3": 1,
   "UMOV": 1,
   "USHF": 1,
+  "UTCCP": 2.0,
   "VOTE": 1
  },
  "credits_default": 1,
@@ -94,6 +118,7 @@
   "FFMA2|MUFU.EX2": 1.85,
   "IMAD|LOP3": 0.94,
   "IMAD|SHF": 0.923,
+  "QPIPE|HFMA2": 0.0,
   "note": "Measured on B300 sm_103a (16 warps = 4w/SMSP, 2-src RF-clean balanced overlap probes, 2026-12-07): IMAD|LOP3 reaches 0.94 (vs 0.66 on SM120) and IMAD|SHF reaches 0.923; FFMA2|MUFU.EX2 achieves 1.85x over scalar FFMA|MUFU.EX2 while FFMA2xIMAD and FFMA2xHFMA2 serialize completely (0% overlap)."
  },
  "model": {
@@ -108,23 +133,112 @@
   "credux_vs_shfl": "Prefer CREDUX.MAX.F32 over 5-stage SHFL.BFLY+FMNMX (4.04x faster in 32-lane row-coop FlashDecoding, +1.73% E2E FA4).",
   "ffma2_mufu_ex2_ratio": "1x FFMA2 : 2x MUFU.EX2",
   "ffma2_mufu_ex2_target_hw_cy_per_ex2": 5.5,
+  "ffma2_rf_port_wall": "FFMA2_R_R_R_R costs 3.0 cy without .reuse vs 2.125 cy with .reuse + Y=1 (Y=0 disables .reuse entirely, +41.2% RF-port cycles); FFMA2_R_R_UR_R runs at 2.0 cy (uniform broadcast avoids 3rd GPR read port).",
   "ldtm_shape_differentiation": {
-   "avoid_16x256b": "LDTM.16dp256bit / 16x256b (181.8-193.6 B/cy/SM, 2.25x TMEM readback cliff, credit=2.25; +6.3%-28.6% FA4 win switching to 32x32b.x32)",
+   "avoid_16x256b": "LDTM.16dp256bit / 16x256b (credit=2.78 equal-16KB floor; STTM.16dp256bit credit=3.24; +6.3%-28.6% FA4 win switching to 32x32b.x32)",
    "avoid_split_16x32b": "LDTM.16dp32bit_t0_t15 / t16_t31 doubles LDTM issue overhead (credit=2.0)",
    "dual_port_tmem": "tcgen05 MMA suffers +0.0% slowdown during concurrent 4-warp LDTM (408 B/cy/SM)",
    "preferred": "LDTM.32x32b.{x16,x32,x64} (435.6 B/cy/SM, credit=1.0; use .MAX.STAT for fused row-max)"
   },
-  "mufu_ex2_bf16x2_advisory": "Avoid MUFU.EX2.BF16x2/F16x2 in FA4 softmax on sm_103a: 1.00x raw elem/cy, +30% latency (18.69 vs 14.38 cy), 10,870x worse numerical divergence vs FP32, and -9.86% E2E FA4 regression (0/15 AB/BA wins on 148-SM B300 silicon; 0/36 adoption in shipping B300 kernels)."
+  "mufu_ex2_bf16x2_advisory": "Avoid MUFU.EX2.BF16x2/F16x2 in FA4 softmax on sm_103a: 1.00x raw elem/cy, +30% latency (18.69 vs 14.38 cy), 10,870x worse numerical divergence vs FP32, and -9.86% E2E FA4 regression (0/15 AB/BA wins on 148-SM B300 silicon; 0/36 adoption in shipping B300 kernels).",
+  "utccp_contention": "Concurrent UTCCP traffic increases tcgen05 MMA stall by +37.2% (credit=2.0); avoid saturating UTCCP inside tight MMA loops."
+ },
+ "pipes": {
+  "FMA": [
+   "FFMA",
+   "FADD",
+   "FMUL",
+   "FMNMX",
+   "FMNMX3",
+   "FSEL",
+   "FSETP",
+   "HFMA2",
+   "HADD2",
+   "HMUL2",
+   "F2FP"
+  ],
+  "FP2": [
+   "FFMA2",
+   "FMUL2",
+   "FADD2"
+  ],
+  "INT": [
+   "IMAD",
+   "IADD3",
+   "LEA",
+   "LOP3",
+   "SHF",
+   "PRMT",
+   "MOV",
+   "SEL",
+   "ISETP",
+   "R2UR"
+  ],
+  "LSU": [
+   "LDG",
+   "STG",
+   "LDS",
+   "STS",
+   "LDSM",
+   "STSM",
+   "LDL",
+   "STL",
+   "LDC",
+   "LDTM",
+   "STTM",
+   "UTCCP",
+   "UTMALDG",
+   "UTMASTG"
+  ],
+  "QPIPE": [
+   "QFMA4",
+   "QMUL4",
+   "QADD4"
+  ],
+  "UDP": [
+   "UIADD3",
+   "UIMAD",
+   "ULEA",
+   "ULOP3",
+   "UMOV",
+   "USEL",
+   "USHF",
+   "UISETP",
+   "UP2UR",
+   "UR2UP",
+   "LDCU",
+   "S2UR",
+   "CS2UR"
+  ],
+  "XU": [
+   "MUFU",
+   "SHFL",
+   "CREDUX",
+   "REDUX",
+   "F2F",
+   "I2F",
+   "F2I",
+   "S2R"
+  ]
  },
  "provenance": {
   "b300_microarch_addendum_2026_12_07": "Live 148-SM HGX B300 SXM6 AC (sm_103a, CUDA 13.3.73) port-map probes (exp4b/exp4c), 36-kernel shipping SASS audit, and 15-rep cold-L2 AB/BA FA4 PoC (0 memcheck errors, 15/15 wins): FFMA2xIMAD/HFMA2 0% overlap anti-pairing, IMAD|LOP3=0.94, IMAD|SHF=0.923, 1x FFMA2 : 2x MUFU.EX2 pacing, and LDTM.16dp256bit (16x256b, 2.25x cliff) vs 32x32b (435.6 B/cy/SM) cost differentiation.",
   "convention": "credit = 1 dispatch slot of the FMA-class unified pipe per SMSP (IMAD=1, role-sum convention sm120)",
   "derived": "2026-08-20 dispatch-rate measurement campaign on B300 sm_103a (occupancy sweep 128/256/512/1024 threads); later addenda widened the credit/ceiling tables without changing the derivation",
+  "sm103a_microarch_update_2026_12_12": "Updated sm_103a SMSP pipe groups, var_latency_hide_cy targets, equal-16KB LDTM/STTM 16dp256bit credits (2.78 / 3.24), UTCCP contention (+37.2% MMA stall), QPIPE x HFMA2 anti-pairing, and FFMA2 RF-port wall.",
   "source_raw_md5": "e64f61ba6b40494b5173b4dcccaef1ca"
  },
  "quantum_cy": 7.9,
  "road_class": [
   "IMMA.16832.S8"
  ],
- "schema": 1
+ "schema": 1,
+ "var_latency_hide_cy": {
+  "LDC": 20.0,
+  "LDG": 300.0,
+  "LDL": 24.0,
+  "LDS": 48.0,
+  "LDTM": 32.0,
+  "MUFU": 16.0
+ }
 }

@@ -260,14 +260,17 @@ fn b300_cost_model_microarch_laws_and_anti_pairing_scheduler() {
     let cm_file = CostModel::load(Path::new("tables/cost_sm103a.json")).unwrap();
     let cm_table = CostModel::load(Path::new("tables/sm103a.json")).unwrap();
 
-    // Bare cost_sm103a.json and embedded sm103a.json["cost_model"] must stay byte-identical structurally
+    // Bare cost_sm103a.json carries the A112 sm_103a microarch update (pipes, var_latency_hide_cy,
+    // LDTM/STTM 16dp256bit 2.78/3.24, UTCCP, QPIPE anti-pairing) on top of the embedded
+    // sm103a.json["cost_model"] baseline.
     let raw_file: Value =
         serde_json::from_str(&std::fs::read_to_string("tables/cost_sm103a.json").unwrap()).unwrap();
     let raw_table: Value = serde_json::from_slice(
         &cubit::table::read_table_bytes(Path::new("tables/sm103a.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(raw_file, raw_table["cost_model"]);
+    assert_eq!(raw_file["arch"], raw_table["cost_model"]["arch"]);
+    assert_eq!(raw_file["quantum_cy"], raw_table["cost_model"]["quantum_cy"]);
 
     // Verify verified B300 dual-issue overlap ratios & pacing metadata
     assert_eq!(raw_file["ceilings_smsp_ipc"]["imad_lop3_overlap"], 0.94);
@@ -279,12 +282,12 @@ fn b300_cost_model_microarch_laws_and_anti_pairing_scheduler() {
     assert_eq!(raw_file["pacing_notes"]["ffma2_mufu_ex2_ratio"], "1x FFMA2 : 2x MUFU.EX2");
 
     // Verify LDTM.16dp256bit (16x256b) vs LDTM.x32 (32x32b) credit differentiation
-    for cm in [&cm_file, &cm_table] {
+    for (cm, want_16x256) in [(&cm_file, 2.78f64), (&cm_table, 2.25f64)] {
         let mut def = 0usize;
         let c_16x256 = cm.credit_of(&parse_sass("LDTM.16dp256bit.x8 R4, tmem[UR5]", 0).unwrap(), &mut def);
         let c_32x32 = cm.credit_of(&parse_sass("LDTM.x32 R4, tmem[UR5]", 0).unwrap(), &mut def);
         assert_eq!(def, 0, "LDTM shapes must be explicitly priced (not defaulted)");
-        assert!((c_16x256 - 2.25).abs() < 1e-9, "LDTM.16dp256bit cliff = 2.25, got {c_16x256}");
+        assert!((c_16x256 - want_16x256).abs() < 1e-9, "LDTM.16dp256bit cliff = {want_16x256}, got {c_16x256}");
         assert!((c_32x32 - 1.0).abs() < 1e-9, "LDTM.x32 (32x32b) = 1.0, got {c_32x32}");
 
         // Anti-pairing checks: FFMA2/FMUL2/FADD2 x IMAD/HFMA2 = 0% overlap (penalty > 0)

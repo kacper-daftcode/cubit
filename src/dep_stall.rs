@@ -1888,6 +1888,18 @@ fn raise_linear(
     // stalls land on overlapping words (e.g. ISETP in R2UR -> ISETP -> STTM -> BRA), and skipping
     // never-executed `@!UPT`/`@!PT` pads so S11/S12 stalls stay on the preceding producer rather
     // than dumping onto the pad and leaving unpaced S01 uALU pairs behind.
+    // A112: also prefer placing S03+ increments on non-.reuse neighbors before raising an
+    // FFMA2/FMUL2/FADD2 carrying `.reuse` above S02 (Y=0 disables .reuse on sm_103a, +41.2% RF-port cyc).
+    let is_fp2_reuse = |ins: &Instruction| -> bool {
+        matches!(ins.opcode.as_str(), "FFMA2" | "FMUL2" | "FADD2")
+            && (ins.raw_text.contains(".reuse")
+                || ins.operands.iter().any(|o| {
+                    matches!(
+                        o,
+                        Operand::Reg { reuse: true, .. } | Operand::UReg { reuse: true, .. }
+                    )
+                }))
+    };
     let has_pad = (def..c).any(|k| crate::sync_class::never_executes(&insns[k]));
     let pad_room: u8 = if has_pad {
         (def..c)
@@ -1897,30 +1909,50 @@ fn raise_linear(
     } else {
         0
     };
-    let mut j = c;
-    while deficit > 0 && j > def {
-        j -= 1;
-        if pred[j].len() > 1
-            || (skip_tmem && j == c - 1)
-            || crate::sync_class::never_executes(&insns[j])
-        {
-            continue;
+    for allow_fp2_reuse in [false, true] {
+        if deficit == 0 {
+            break;
         }
-        // When a `@!UPT` pad sits in `(def..c)` and keeping the producer at `<= S11` (yield-safe)
-        // leaves only 1..=2 cycles for the pad (e.g. R2UR S11:Y + @!UPT pad S02:Y -> UTCBAR = 13),
-        // split cleanly instead of pushing the producer to S12:- or dumping S12 on the pad.
-        if has_pad && insns[j].ctrl.stall < 11 {
-            let y_room = 11 - insns[j].ctrl.stall;
-            if deficit > y_room && deficit - y_room <= 2 && deficit - y_room <= pad_room {
-                insns[j].ctrl.stall += y_room;
-                binding[j] = true;
-                rep.raised += 1;
-                rep.added_cycles += y_room as usize;
-                deficit -= y_room;
+        let mut j = c;
+        while deficit > 0 && j > def {
+            j -= 1;
+            if pred[j].len() > 1
+                || (skip_tmem && j == c - 1)
+                || crate::sync_class::never_executes(&insns[j])
+            {
                 continue;
             }
+            if !allow_fp2_reuse && is_fp2_reuse(&insns[j]) {
+                // Keep `.reuse`-bearing FP2 at <= S02 while non-.reuse neighbors still have room.
+                if insns[j].ctrl.stall >= 2 {
+                    continue;
+                }
+                let max_add = (2u8 - insns[j].ctrl.stall).min(room(&insns[j])).min(deficit);
+                if max_add > 0 {
+                    insns[j].ctrl.stall += max_add;
+                    binding[j] = true;
+                    rep.raised += 1;
+                    rep.added_cycles += max_add as usize;
+                    deficit -= max_add;
+                }
+                continue;
+            }
+            // When a `@!UPT` pad sits in `(def..c)` and keeping the producer at `<= S11` (yield-safe)
+            // leaves only 1..=2 cycles for the pad (e.g. R2UR S11:Y + @!UPT pad S02:Y -> UTCBAR = 13),
+            // split cleanly instead of pushing the producer to S12:- or dumping S12 on the pad.
+            if has_pad && insns[j].ctrl.stall < 11 {
+                let y_room = 11 - insns[j].ctrl.stall;
+                if deficit > y_room && deficit - y_room <= 2 && deficit - y_room <= pad_room {
+                    insns[j].ctrl.stall += y_room;
+                    binding[j] = true;
+                    rep.raised += 1;
+                    rep.added_cycles += y_room as usize;
+                    deficit -= y_room;
+                    continue;
+                }
+            }
+            place(j, insns, binding, &mut deficit, rep);
         }
-        place(j, insns, binding, &mut deficit, rep);
     }
     // Pass 2: allow STTM/LDTM at c - 1 and never-executed pads if deficit remains.
     if deficit > 0 && skip_tmem && pred[c - 1].len() <= 1 && !crate::sync_class::never_executes(&insns[c - 1]) {

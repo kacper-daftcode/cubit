@@ -1316,15 +1316,23 @@ fn sm103a_table_carries_conservative_pred_to_voteu_floor_13_cells() {
             .find(|x| x["producer"] == prod && x["consumer"] == "VOTEU" && x["role"] == "p")
             .unwrap_or_else(|| panic!("missing conservative {prod} -> VOTEU p cell in {TABLE_PATH}"));
         assert_eq!(cell["L"].as_u64(), Some(13), "{prod} -> VOTEU p must be L=13");
-        assert!(
-            cell.get("silicon").is_none(),
-            "{prod} -> VOTEU p must NOT claim a K4-L silicon sweep (omit `silicon` field): {cell}"
-        );
-        let basis = cell["basis"].as_str().unwrap_or("");
-        assert!(
-            basis.contains("ptxas=13") && basis.contains("conservative soundness floor"),
-            "{prod} -> VOTEU p basis must honestly document conservative ptxas=13 floor: {basis:?}"
-        );
+        if prod == "ISETP" {
+            // A112 K4-L Phase 2 upgraded `ISETP -> VOTEU p = 13` to silicon-measured provenance.
+            assert!(
+                cell.get("silicon").is_some(),
+                "ISETP -> VOTEU p must carry K4-L Phase 2 silicon provenance: {cell}"
+            );
+        } else {
+            assert!(
+                cell.get("silicon").is_none(),
+                "{prod} -> VOTEU p must NOT claim a K4-L silicon sweep (omit `silicon` field): {cell}"
+            );
+            let basis = cell["basis"].as_str().unwrap_or("");
+            assert!(
+                basis.contains("ptxas=13") && basis.contains("conservative soundness floor"),
+                "{prod} -> VOTEU p basis must honestly document conservative ptxas=13 floor: {basis:?}"
+            );
+        }
     }
     // K4-L..K4-L4 silicon-swept source cell count stays honestly at 75.
     assert_eq!(doc["provenance"]["k4l4_export"]["total_source_cells"].as_u64(), Some(75));
@@ -1562,8 +1570,9 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    // 726 prior cells + A102/A103 (+146 -> 872) + A106 K4-L (-1 mis-roled UTCBAR u1 + 11 measured -> 882).
-    assert_eq!(cells.len(), 882, "expected 882 cells in {TABLE_PATH}, got {}", cells.len());
+    // 726 prior cells + A102/A103 (+146 -> 872) + A106 K4-L (-1 mis-roled UTCBAR u1 + 11 measured -> 882)
+    // + A112 K4-L Phase 2 (+15 new + 1 upgraded silicon -> 897).
+    assert_eq!(cells.len(), 897, "expected 897 cells in {TABLE_PATH}, got {}", cells.len());
     let keys: Vec<(&str, &str, &str)> = cells
         .iter()
         .map(|c| {
@@ -1578,7 +1587,7 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     sorted_keys.sort();
     assert_eq!(keys, sorted_keys, "{TABLE_PATH} cells must stay strictly sorted by (producer, consumer, role)");
     sorted_keys.dedup();
-    assert_eq!(sorted_keys.len(), 882, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
+    assert_eq!(sorted_keys.len(), 897, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
 
     // K4-L..K4-L4 source-cell provenance stays honestly unchanged at 75 source cells / 252 rows.
     let exp = &doc["provenance"]["k4l4_export"];
@@ -1720,7 +1729,7 @@ fn sm103a_table_carries_conservative_ldtm_u2_cells() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    assert_eq!(cells.len(), 882, "expected 882 cells in {TABLE_PATH}, got {}", cells.len());
+    assert_eq!(cells.len(), 897, "expected 897 cells in {TABLE_PATH}, got {}", cells.len());
     let exp = &doc["provenance"]["k4l4_export"];
     assert_eq!(exp["total_source_cells"].as_u64(), Some(75));
     assert_eq!(exp["total_exported_rows"].as_u64(), Some(252));

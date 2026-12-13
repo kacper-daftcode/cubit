@@ -695,7 +695,11 @@ fn schedule_directive_kernel_pre(
             None if table.target_sm() == 103 => DepLatTable::from_json(crate::dep_stall::SM103A_TABLE)?,
             None => DepLatTable::from_json(crate::dep_stall::SM120_TABLE)?,
         };
-        let hints = crate::sched::Tier2CostHints::sm120();
+        let hints = if table.target_sm() == 103 {
+            crate::sched::Tier2CostHints::sm103a()
+        } else {
+            crate::sched::Tier2CostHints::sm120()
+        };
         let pinned_addrs = ref_bytes
             .map(|bytes| positional_eiattr_offsets(bytes, &def.name))
             .unwrap_or_default();

@@ -652,6 +652,10 @@ fn cmd_sched(
                     cubit::sched::CostModel::load(cp)?,
                     cubit::sched::Tier2CostHints::load(cp),
                 ),
+                None if t.target_sm() == 103 => (
+                    cubit::sched::CostModel::from_str_json(cubit::sched::SM103A_COST_MODEL)?,
+                    cubit::sched::Tier2CostHints::sm103a(),
+                ),
                 None => (
                     cubit::sched::CostModel::from_str_json(cubit::sched::SM120_COST_MODEL)?,
                     cubit::sched::Tier2CostHints::sm120(),

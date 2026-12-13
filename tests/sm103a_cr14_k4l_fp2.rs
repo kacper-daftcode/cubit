@@ -100,7 +100,7 @@ fn sm103a_k4l_table_expands_872_to_882_and_adds_fp2_resource() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    assert_eq!(cells.len(), 882, "expected 882 cells in dep_latency_sm103a.json, got {}", cells.len());
+    assert_eq!(cells.len(), 897, "expected 897 cells in dep_latency_sm103a.json, got {}", cells.len());
     let keys: Vec<(&str, &str, &str)> = cells
         .iter()
         .map(|c| {
@@ -115,7 +115,7 @@ fn sm103a_k4l_table_expands_872_to_882_and_adds_fp2_resource() {
     sorted.sort();
     assert_eq!(keys, sorted, "dep_latency_sm103a.json cells must stay strictly sorted");
     sorted.dedup();
-    assert_eq!(sorted.len(), 882, "dep_latency_sm103a.json must have 0 duplicate keys");
+    assert_eq!(sorted.len(), 897, "dep_latency_sm103a.json must have 0 duplicate keys");
 
     // Mis-roled R2UR -> UTCBAR u1=13 must be removed.
     assert!(
