@@ -756,6 +756,12 @@ impl IsaTable {
             .clone()
     }
 
+    /// Borrow the cached decode index directly with zero `Arc::clone` refcount traffic.
+    pub fn decode_index_ref(&self) -> &crate::decoder::DecodeIndex {
+        self.decode_index_cache.0
+            .get_or_init(|| std::sync::Arc::new(crate::decoder::DecodeIndex::build(self)))
+    }
+
     /// Load from a per-modifier-group JSON file.
     /// Load from default location: CUBIT_TABLE env var, then tables/sm120.json.
     pub fn load_default() -> Result<Self> {

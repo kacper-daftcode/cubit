@@ -3484,6 +3484,20 @@ pub fn build_cubin_for_arch(kernels: &[KernelEntry], ef_flags: u32) -> Result<Ve
         .build_no_mercury(kernels)
 }
 
+/// `build_cubin_for_arch` with optional `.nv.global.init` + `.rela.nv.global.init`
+/// exporting `_ZN2mk22g_code_prefetch_nativeE` = `{ uint64_t entry_va; uint64_t code_bytes; }`
+/// (patched via `R_CUDA_64` to `kernels[0]`'s function symbol at offset 0) so
+/// `cuModuleLoadData` + `cuModuleGetGlobal_v2` works natively on standalone cubit cubins.
+pub fn build_cubin_for_arch_with_code_prefetch(
+    kernels: &[KernelEntry],
+    ef_flags: u32,
+    emit_code_prefetch_sym: bool,
+) -> Result<Vec<u8>> {
+    CubinBuilder::new()
+        .with_ef_flags(ef_flags)
+        .build_no_mercury_opts(kernels, emit_code_prefetch_sym)
+}
+
 /// Build a standalone cubin with Mercury sections.
 ///
 /// Only use this when you have a correct Mercury stub (via
@@ -4080,8 +4094,21 @@ impl CubinBuilder {
     /// Layout: NULL, .shstrtab, .strtab, .symtab, .note.nv.tkinfo, .note.nv.cuinfo,
     /// .nv.info, .nv.compat, .nv.info.K, .text.K, .nv.constant0.K
     #[allow(dead_code)]
-    fn build_no_mercury(mut self, kernels: &[KernelEntry]) -> Result<Vec<u8>> {
+    fn build_no_mercury(self, kernels: &[KernelEntry]) -> Result<Vec<u8>> {
+        self.build_no_mercury_opts(kernels, false)
+    }
+
+    /// Mercury-free standalone cubin builder with optional `.nv.global.init` +
+    /// `.rela.nv.global.init` exporting `_ZN2mk22g_code_prefetch_nativeE`.
+    fn build_no_mercury_opts(
+        mut self,
+        kernels: &[KernelEntry],
+        emit_code_prefetch_sym: bool,
+    ) -> Result<Vec<u8>> {
         let n = kernels.len();
+        if emit_code_prefetch_sym && n == 0 {
+            anyhow::bail!("emit_code_prefetch_sym requires at least one kernel");
+        }
 
         // Section indices — exact match with working cubins (no debug_frame, callgraph, rela, shared)
         const IDX_SHSTR: usize = 1;
@@ -4097,7 +4124,12 @@ impl CubinBuilder {
         // Per-kernel .nv.shared.<kernel> at 8+2N+1 .. 8+3N
         let shared_k = |ki: usize| base + 2 * n + 1 + ki;
         let const0_k = |ki: usize| base + 3 * n + 1 + ki; // shifted by N+1
-        let total_sections = base + 4 * n + 1;
+        let idx_global_init = base + 4 * n + 1;
+        let total_sections = if emit_code_prefetch_sym {
+            base + 4 * n + 3
+        } else {
+            base + 4 * n + 1
+        };
 
         // String tables — only sections that working cubins have
         let shn_shstrtab = self.shstrtab.add(".shstrtab");
@@ -4119,6 +4151,16 @@ impl CubinBuilder {
             shn_shared_k.push(self.shstrtab.add(&format!(".nv.shared.{}", k.name)));
         }
         let shn_shared = self.shstrtab.add(".nv.shared.reserved.0");
+        let shn_global_init = if emit_code_prefetch_sym {
+            self.shstrtab.add(".nv.global.init")
+        } else {
+            0
+        };
+        let shn_rela_global_init = if emit_code_prefetch_sym {
+            self.shstrtab.add(".rela.nv.global.init")
+        } else {
+            0
+        };
 
         // Compute max shared size for PT_LOAD RW memsz
         let max_shared: u64 = kernels
@@ -4128,14 +4170,37 @@ impl CubinBuilder {
             .unwrap_or(0)
             .max(0x40);
 
-        // Symtab layout matching working tungsten cubins:
-        // [0]=null, [1]=.note.tkinfo, [2]=.note.cuver, [3..3+N-1]=.text.K section syms,
-        // [3+N..3+2N-1]=func syms (GLOBAL), [3+2N..3+3N-1]=.nv.constant0 section syms,
-        // [3+3N..3+4N-1]=.nv.shared.K section syms (for kernels with shared_size > 0)
-        let first_global = (3 + n) as u32;
-        let func_sym_idx = |ki: usize| 3 + n + ki;
-        let const0_sym_idx = |ki: usize| 3 + 2 * n + ki;
-        let _shared_sym_idx = |ki: usize| 3 + 3 * n + ki;
+        // Symtab layout:
+        // - Standard (emit_code_prefetch_sym == false): matches working tungsten cubins verbatim.
+        // - Code-prefetch (emit_code_prefetch_sym == true): strict ELF64 local-before-global
+        //   ordering so cuModuleGetGlobal_v2 finds `_ZN2mk22g_code_prefetch_nativeE` in the
+        //   global slice `[first_global..]`.
+        let first_global: u32 = if emit_code_prefetch_sym {
+            (4 + 3 * n) as u32
+        } else {
+            (3 + n) as u32
+        };
+        let func_sym_idx = |ki: usize| {
+            if emit_code_prefetch_sym {
+                4 + 3 * n + ki
+            } else {
+                3 + n + ki
+            }
+        };
+        let const0_sym_idx = |ki: usize| {
+            if emit_code_prefetch_sym {
+                3 + n + ki
+            } else {
+                3 + 2 * n + ki
+            }
+        };
+        let _shared_sym_idx = |ki: usize| {
+            if emit_code_prefetch_sym {
+                3 + 2 * n + ki
+            } else {
+                3 + 3 * n + ki
+            }
+        };
 
         let mut sn_funcs = Vec::new();
         for k in kernels {
@@ -4149,6 +4214,14 @@ impl CubinBuilder {
         for k in kernels {
             sn_shared.push(self.strtab.add(&format!(".nv.shared.{}", k.name)));
         }
+        let (sn_global_init, sn_code_prefetch) = if emit_code_prefetch_sym {
+            (
+                self.strtab.add(".nv.global.init"),
+                self.strtab.add("_ZN2mk22g_code_prefetch_nativeE"),
+            )
+        } else {
+            (0, 0)
+        };
 
         // Build EIATTR data
         let global_info_data: Vec<u8> = {
@@ -4250,25 +4323,73 @@ impl CubinBuilder {
         for ki in 0..n {
             sym!(0, 0, 0, 0x03, 0, text_k(ki));
         }
-        // GLOBAL: kernel function syms
-        for ki in 0..n {
+        if emit_code_prefetch_sym {
+            // locals: .nv.constant0.K, .nv.shared.K, .nv.global.init section syms
+            for (ki, sn) in sn_const0.iter().enumerate() {
+                sym!(*sn, 0u64, 0u64, 0x03, 0, const0_k(ki));
+            }
+            for ki in 0..n {
+                sym!(sn_shared[ki], 0u64, 0u64, 0x03, 0, shared_k(ki));
+            }
+            sym!(sn_global_init, 0u64, 0u64, 0x03, 0, idx_global_init);
+            // GLOBAL: kernel function syms
+            for ki in 0..n {
+                sym!(
+                    sn_funcs[ki],
+                    0u64,
+                    text_data[ki].len() as u64,
+                    0x12,
+                    0x10,
+                    text_k(ki)
+                );
+            }
+            // GLOBAL OBJECT: _ZN2mk22g_code_prefetch_nativeE (16B in .nv.global.init)
             sym!(
-                sn_funcs[ki],
+                sn_code_prefetch,
                 0u64,
-                text_data[ki].len() as u64,
-                0x12,
-                0x10,
-                text_k(ki)
+                16u64,
+                0x11, // (STB_GLOBAL << 4) | STT_OBJECT
+                0x00,
+                idx_global_init
             );
+        } else {
+            // GLOBAL: kernel function syms
+            for ki in 0..n {
+                sym!(
+                    sn_funcs[ki],
+                    0u64,
+                    text_data[ki].len() as u64,
+                    0x12,
+                    0x10,
+                    text_k(ki)
+                );
+            }
+            // locals: .nv.constant0.K section syms
+            for (ki, sn) in sn_const0.iter().enumerate() {
+                sym!(*sn, 0u64, 0u64, 0x03, 0, const0_k(ki));
+            }
+            // locals: .nv.shared.K section syms (for kernels with shared_size > 0)
+            for ki in 0..n {
+                sym!(sn_shared[ki], 0u64, 0u64, 0x03, 0, shared_k(ki));
+            }
         }
-        // locals: .nv.constant0.K section syms
-        for (ki, sn) in sn_const0.iter().enumerate() {
-            sym!(*sn, 0u64, 0u64, 0x03, 0, const0_k(ki));
-        }
-        // locals: .nv.shared.K section syms (for kernels with shared_size > 0)
-        for ki in 0..n {
-            sym!(sn_shared[ki], 0u64, 0u64, 0x03, 0, shared_k(ki));
-        }
+
+        // Optional .nv.global.init (16B: { entry_va=0, code_bytes=text_len }) +
+        // .rela.nv.global.init (R_CUDA_64 = type 2 pointing to func_sym_idx(0) at offset 0).
+        let (global_init_data, rela_global_init_data) = if emit_code_prefetch_sym {
+            const R_CUDA_64: u64 = 2;
+            let mut gi = Vec::with_capacity(16);
+            gi.extend_from_slice(&0u64.to_le_bytes());
+            gi.extend_from_slice(&(text_data[0].len() as u64).to_le_bytes());
+            let mut rela = Vec::with_capacity(24);
+            rela.extend_from_slice(&0u64.to_le_bytes()); // r_offset = 0
+            let r_info: u64 = ((func_sym_idx(0) as u64) << 32) | R_CUDA_64;
+            rela.extend_from_slice(&r_info.to_le_bytes()); // r_info
+            rela.extend_from_slice(&0i64.to_le_bytes()); // r_addend = 0
+            (gi, rela)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         // Assemble sections in working cubin order
         type Sec = (u32, u32, u64, Vec<u8>, u64, u32, u32, u64);
@@ -4412,13 +4533,34 @@ impl CubinBuilder {
                 0
             );
         }
+        if emit_code_prefetch_sym {
+            sec!(
+                shn_global_init,
+                SHT_PROGBITS,
+                SHF_WRITE | SHF_ALLOC,
+                global_init_data.clone(),
+                8,
+                0,
+                0,
+                0
+            );
+            sec!(
+                shn_rela_global_init,
+                SHT_RELA,
+                SHF_INFO_LINK,
+                rela_global_init_data,
+                8,
+                IDX_SYMTAB as u32,
+                idx_global_init as u32,
+                24
+            );
+        }
 
         assert_eq!(sections.len(), total_sections);
 
         // Program headers: placed right after ELF header (offset 0x40).
-        // Layout: PHDR(self) + LOAD(text) + LOAD(notes) + LOAD(const0)
-        // Matches working tungsten cubins (4 segments for 1 kernel).
-        let n_phdrs: u16 = (1 + n + 1 + 1 + n) as u16; // +1 for shared RW
+        // Layout: PHDR(self) + LOAD(text) + LOAD(notes) + LOAD(shared RW) + LOAD(const0) [+ LOAD(.nv.global.init)]
+        let n_phdrs: u16 = (1 + n + 1 + 1 + n + usize::from(emit_code_prefetch_sym)) as u16;
         let ph_offset: u64 = 64; // right after ELF header
         let ph_table_size = (n_phdrs as u64) * 56;
 
@@ -4599,6 +4741,15 @@ impl CubinBuilder {
             write_ph(&mut buf, phi, PT_LOAD, PF_R, c_off, c_sz, c_sz, 8);
             phi += 1;
         }
+
+        // PT_LOAD RW for .nv.global.init
+        if emit_code_prefetch_sym {
+            let g_off = sec_offsets[idx_global_init];
+            let g_sz = global_init_data.len() as u64;
+            write_ph(&mut buf, phi, PT_LOAD, PF_R | PF_W, g_off, g_sz, g_sz, 8);
+            phi += 1;
+        }
+        assert_eq!(phi, n_phdrs as usize);
 
         Ok(buf)
     }

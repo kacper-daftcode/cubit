@@ -101,6 +101,13 @@ pub fn with_enabled<R>(val: bool, f: impl FnOnce() -> R) -> R {
     crate::sched_config::with_config(&cfg, f)
 }
 
+/// Alias for [`with_enabled`]: execute `f` with `sync_class::enabled()` set to `on`
+/// via the unified thread-local [`crate::sched_config::SchedConfig`], without touching
+/// process-global environment variables.
+pub fn with_sync_classes<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_enabled(on, f)
+}
+
 /// `CUBIT_SYNC_CLASSES=1` (from the active thread-local [`crate::sched_config::SchedConfig`]
 /// or process environment).
 pub fn enabled() -> bool {
@@ -809,6 +816,15 @@ pub const STORE_UNIFORM_OPERAND_HOLD: u8 = 7;
 /// 1 cycle on two card models; the rule keeps the vendor's 4.
 pub const SHARED_LOAD_BASE_HOLD: u8 = 4;
 
+fn reader_may_hold(reader: &Instruction) -> bool {
+    let r = reader.opcode.as_str();
+    crate::scheduling_pass::is_warp_mma(r)
+        || crate::scheduling_pass::is_store(r)
+        || (r == "LDS" && reader.ctrl.read_bar == 7)
+        || (r.starts_with('U') && r != "UMOV")
+        || r == "ISETP"
+}
+
 /// Raises stalls until every overwriter stands `hold_need` cycles behind the readers in front of
 /// it on the straight-line text (a transfer that cannot fall through ends the walk; the stall of
 /// the last schedulable instruction in front of the overwriter carries the difference). Runs
@@ -816,15 +832,28 @@ pub const SHARED_LOAD_BASE_HOLD: u8 = 4;
 /// distances. Returns `(overwriters moved, cycles added)`.
 pub fn hold_operands(insns: &mut [Instruction]) -> (usize, u32) {
     const WINDOW: usize = 12;
+    let n = insns.len();
+    if n < 2 {
+        return (0, 0);
+    }
+    let may_hold: Vec<bool> = insns.iter().map(reader_may_hold).collect();
+    if !may_hold.iter().any(|&h| h) {
+        return (0, 0);
+    }
+    let mut uses_cache: Vec<Option<Vec<RegKey>>> = vec![None; n];
     let (mut moved, mut cycles) = (0usize, 0u32);
-    for j in 1..insns.len() {
+    for j in 1..n {
+        let start = j.saturating_sub(WINDOW);
+        if !may_hold[start..j].iter().any(|&h| h) {
+            continue;
+        }
         let defs = crate::scheduling_pass::dest_regs(&insns[j]);
         if defs.is_empty() {
             continue;
         }
         let mut short: u8 = 0;
         let mut d: u32 = 0;
-        for i in (j.saturating_sub(WINDOW)..j).rev() {
+        for i in (start..j).rev() {
             d += insns[i].ctrl.stall as u32;
             if d >= MMA_OPERAND_HOLD as u32 {
                 break;
@@ -833,12 +862,18 @@ pub fn hold_operands(insns: &mut [Instruction]) -> (usize, u32) {
             if matches!(op, "EXIT" | "RET" | "BRX" | "JMX") || (op == "BRA" && !crate::cfg_flow::is_conditional(&insns[i])) {
                 break;
             }
-            let mut uses = crate::scheduling_pass::src_regs(&insns[i]);
-            for k in store_uniform_operands(&insns[i]) {
-                if !uses.contains(&k) {
-                    uses.push(k);
-                }
+            if !may_hold[i] {
+                continue;
             }
+            let uses = uses_cache[i].get_or_insert_with(|| {
+                let mut u = crate::scheduling_pass::src_regs(&insns[i]);
+                for k in store_uniform_operands(&insns[i]) {
+                    if !u.contains(&k) {
+                        u.push(k);
+                    }
+                }
+                u
+            });
             for key in defs.iter().filter(|k| uses.contains(k)) {
                 if let Some(h) = hold_need(&insns[i], &insns[j], *key) {
                     if (h as u32) > d {
@@ -851,7 +886,7 @@ pub fn hold_operands(insns: &mut [Instruction]) -> (usize, u32) {
             continue;
         }
         // the nearest instruction in front of the overwriter that this schedule owns
-        let Some(c) = (j.saturating_sub(WINDOW)..j).rev().find(|&c| !insns[c].hand_sched && insns[c].ctrl.stall as u32 + short as u32 <= 15) else {
+        let Some(c) = (start..j).rev().find(|&c| !insns[c].hand_sched && insns[c].ctrl.stall as u32 + short as u32 <= 15) else {
             continue;
         };
         insns[c].ctrl.stall += short;
@@ -884,6 +919,14 @@ pub fn certified_xfer(insn: &Instruction) -> Option<Xfer> {
     use crate::pred_liveness::{pred_xfer, XferMode};
     let rx = crate::reg_liveness::reg_xfer(insn);
     let px = pred_xfer(insn, XferMode::Strict);
+    certified_xfer_from(insn, &rx, &px)
+}
+
+pub(crate) fn certified_xfer_from(
+    insn: &Instruction,
+    rx: &crate::reg_liveness::RegXfer,
+    px: &crate::pred_liveness::PredXfer,
+) -> Option<Xfer> {
     if !rx.known || !px.known {
         return None;
     }

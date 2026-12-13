@@ -303,12 +303,14 @@ fn t234_5_donor_ur_form_law() {
         let got = decode(&t, mk(w96, ctl)).unwrap_or_else(|e| panic!("HOLE {glyph}: {e}"));
         assert_eq!(&got, glyph, "donor UR-form law broke @{ctl:#x}");
     }
-    // graft corners (arb234z): the donor UR row pins b88=1/b81=b82=b83=0 in
-    // and_base -> every off-cell word stays a fail-closed HOLE on purpose
+    // graft corners (arb234z): sm100a keeps the donor UR stub (b88=1/b81=b82=b83=0 pinned in
+    // and_base -> off-cell words stay fail-closed), while sm103a promoted FFMA2_R_R_UR_R in
+    // exp05 Gap 3 with full nvdisasm-verified E2/L1a FP32x2 fields across bits 81..88.
+    let t100 = tab("tables/sm100a.json");
     for b in [81u32, 82, 83, 88] {
         assert!(
-            decode(&t, mk(W ^ (1u128 << b), 0x100fe200)).is_err(),
-            "UR-form corner b{b} must stay fail-closed on the donor table"
+            decode(&t100, mk(W ^ (1u128 << b), 0x100fe200)).is_err(),
+            "UR-form corner b{b} must stay fail-closed on the sm100a donor table"
         );
     }
 }

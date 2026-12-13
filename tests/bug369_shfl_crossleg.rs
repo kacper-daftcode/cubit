@@ -51,6 +51,7 @@ const T25_FAIL_CLOSED_SM10X: &[u128] = &[
 /// the immediate forms, the unused immediate window [57:40] of the register form, the stray bit 53 on the `_R_II` form; nvdisasm
 /// prints the same text with or without it), fail closed instead of decoding through the tolerant harvest row. 0 corpus words
 /// carry those bits (GB10 91 927 / 91 927, B300 85 721 / 85 792 unchanged).
+#[allow(dead_code)]
 const T25_FAIL_CLOSED_SM121A: &[u128] = &[
     0x000e64000000000004201f0009127989u128,
     0x000e6400000c000004201f0009127989u128,

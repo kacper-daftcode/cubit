@@ -712,15 +712,20 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
 /// [Rn.U32+URm] (no register pair). LDG desc pairs stay unconstrained on
 /// purpose: odd-base ENL2-load is 066-kand flaky, asm does not reject.
 fn apply_desc_addr_pair_align(insn: &Instruction, spans: &mut [RegSpan]) {
-    let mods = crate::table::extract_mod_group(&insn.raw_text);
     // Guards mirrored 1:1 (encoder.rs): BUG-076 covers STG with ELL2/EFL2
     // exempt; BUG-078 covers ATOMG/REDG with .EL exempt (single-offset desc
     // mode [Rn.U32+URm], no register pair in the word at all). ATOM/ATOMS/
     // RED and all LDG carry no encoder guard -> no allocator constraint
     // either (066-kand flaky-park documented in the guards).
     let covered = match insn.opcode.as_str() {
-        "STG" => !mods.split(',').any(|m| m == "ELL2" || m == "EFL2"),
-        "ATOMG" | "REDG" => !mods.split(',').any(|m| m == "EL"),
+        "STG" => !insn
+            .modifiers
+            .iter()
+            .any(|m| matches!(m.strip_prefix('.').unwrap_or(m), "ELL2" | "EFL2")),
+        "ATOMG" | "REDG" => !insn
+            .modifiers
+            .iter()
+            .any(|m| m.strip_prefix('.').unwrap_or(m) == "EL"),
         _ => false,
     };
     if !covered {

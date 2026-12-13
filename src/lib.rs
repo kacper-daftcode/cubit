@@ -39,6 +39,7 @@ pub mod ir;
 pub mod legality;
 pub mod load_top;
 pub mod mercury;
+pub mod microjit;
 pub mod parser;
 pub mod pipeline;
 pub mod pred_liveness;

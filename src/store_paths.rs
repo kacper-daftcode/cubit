@@ -192,30 +192,11 @@ pub(crate) fn waits(ins: &Instruction) -> u8 {
     wm
 }
 
-/// The general registers an instruction writes: the scheduler's operand model, and — it lists
-/// only the first register of some multi-register results (`LDSM.….4` writes four, `CS2R` a
-/// pair) — the footprints of the register allocator's sm_120 target, which were measured.
-fn gpr_dests(ins: &Instruction) -> Vec<u8> {
-    let mut v: Vec<u8> = sp::dest_regs(ins)
-        .into_iter()
-        .filter(|(u, r)| !*u && *r < sp::PRED_KEY)
-        .map(|(_, r)| r as u8)
-        .collect();
-    let x = crate::ra_target::target_xfer(crate::ra_target::RaTarget::Sm120, ins);
-    if x.known {
-        for r in x.rdefs {
-            if !v.contains(&r) {
-                v.push(r);
-            }
-        }
-    }
-    v
-}
-
 /// The predicates P0..P6 (bits `0..7`) and UP0..UP6 (bits `7..14`) an instruction writes, as a mask.
 /// Combines `sp::dest_regs`, `pred_liveness::pred_xfer(Strict)`, `sync_class::result_pred`, and
 /// explicit predicate-writing opcodes (`R2P`, `UR2UP`, `UPLOP3`, `UFSETP`, `DSETP`, `HSETP2`, etc.)
 /// so kills remain sound even when `CUBIT_SYNC_CLASSES` is unset.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pred_dests(ins: &Instruction) -> u16 {
     let mut m = 0u16;
     for (u, r) in sp::dest_regs(ins) {
@@ -263,6 +244,83 @@ pub(crate) fn pred_dests(ins: &Instruction) -> u16 {
 /// Bitmask selecting uniform predicates `UP0..UP6` (bits `7..14`).
 const UPRED_MASK: u16 = ((1u16 << NPRED) - 1) << NPRED;
 
+/// Stack-allocated successor list for `Flow::succ_mode` (0..=2 successors avoid heap allocation).
+pub(crate) enum SmallSucc {
+    Inline { items: [(usize, Facts); 2], len: u8 },
+    Many(Vec<(usize, Facts)>),
+}
+
+impl SmallSucc {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline { items: [(0, Facts::default()); 2], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (usize, Facts)) {
+        match self {
+            Self::Inline { items, len } => {
+                let l = *len as usize;
+                if l < 2 {
+                    items[l] = item;
+                    *len = (l + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(4);
+                    v.push(items[0]);
+                    v.push(items[1]);
+                    v.push(item);
+                    *self = Self::Many(v);
+                }
+            }
+            Self::Many(v) => v.push(item),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len == 0,
+            Self::Many(v) => v.is_empty(),
+        }
+    }
+}
+
+pub(crate) enum SmallSuccIter {
+    Inline { items: [(usize, Facts); 2], idx: u8, len: u8 },
+    Many(std::vec::IntoIter<(usize, Facts)>),
+}
+
+impl Iterator for SmallSuccIter {
+    type Item = (usize, Facts);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline { items, idx, len } => {
+                if *idx < *len {
+                    let item = items[*idx as usize];
+                    *idx += 1;
+                    Some(item)
+                } else {
+                    None
+                }
+            }
+            Self::Many(it) => it.next(),
+        }
+    }
+}
+
+impl IntoIterator for SmallSucc {
+    type Item = (usize, Facts);
+    type IntoIter = SmallSuccIter;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Inline { items, len } => SmallSuccIter::Inline { items, idx: 0, len },
+            Self::Many(v) => SmallSuccIter::Many(v.into_iter()),
+        }
+    }
+}
+
 pub(crate) struct Flow<'a> {
     insns: &'a [Instruction],
     addr2idx: HashMap<u32, usize>,
@@ -273,27 +331,156 @@ pub(crate) struct Flow<'a> {
     /// Must-hold predicate facts on entry to each instruction (forward intersection from entry 0).
     /// Unreachable instructions hold `Facts::default()`.
     must: Vec<Facts>,
+    /// Precomputed 256-bit GPR destination mask per instruction (`gpr_dests(ins)`).
+    gpr_dest_mask: Vec<[u64; 4]>,
+    /// Precomputed predicate destination mask per instruction (`pred_dests(ins)`).
+    pred_dests: Vec<u16>,
     /// Memoized predicate-kill mask reachable from producer `pidx` (`None` = hit `FACT_STATE_BUDGET`).
     written_cache: RefCell<HashMap<usize, Option<u16>>>,
 }
 
 impl<'a> Flow<'a> {
     pub(crate) fn new(insns: &'a [Instruction]) -> Self {
-        let mut addr2idx = HashMap::new();
-        for (i, ins) in insns.iter().enumerate() {
-            let a = if ins.addr > 0 || i == 0 { ins.addr } else { (i * 16) as u32 };
-            addr2idx.entry(a).or_insert(i);
+        let n = insns.len();
+        let mut has_bra = false;
+        let mut has_indirect = false;
+        let mut has_branch_fact = false;
+        for ins in insns {
+            match ins.opcode.as_str() {
+                "BRA" => {
+                    has_bra = true;
+                    if !has_branch_fact && branch_pred_need(ins).is_some() {
+                        has_branch_fact = true;
+                    }
+                }
+                "EXIT" => {
+                    if !has_branch_fact && branch_pred_need(ins).is_some() {
+                        has_branch_fact = true;
+                    }
+                }
+                "BRX" | "BRXU" | "JMX" | "JMXU" => has_indirect = true,
+                _ => {}
+            }
         }
-        let indirect = crate::cfg_flow::Cfg::build(insns).indirect_targets;
+        let addr2idx = if has_bra {
+            let mut map = HashMap::with_capacity(n);
+            for (i, ins) in insns.iter().enumerate() {
+                let a = if ins.addr > 0 || i == 0 { ins.addr } else { (i * 16) as u32 };
+                map.entry(a).or_insert(i);
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+        let indirect = if has_indirect {
+            crate::cfg_flow::Cfg::build(insns).indirect_targets
+        } else {
+            Vec::new()
+        };
+        let mut gpr_dest_mask = Vec::with_capacity(n);
+        let mut pred_dests_vec = Vec::with_capacity(n);
+        for ins in insns {
+            let rx = crate::reg_liveness::reg_xfer(ins);
+            let px = crate::pred_liveness::pred_xfer(ins, crate::pred_liveness::XferMode::Strict);
+            let dests = sp::dest_regs_with_xfer(ins, &rx, &px);
+            let mut gmask = [0u64; 4];
+            let mut pmask = 0u16;
+            for (u, r) in dests {
+                if !u && r < sp::PRED_KEY {
+                    let rb = r as usize;
+                    gmask[rb >> 6] |= 1u64 << (rb & 63);
+                } else if !u && (sp::PRED_KEY..sp::PRED_KEY + NPRED as u16).contains(&r) {
+                    pmask |= 1u16 << (r - sp::PRED_KEY);
+                } else if u && (sp::UPRED_KEY..sp::UPRED_KEY + NPRED as u16).contains(&r) {
+                    pmask |= 1u16 << (NPRED as u16 + (r - sp::UPRED_KEY));
+                }
+            }
+            if rx.known {
+                for &r in &rx.rdefs {
+                    let rb = r as usize;
+                    gmask[rb >> 6] |= 1u64 << (rb & 63);
+                }
+                // Mirror ra_target::target_xfer(RaTarget::Sm120, ins) extra rdefs.
+                if let Some(crate::ir::Operand::Reg { num, .. }) = ins.operands.first() {
+                    if *num != 255 {
+                        let op = ins.opcode.as_str();
+                        if (op == "CS2R" && !ins.modifiers.iter().any(|x| x == ".32"))
+                            || (op == "LDSM" && ins.modifiers.iter().any(|x| x == ".2"))
+                        {
+                            for off in 0..2u8 {
+                                if let Some(r) = num.checked_add(off).filter(|&r| r < 255) {
+                                    let rb = r as usize;
+                                    gmask[rb >> 6] |= 1u64 << (rb & 63);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if px.known {
+                for &p in &px.defs {
+                    if p < NPRED {
+                        pmask |= 1u16 << p;
+                    }
+                }
+                for &up in &px.udefs {
+                    if up < NPRED {
+                        pmask |= 1u16 << (NPRED + up);
+                    }
+                }
+            } else {
+                for o in &ins.operands {
+                    match o {
+                        crate::ir::Operand::Pred { num, .. } if *num < NPRED => pmask |= 1u16 << *num,
+                        crate::ir::Operand::UPred { num, .. } if *num < NPRED => pmask |= 1u16 << (NPRED + *num),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((u, p)) = crate::sync_class::result_pred(ins) {
+                if p < NPRED {
+                    pmask |= 1u16 << (if u { NPRED + p } else { p });
+                }
+            }
+            match ins.opcode.as_str() {
+                "R2P" => pmask |= (1u16 << NPRED) - 1,
+                "UR2UP" => pmask |= ((1u16 << NPRED) - 1) << NPRED,
+                _ => {}
+            }
+            gpr_dest_mask.push(gmask);
+            pred_dests_vec.push(pmask);
+        }
         let mut flow = Flow {
             insns,
             addr2idx,
             indirect,
-            must: vec![Facts::default(); insns.len()],
+            must: vec![Facts::default(); n],
+            gpr_dest_mask,
+            pred_dests: pred_dests_vec,
             written_cache: RefCell::new(HashMap::new()),
         };
-        flow.compute_must_facts();
+        if has_branch_fact {
+            flow.compute_must_facts();
+        }
         flow
+    }
+
+    #[inline]
+    fn writes_gpr(&self, i: usize, reg: u8) -> bool {
+        (self.gpr_dest_mask[i][(reg >> 6) as usize] >> (reg & 63)) & 1 != 0
+    }
+
+    fn gpr_dests_sorted(&self, i: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (wi, &word) in self.gpr_dest_mask[i].iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                out.push(((wi << 6) + tz) as u8);
+                w &= w - 1;
+            }
+        }
+        out
     }
 
     fn compute_must_facts(&mut self) {
@@ -346,9 +533,9 @@ impl<'a> Flow<'a> {
             return cached;
         }
         let fp = self.entry_facts_for(pidx);
-        let mut written = pred_dests(&self.insns[pidx]);
+        let mut written = self.pred_dests[pidx];
         let mut seen: HashSet<(usize, Facts)> = HashSet::new();
-        let mut work: Vec<(usize, Facts)> = self.succ(pidx, fp, true);
+        let mut work: Vec<(usize, Facts)> = self.succ(pidx, fp, true).into_iter().collect();
         let res = loop {
             let Some((j, f)) = work.pop() else {
                 break Some(written);
@@ -360,7 +547,7 @@ impl<'a> Flow<'a> {
                 break None;
             }
             if executes(&self.insns[j], f) && !crate::sync_class::never_executes(&self.insns[j]) {
-                written |= pred_dests(&self.insns[j]);
+                written |= self.pred_dests[j];
             }
             for next in self.succ(j, f, true) {
                 if !seen.contains(&next) {
@@ -392,7 +579,7 @@ impl<'a> Flow<'a> {
         if contra == 0 {
             return false;
         }
-        if (contra & !pred_dests(&self.insns[pidx])) == 0 {
+        if (contra & !self.pred_dests[pidx]) == 0 {
             return false;
         }
         let Some(written) = self.written_after(pidx) else {
@@ -404,17 +591,17 @@ impl<'a> Flow<'a> {
     /// The instructions that can follow `i` on a path with `facts`, each with the facts that hold
     /// there. `correlate == false` forgets the predicates (every conditional branch has both
     /// outcomes).
-    pub(crate) fn succ(&self, i: usize, facts: Facts, correlate: bool) -> Vec<(usize, Facts)> {
+    pub(crate) fn succ(&self, i: usize, facts: Facts, correlate: bool) -> SmallSucc {
         self.succ_mode(i, facts, if correlate { Correlate::All } else { Correlate::None })
     }
 
     /// Like [`Flow::succ`], with explicit 3-tier [`Correlate`] mode (`All` -> `PredOnly` -> `None`).
-    pub(crate) fn succ_mode(&self, i: usize, facts: Facts, mode: Correlate) -> Vec<(usize, Facts)> {
+    pub(crate) fn succ_mode(&self, i: usize, facts: Facts, mode: Correlate) -> SmallSucc {
         let ins = &self.insns[i];
-        let facts = facts.without(pred_dests(ins));
+        let facts = facts.without(self.pred_dests[i]);
         let next = (i + 1 < self.insns.len()).then_some(i + 1);
         let op = ins.opcode.as_str();
-        let mut out = Vec::with_capacity(2);
+        let mut out = SmallSucc::new();
         match op {
             "BRA" | "EXIT" => {
                 // Constant-false guard (`@!PT` / `@!UPT`) or `BRA.U !UPT`: never taken / never exits.
@@ -424,7 +611,9 @@ impl<'a> Flow<'a> {
                             matches!(o, crate::ir::Operand::UPred { num, neg } if *num >= NPRED && *neg)
                         }));
                 if never_taken {
-                    out.extend(next.map(|j| (j, facts)));
+                    if let Some(j) = next {
+                        out.push((j, facts));
+                    }
                     return out;
                 }
                 let target = if op == "BRA" {
@@ -452,35 +641,57 @@ impl<'a> Flow<'a> {
                 match branch_pred_need(ins) {
                     Some((n, need)) if mode == Correlate::All || (mode == Correlate::PredOnly && n < NPRED) => {
                         if facts.get(n).is_none_or(|v| v == need) {
-                            out.extend(target.map(|t| (t, facts.with(n, need))));
+                            if let Some(t) = target {
+                                out.push((t, facts.with(n, need)));
+                            }
                         }
                         if facts.get(n).is_none_or(|v| v != need) {
-                            out.extend(next.map(|j| (j, facts.with(n, !need))));
+                            if let Some(j) = next {
+                                out.push((j, facts.with(n, !need)));
+                            }
                         }
                     }
                     Some(_) => {
-                        out.extend(target.map(|t| (t, facts)));
-                        out.extend(next.map(|j| (j, facts)));
+                        if let Some(t) = target {
+                            out.push((t, facts));
+                        }
+                        if let Some(j) = next {
+                            out.push((j, facts));
+                        }
                     }
                     None if guard_need(ins).is_some() || other_condition => {
-                        out.extend(target.map(|t| (t, facts)));
-                        out.extend(next.map(|j| (j, facts)));
+                        if let Some(t) = target {
+                            out.push((t, facts));
+                        }
+                        if let Some(j) = next {
+                            out.push((j, facts));
+                        }
                     }
                     None => {
                         // unconditional: the target only (EXIT: the path ends).
-                        out.extend(target.map(|t| (t, facts)));
+                        if let Some(t) = target {
+                            out.push((t, facts));
+                        }
                     }
                 }
             }
             // a dispatch through a register: every block only such a branch can reach, and the
             // block behind it (the dispatch base: the first case follows the branch)
             "BRX" | "BRXU" | "JMX" | "JMXU" => {
-                out.extend(self.indirect.iter().map(|&t| (t, facts)));
-                out.extend(next.map(|j| (j, facts)));
+                for &t in &self.indirect {
+                    out.push((t, facts));
+                }
+                if let Some(j) = next {
+                    out.push((j, facts));
+                }
             }
             // a return, a jump to an absolute address: no target in this text, the walk ends here
             "JMP" | "RET" => {}
-            _ => out.extend(next.map(|j| (j, facts))),
+            _ => {
+                if let Some(j) = next {
+                    out.push((j, facts));
+                }
+            }
         }
         out
     }
@@ -530,7 +741,7 @@ impl<'a> Flow<'a> {
             }
             let hit = hit || w & soft != 0;
             let is_shuffle = ins.opcode == "SHFL";
-            if !is_shuffle && executes(ins, f) && gpr_dests(ins).contains(&reg) {
+            if !is_shuffle && executes(ins, f) && self.writes_gpr(i, reg) {
                 let e = found.entry(i).or_insert((d, !hit));
                 e.0 = e.0.min(d);
                 e.1 |= !hit;
@@ -585,7 +796,7 @@ impl<'a> Flow<'a> {
             if waits(ins) & barriers != 0 {
                 continue;
             }
-            if executes(ins, f) && gpr_dests(ins).contains(&reg) {
+            if executes(ins, f) && self.writes_gpr(i, reg) {
                 found.entry(i).and_modify(|e| *e = (*e).min(d)).or_insert(d);
                 continue;
             }
@@ -627,7 +838,22 @@ fn copy_addr_gprs(ins: &Instruction) -> (Vec<u8>, Vec<u8>) {
 /// read-barrier probe's view; without it a store nobody armed is not looked at, as in the
 /// scoreboard simulation.
 pub fn unwaited_store_overwrites(insns: &[Instruction], bare_too: bool) -> Vec<StorePathFinding> {
+    let has_candidate = insns.iter().any(|ins| {
+        (sp::is_store(ins.opcode.as_str()) || ins.opcode == "LDGSTS")
+            && (bare_too || ins.ctrl.read_bar < sp::NUM_BARRIERS as u8)
+    });
+    if !has_candidate {
+        return Vec::new();
+    }
     let flow = Flow::new(insns);
+    unwaited_store_overwrites_with_flow(&flow, insns, bare_too)
+}
+
+pub(crate) fn unwaited_store_overwrites_with_flow(
+    flow: &Flow<'_>,
+    insns: &[Instruction],
+    bare_too: bool,
+) -> Vec<StorePathFinding> {
     let mut out = Vec::new();
     for (s, ins) in insns.iter().enumerate() {
         let is_copy = ins.opcode == "LDGSTS";
@@ -751,7 +977,14 @@ pub struct RewriteFinding {
 /// stores' read barriers, with the same predicate correlation, dispatches and limits). A
 /// producer reached again by its own loop with nobody having waited is a pair with itself.
 pub fn unwaited_rewrites(insns: &[Instruction]) -> Vec<RewriteFinding> {
+    if !insns.iter().any(|ins| ins.ctrl.write_bar < sp::NUM_BARRIERS as u8) {
+        return Vec::new();
+    }
     let flow = Flow::new(insns);
+    unwaited_rewrites_with_flow(&flow, insns)
+}
+
+pub(crate) fn unwaited_rewrites_with_flow(flow: &Flow<'_>, insns: &[Instruction]) -> Vec<RewriteFinding> {
     let mut out = Vec::new();
     for (s, ins) in insns.iter().enumerate() {
         let wb = ins.ctrl.write_bar;
@@ -765,17 +998,18 @@ pub fn unwaited_rewrites(insns: &[Instruction]) -> Vec<RewriteFinding> {
         // the register allocator's footprints and, under `CUBIT_SYNC_CLASSES`, in the
         // scheduler's completed model too; the scheduler's own convention has the family right
         // (BUG-482): the register behind the predicate, at the access width, nothing for `RZ`.
-        let mut regs: Vec<u8> = if matches!(ins.opcode.as_str(), "ATOM" | "ATOMG" | "ATOMS") {
-            sp::dest_regs_plain(ins)
+        let regs: Vec<u8> = if matches!(ins.opcode.as_str(), "ATOM" | "ATOMG" | "ATOMS") {
+            let mut v: Vec<u8> = sp::dest_regs_plain(ins)
                 .into_iter()
                 .filter(|(u, r)| !*u && *r < sp::PRED_KEY)
                 .map(|(_, r)| r as u8)
-                .collect()
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
         } else {
-            gpr_dests(ins)
+            flow.gpr_dests_sorted(s)
         };
-        regs.sort_unstable();
-        regs.dedup();
         if regs.is_empty() {
             continue;
         }
@@ -884,7 +1118,17 @@ pub struct ShuffleSourceFinding {
 /// predicate correlation, dispatches and limits). An overwriter that is itself a shuffle is no
 /// pair: the vendor's assembler chains shuffles through one register 4 cycles apart.
 pub fn unwaited_shuffle_sources(insns: &[Instruction]) -> Vec<ShuffleSourceFinding> {
+    if !insns.iter().any(|ins| ins.opcode == "SHFL") {
+        return Vec::new();
+    }
     let flow = Flow::new(insns);
+    unwaited_shuffle_sources_with_flow(&flow, insns)
+}
+
+pub(crate) fn unwaited_shuffle_sources_with_flow(
+    flow: &Flow<'_>,
+    insns: &[Instruction],
+) -> Vec<ShuffleSourceFinding> {
     let mut out = Vec::new();
     for (s, ins) in insns.iter().enumerate() {
         if ins.opcode != "SHFL" {
@@ -1365,7 +1609,7 @@ impl<'a> Flow<'a> {
         };
         // the flagged word's own write counts: the next reader through the slot gets the value
         // the word read, not the one it wrote
-        let w0 = if executed && gpr_dests(&self.insns[s]).contains(&reg) { s } else { NONE };
+        let w0 = if executed && self.writes_gpr(s, reg) { s } else { NONE };
         let d0 = self.insns[s].ctrl.stall as u32;
         let first = self.succ_mode(s, facts, mode);
         out.to_end |= first.is_empty();
@@ -1389,7 +1633,7 @@ impl<'a> Flow<'a> {
                 _ => (f, f),
             };
             let d2 = d + ins.ctrl.stall as u32;
-            let writes = gpr_dests(ins).contains(&reg);
+            let writes = self.writes_gpr(i, reg);
             let mut ended = false;
             let mut push = |heap: &mut BinaryHeap<Reverse<Item>>, facts: Facts, w2: usize, kind2: u8| {
                 let next = self.succ_mode(i, facts, mode);

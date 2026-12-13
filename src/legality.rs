@@ -29,9 +29,42 @@ fn text(insns: &[Instruction], i: usize) -> String {
     insns[i].raw_text.trim().to_string()
 }
 
-/// The JSON object of one kernel (see the module documentation).
-pub fn report(kernel: &str, insns: &[Instruction], table: Option<&IsaTable>, dep_table: &DepLatTable) -> Value {
-    report_inner(kernel, insns, table, dep_table, crate::sb_flow::enabled())
+/// Typed read-only legality findings of one kernel (avoids duplicate `store_paths` walks
+/// and allows callers like `microjit` to evaluate pass/fail without building a full JSON tree).
+pub(crate) struct LegalityCheck {
+    pub rep: sp::VerifyReport,
+    pub sb: Vec<sp::ScoreboardFinding>,
+    pub store_paths: Vec<store_paths::StorePathFinding>,
+    pub viol: Vec<dep_stall::Violation>,
+    pub blind: Vec<(usize, &'static str)>,
+}
+
+/// Run the three read-only legality checks once on a shared `store_paths::Flow`.
+pub(crate) fn check_typed(
+    insns: &[Instruction],
+    table: Option<&IsaTable>,
+    dep_table: &DepLatTable,
+) -> LegalityCheck {
+    check_typed_with_dep_verified(insns, table, dep_table, false)
+}
+
+/// Run the read-only legality checks, skipping redundant `dep_stall::check` ONLY when the caller
+/// formally verified `dep_stall::apply` exited with `unresolved.is_empty()` and no stall or
+/// scoreboard barrier (`write_bar`/`read_bar`/`wait_mask`) changed downward afterward.
+pub(crate) fn check_typed_with_dep_verified(
+    insns: &[Instruction],
+    table: Option<&IsaTable>,
+    dep_table: &DepLatTable,
+    dep_already_verified_monotone: bool,
+) -> LegalityCheck {
+    let (rep, sb, store_paths) = sp::verify_scoreboard_findings_full(insns, table);
+    let viol = if dep_already_verified_monotone {
+        Vec::new()
+    } else {
+        dep_stall::check(insns, dep_table)
+    };
+    let blind = dep_stall::blind_spots(insns);
+    LegalityCheck { rep, sb, store_paths, viol, blind }
 }
 
 /// Environment-free variant of [`report`] taking explicit `sync_classes` and `include_flow`
@@ -50,19 +83,33 @@ pub fn report_with_config(
         ..Default::default()
     };
     crate::scheduling_pass::with_env_free_config(&scfg, || {
-        report_inner(kernel, insns, table, dep_table, include_flow)
+        let data = check_typed(insns, table, dep_table);
+        format_report_inner(kernel, insns, table, dep_table, &data, include_flow)
     })
 }
 
-fn report_inner(
+/// Format precomputed [`LegalityCheck`] findings into the canonical `cubit-legality-1` JSON object.
+pub(crate) fn format_report(
     kernel: &str,
     insns: &[Instruction],
     table: Option<&IsaTable>,
     dep_table: &DepLatTable,
+    data: &LegalityCheck,
+) -> Value {
+    format_report_inner(kernel, insns, table, dep_table, data, crate::sb_flow::enabled())
+}
+
+fn format_report_inner(
+    kernel: &str,
+    insns: &[Instruction],
+    table: Option<&IsaTable>,
+    dep_table: &DepLatTable,
+    data: &LegalityCheck,
     include_flow: bool,
 ) -> Value {
-    let (rep, sb) = sp::verify_scoreboard_findings(insns, table);
-    let scoreboard: Vec<Value> = sb
+    let rep = &data.rep;
+    let scoreboard: Vec<Value> = data
+        .sb
         .iter()
         .map(|f| {
             json!({
@@ -72,7 +119,8 @@ fn report_inner(
         })
         .collect();
 
-    let paths: Vec<Value> = store_paths::unwaited_store_overwrites(insns, false)
+    let paths: Vec<Value> = data
+        .store_paths
         .iter()
         .map(|f| {
             json!({
@@ -85,7 +133,7 @@ fn report_inner(
         })
         .collect();
 
-    let viol = dep_stall::check(insns, dep_table);
+    let viol = &data.viol;
     let cells = viol.iter().filter(|v| !v.defaulted && v.kind == "raw").count();
     let arm = viol.iter().filter(|v| v.kind == "barrier-arm").count();
     let res = viol.iter().filter(|v| v.kind != "raw").count() - arm;
@@ -99,7 +147,8 @@ fn report_inner(
             })
         })
         .collect();
-    let blind: Vec<Value> = dep_stall::blind_spots(insns)
+    let blind: Vec<Value> = data
+        .blind
         .iter()
         .map(|(i, why)| json!({"at": i, "text": text(insns, *i), "why": why}))
         .collect();
@@ -160,6 +209,12 @@ fn report_inner(
         });
     }
     line
+}
+
+/// The JSON object of one kernel (see the module documentation).
+pub fn report(kernel: &str, insns: &[Instruction], table: Option<&IsaTable>, dep_table: &DepLatTable) -> Value {
+    let data = check_typed(insns, table, dep_table);
+    format_report(kernel, insns, table, dep_table, &data)
 }
 
 /// The `reuse` object of a kernel's line: the operand-reuse flags of its final words on every path
