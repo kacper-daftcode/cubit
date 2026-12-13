@@ -151,6 +151,9 @@ pub struct Options {
     /// non-barrier-arming `IADD.64` at `S02`, defer Clause (3) by 1 instruction so
     /// `insns[i + 1]` takes the single `Y=0` reset (never forcing unrelated `IADD.64`s).
     pub iadd64_lookahead: bool,
+    /// Minimum stall count for Clause (2) (`PlainHold`, `CR17-R6`): default `3`, opt-in `4`
+    /// via `:hold4` (e.g. `auto:hold4`, `1:keep_reuse:hold4`).
+    pub hold_min_stall: u8,
 }
 
 impl Options {
@@ -167,6 +170,7 @@ impl Options {
             clause_one: true,
             preserve_reuse: false,
             iadd64_lookahead: false,
+            hold_min_stall: 3,
         }
     }
 
@@ -181,10 +185,16 @@ impl Options {
         self.iadd64_lookahead = v;
         self
     }
+
+    /// Return a copy with `hold_min_stall` set to `v` (default `3`, opt-in `4` via `:hold4`).
+    pub const fn with_hold_min_stall(mut self, v: u8) -> Self {
+        self.hold_min_stall = v;
+        self
+    }
 }
 
-/// Parsed `CUBIT_FLAG_RULE` request including optional `CR15-R4`/`CR16-R1` occupancy gate,
-/// `.reuse` preservation, and 1-instruction `IADD.64` lookahead for Clause (3).
+/// Parsed `CUBIT_FLAG_RULE` request including optional `CR15-R4`/`CR16-R1`/`CR17-R6` occupancy gate,
+/// `.reuse` preservation, 1-instruction `IADD.64` lookahead for Clause (3), and `:hold4` threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     pub kinds: StripKinds,
@@ -193,17 +203,23 @@ pub struct Request {
     /// Minimum effective register count required before applying the rule (`0` = always apply;
     /// `64` under `CUBIT_FLAG_RULE=auto`, protecting high-occupancy `regcount <= 63` kernels).
     pub min_regcount: usize,
+    /// Minimum stall count for Clause (2) (`PlainHold`, default `3`; `:hold4` sets `4`).
+    pub hold_min_stall: u8,
 }
 
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.min_regcount >= 64 && self.preserve_reuse && self.kinds == StripKinds::ALL {
-            f.write_str("auto")
+            f.write_str("auto")?;
         } else if self.preserve_reuse {
-            write!(f, "{}:keep_reuse", self.kinds)
+            write!(f, "{}:keep_reuse", self.kinds)?;
         } else {
-            write!(f, "{}", self.kinds)
+            write!(f, "{}", self.kinds)?;
         }
+        if self.hold_min_stall >= 4 {
+            write!(f, ":hold{}", self.hold_min_stall)?;
+        }
+        Ok(())
     }
 }
 
@@ -305,39 +321,59 @@ pub fn request() -> Result<Option<StripKinds>, String> {
 }
 
 /// Parse a `CUBIT_FLAG_RULE` value including `auto` (`regcount >= 64` + Clause (3) `.reuse`
-/// preservation, `CR15-R4`) and `<kinds>:keep_reuse` (explicit Clause (3) `.reuse` preservation),
-/// delegating classic values (`1`, `none`, `alu,mma,nop`) verbatim to [`parse_value`].
+/// preservation, `CR15-R4`), `<kinds>:keep_reuse` (explicit Clause (3) `.reuse` preservation),
+/// and `:hold4` (`PlainHold` threshold `st >= 4`, `CR17-R6`), delegating classic values
+/// (`1`, `none`, `alu,mma,nop`) verbatim to [`parse_value`].
 pub fn parse_request(raw: &str) -> Result<Option<Request>, String> {
     let v = raw.trim();
     if v.is_empty() || v == "0" {
         return Ok(None);
     }
-    if v == "auto" {
+    let mut parts = v.split(':');
+    let base = parts.next().unwrap_or("").trim();
+    let mut keep_reuse_suffix = false;
+    let mut hold_min_stall: u8 = 3;
+    for suf in parts {
+        match suf.trim() {
+            "keep_reuse" => {
+                if keep_reuse_suffix {
+                    return Err(format!("CUBIT_FLAG_RULE={raw:?}: duplicate `:keep_reuse` suffix"));
+                }
+                keep_reuse_suffix = true;
+            }
+            "hold4" => {
+                if hold_min_stall == 4 {
+                    return Err(format!("CUBIT_FLAG_RULE={raw:?}: duplicate `:hold4` suffix"));
+                }
+                hold_min_stall = 4;
+            }
+            other => {
+                return Err(format!(
+                    "CUBIT_FLAG_RULE={raw:?}: unknown modifier `:{other}` (expected `:keep_reuse` and/or `:hold4`)"
+                ));
+            }
+        }
+    }
+    if base == "auto" {
         return Ok(Some(Request {
             kinds: StripKinds::ALL,
             preserve_reuse: true,
             iadd64_lookahead: true,
             min_regcount: 64,
+            hold_min_stall,
         }));
     }
-    if let Some(base) = v.strip_suffix(":keep_reuse") {
-        let Some(kinds) = parse_value(base)? else {
-            return Err(format!(
-                "CUBIT_FLAG_RULE={raw:?}: empty base before `:keep_reuse` (expected `1:keep_reuse` or `<kinds>:keep_reuse`)"
-            ));
-        };
-        return Ok(Some(Request {
-            kinds,
-            preserve_reuse: true,
-            iadd64_lookahead: true,
-            min_regcount: 0,
-        }));
-    }
-    Ok(parse_value(v)?.map(|kinds| Request {
+    let Some(kinds) = parse_value(base)? else {
+        return Err(format!(
+            "CUBIT_FLAG_RULE={raw:?}: empty or disabled base `{base}` before modifier suffix"
+        ));
+    };
+    Ok(Some(Request {
         kinds,
-        preserve_reuse: false,
-        iadd64_lookahead: false,
+        preserve_reuse: keep_reuse_suffix,
+        iadd64_lookahead: keep_reuse_suffix,
         min_regcount: 0,
+        hold_min_stall,
     }))
 }
 
@@ -479,7 +515,10 @@ pub fn evaluate_with_options(
         let st = insn.ctrl.stall;
         let clause = if opts.clause_one && (st == 0 || st >= 12) {
             Clause::Range
-        } else if plain_eligible && st >= 3 {
+        } else if plain_eligible
+            && st >= opts.hold_min_stall
+            && (!opts.preserve_reuse || st >= 4 || !has_reuse(insn))
+        {
             Clause::PlainHold
         } else if opts.nop_after_15
             && opts.kinds.nop
@@ -500,10 +539,16 @@ pub fn evaluate_with_options(
         } else {
             Clause::Keep
         };
+        let reuse_suppressed_c3 = clause == Clause::Keep
+            && plain_eligible
+            && st == 2
+            && c >= opts.cycle_threshold
+            && opts.preserve_reuse
+            && has_reuse(insn);
         let y = clause.yield_flag();
         out.push(Decision { yield_flag: y, clause, c_before });
         prev_yield = y;
-        if !y {
+        if !y || reuse_suppressed_c3 {
             c = 0;
         } else if !(opts.skip_never_executed && is_never_executed(insn)) {
             c = c.saturating_add(st as u32);
@@ -549,13 +594,16 @@ pub fn apply_with_options(
         }
         let k = kind(insn);
         let st = insn.ctrl.stall;
-        let final_yield = if insn.hand_sched {
-            insn.ctrl.yield_flag
+        let (final_yield, reuse_suppressed_c3) = if insn.hand_sched {
+            (insn.ctrl.yield_flag, false)
         } else {
             let plain_eligible = opts.kinds.contains(k) && (!opts.barrier_keeps_flag || !arms_barrier(insn));
             let clause = if opts.clause_one && (st == 0 || st >= 12) {
                 Clause::Range
-            } else if plain_eligible && st >= 3 {
+            } else if plain_eligible
+                && st >= opts.hold_min_stall
+                && (!opts.preserve_reuse || st >= 4 || !has_reuse(insn))
+            {
                 Clause::PlainHold
             } else if opts.nop_after_15
                 && opts.kinds.nop
@@ -576,6 +624,12 @@ pub fn apply_with_options(
             } else {
                 Clause::Keep
             };
+            let suppressed = clause == Clause::Keep
+                && plain_eligible
+                && st == 2
+                && c >= opts.cycle_threshold
+                && opts.preserve_reuse
+                && has_reuse(insn);
             match clause {
                 Clause::Range => rep.c1 += 1,
                 Clause::PlainHold => rep.c2 += 1,
@@ -595,12 +649,12 @@ pub fn apply_with_options(
             if !want && drop_reuse(insn) {
                 rep.reuse_dropped += 1;
             }
-            want
+            (want, suppressed)
         };
         prev_stall = st;
         prev_yield = final_yield;
         prev_is_branch = k == Kind::Branch;
-        if !final_yield {
+        if !final_yield || reuse_suppressed_c3 {
             c = 0;
         } else if !(opts.skip_never_executed && is_never_executed(insn)) {
             c = c.saturating_add(st as u32);

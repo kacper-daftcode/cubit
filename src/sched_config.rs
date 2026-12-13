@@ -149,6 +149,12 @@ pub struct SchedConfig {
     /// `CUBIT_SHFL_STS_RB_ELIDE`: opt-in redundant same-BB `SHFL`/`STS :R` elision and `Wide` `LDS`/`MUFU` anti-aliasing (`CR16-R3`).
     #[serde(default)]
     pub shfl_sts_rb_elide: Option<bool>,
+    /// `CUBIT_LDS_DEBATCH`: opt-in staggered-consumer `LDS`/`MUFU` de-batching gated on `regcount >= 64` (`CR17-R3`).
+    #[serde(default)]
+    pub lds_debatch: Option<bool>,
+    /// `CUBIT_SETTLE_SHFL_MUFU`: opt-in settling of non-recycling same-pipe `SHFL`/`MUFU` recycle drains on `sm_120` (`CR17-R5`).
+    #[serde(default)]
+    pub settle_shfl_mufu: Option<bool>,
     /// `CUBIT_SB_SM120`: `"v5"`, `"1"`, or `"0"`.
     #[serde(default, deserialize_with = "de_opt_mode_string")]
     pub sb_sm120: Option<String>,
@@ -257,6 +263,8 @@ impl SchedConfig {
             dram_wave_coalesce: env_bool_eq1("CUBIT_DRAM_WAVE_COALESCE"),
             ldg_samebase_rb: env_bool_tri("CUBIT_LDG_SAMEBASE_RB"),
             shfl_sts_rb_elide: env_bool_eq1("CUBIT_SHFL_STS_RB_ELIDE"),
+            lds_debatch: env_bool_eq1("CUBIT_LDS_DEBATCH"),
+            settle_shfl_mufu: env_bool_eq1("CUBIT_SETTLE_SHFL_MUFU"),
             sb_sm120: std::env::var("CUBIT_SB_SM120").ok(),
             sb_no_early_alias: std::env::var("CUBIT_SB_NO_EARLY_ALIAS").ok(),
             rb_skip_immutable: env_bool_eq1("CUBIT_RB_SKIP_IMMUTABLE"),
@@ -323,6 +331,8 @@ impl SchedConfig {
             "CUBIT_DRAM_WAVE_COALESCE" => bool_to_01(self.dram_wave_coalesce),
             "CUBIT_LDG_SAMEBASE_RB" => bool_to_01(self.ldg_samebase_rb),
             "CUBIT_SHFL_STS_RB_ELIDE" => bool_to_01(self.shfl_sts_rb_elide),
+            "CUBIT_LDS_DEBATCH" => bool_to_01(self.lds_debatch),
+            "CUBIT_SETTLE_SHFL_MUFU" => bool_to_01(self.settle_shfl_mufu),
             "CUBIT_SB_SM120" => self.sb_sm120.clone(),
             "CUBIT_SB_NO_EARLY_ALIAS" => self.sb_no_early_alias.clone(),
             "CUBIT_RB_SKIP_IMMUTABLE" => bool_to_01(self.rb_skip_immutable),
@@ -548,6 +558,36 @@ mod tests {
             assert_eq!(crate::sb_dealias::dram_wave_coalesce_request(), Ok(false));
             assert_eq!(crate::sb_dealias::ldg_samebase_rb_request(), Ok(None));
             assert_eq!(crate::flag_rule::request_opts(), Ok(None));
+        });
+    }
+
+    #[test]
+    fn cr17_knobs_json_and_thread_local_scoping() {
+        let v = json!({
+            "sync_classes": true,
+            "wait_policy": true,
+            "lds_debatch": true,
+            "settle_shfl_mufu": true,
+            "flag_rule": "auto:hold4"
+        });
+        let cfg = SchedConfig::from_json_value(&v).unwrap();
+        assert_eq!(cfg.lds_debatch, Some(true));
+        assert_eq!(cfg.settle_shfl_mufu, Some(true));
+        assert_eq!(cfg.flag_rule.as_deref(), Some("auto:hold4"));
+
+        with_config(&cfg, || {
+            assert_eq!(crate::sb_dealias::lds_debatch_request(), Ok(true));
+            assert_eq!(crate::scheduling_pass::settle_shfl_mufu_request(), Ok(true));
+            let fr = crate::flag_rule::request_opts().unwrap().unwrap();
+            assert_eq!(fr.hold_min_stall, 4);
+            assert_eq!(fr.min_regcount, 64);
+            assert!(fr.preserve_reuse);
+        });
+
+        let cfg_off = SchedConfig::default();
+        with_config(&cfg_off, || {
+            assert_eq!(crate::sb_dealias::lds_debatch_request(), Ok(false));
+            assert_eq!(crate::scheduling_pass::settle_shfl_mufu_request(), Ok(false));
         });
     }
 }

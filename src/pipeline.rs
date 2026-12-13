@@ -820,6 +820,12 @@ fn schedule_directive_kernel_pre(
     if let Err(e) = crate::sb_dealias::shfl_sts_rb_elide_request() {
         bail!(e);
     }
+    if let Err(e) = crate::sb_dealias::lds_debatch_request() {
+        bail!(e);
+    }
+    if let Err(e) = scheduling_pass::settle_shfl_mufu_request() {
+        bail!(e);
+    }
 
     let flag_rule = match crate::flag_rule::request_opts() {
         Err(e) => bail!(e),
@@ -1423,7 +1429,9 @@ fn schedule_directive_kernel_pre(
                 .and_then(|cubin| crate::wait_drained::constants_of(&cubin, &def.name));
             crate::wait_drained::put_constants(constants);
         }
-        scheduling_pass::reallocate_barriers(&mut insns_with_ctrl, Some(table));
+        scheduling_pass::with_kernel_regcount(def.resources.regcount, || {
+            scheduling_pass::reallocate_barriers(&mut insns_with_ctrl, Some(table));
+        });
         if let Some((mode, r)) = scheduling_pass::take_kind_report() {
             if verbose {
                 let names = |v: &[(bool, usize)]| -> String {
@@ -1478,8 +1486,12 @@ fn schedule_directive_kernel_pre(
             }
         }
         if scheduling_pass::mem_stall_from_table() {
-            let (lowered, kept, alone) =
-                scheduling_pass::settle_recycle_drains(&mut insns_with_ctrl);
+            let settle_sm = table.target_sm() == 120
+                && scheduling_pass::settle_shfl_mufu_request().unwrap_or(false);
+            let (lowered, kept, alone) = scheduling_pass::settle_recycle_drains_with_opts(
+                &mut insns_with_ctrl,
+                settle_sm,
+            );
             if verbose && lowered + kept + alone > 0 {
                 println!(
                     "  {}: recycle drain: {} word(s) keep the retirement stall (producers in flight on the barrier that are not a measured set), {} take the table's value, {} left as a later pass set them",
@@ -1809,7 +1821,8 @@ fn schedule_directive_kernel_post(
                     crate::flag_rule::label_set(&def.labels, &sk.insns, def.instructions.len());
                 let opts = crate::flag_rule::Options::new(fr.kinds)
                     .with_preserve_reuse(fr.preserve_reuse)
-                    .with_iadd64_lookahead(fr.iadd64_lookahead);
+                    .with_iadd64_lookahead(fr.iadd64_lookahead)
+                    .with_hold_min_stall(fr.hold_min_stall);
                 let rep = crate::flag_rule::apply_with_options(&mut sk.insns, &labels, opts);
                 if table.target_sm() != 120 {
                     for insn in sk.insns.iter_mut().filter(|x| !x.hand_sched) {
