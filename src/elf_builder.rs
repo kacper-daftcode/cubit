@@ -3559,6 +3559,13 @@ pub struct RebuildResources {
     /// to an instruction with the exact same 12-bit opcode in the rebuilt code, or
     /// if `.rela.text.<kernel>` is non-empty on a length-changed kernel).
     pub relocate_positional_metadata: bool,
+    /// Full-ISA-decoded minimum safe `EIATTR_REGCOUNT` per kernel (including
+    /// multi-register operand spans and the SM120/SM103a BUG-040/075 granule-shadow
+    /// clearance `max_gpr + 3`). When populated AND `!refuse_occupancy_change`,
+    /// template rebuilds may safely LOWER `EIATTR_REGCOUNT` down to
+    /// `declared_regcount.max(verified_floor)` (never below the decoded hardware floor).
+    /// Empty by default so legacy `rebuild_cubin` stays strictly raise-only (BUG-011).
+    pub verified_regcount_floor: std::collections::BTreeMap<String, u32>,
 }
 
 /// The `.nv.info.<kernel>` records that are lists of byte offsets into the kernel's
@@ -3997,12 +4004,22 @@ pub fn relocate_positional_metadata(
             let old_idx = old_off / 16;
 
             let mut resolved_idx: Option<usize> = None;
-            if let Some(ni) = mapping.get(old_idx).copied().flatten() {
-                let cand_off = ni * 16;
-                if opcode_at(new_code, cand_off) == Some(old_op)
-                    && !used_new_offs.contains(&(cand_off as u32))
-                {
-                    resolved_idx = Some(ni);
+            // Same-length edits (e.g. register reallocation / reg-rescue) keep every
+            // instruction at its exact byte offset even when operand register bits change.
+            if template_code.len() == new_code.len()
+                && opcode_at(new_code, old_off) == Some(old_op)
+                && !used_new_offs.contains(&(old_off as u32))
+            {
+                resolved_idx = Some(old_idx);
+            }
+            if resolved_idx.is_none() {
+                if let Some(ni) = mapping.get(old_idx).copied().flatten() {
+                    let cand_off = ni * 16;
+                    if opcode_at(new_code, cand_off) == Some(old_op)
+                        && !used_new_offs.contains(&(cand_off as u32))
+                    {
+                        resolved_idx = Some(ni);
+                    }
                 }
             }
 
@@ -4204,9 +4221,29 @@ pub fn rebuild_cubin_with_resources(
 
         // The byte-lane scan is only a legacy growth estimate, not an ISA
         // decoder: immediate bytes can resemble register numbers. Preserve
-        // metadata when only scheduling/reuse changed. All other edits retain
-        // the legacy floor, without lowering existing allocations (BUG-011).
-        if !same_payload {
+        // metadata when only scheduling/reuse changed unless an explicit
+        // ISA-verified regcount lowering was requested under `allow_regcount_change`.
+        // All other edits retain the legacy raise-only floor (BUG-011).
+        let verified_floor = resources
+            .verified_regcount_floor
+            .get(patch_name)
+            .or_else(|| resources.verified_regcount_floor.get(kernel_name))
+            .copied();
+        let can_lower_verified = !resources.refuse_occupancy_change && verified_floor.is_some();
+        if can_lower_verified {
+            let mut floor = verified_floor.unwrap();
+            // Keep Mercury `.nv.merc.nv.info` (`min(regcount, 16)`) invariant if present.
+            if cubin.find_section(".nv.merc.nv.info").is_some() {
+                floor = floor.max(16);
+            }
+            let target_rc = declared_regcount
+                .map(|d| d.max(floor))
+                .unwrap_or(floor)
+                .clamp(8, 255);
+            if !same_payload || declared_regcount.is_some() {
+                let _ = patch_regcount_in_elf_exact(&mut cubin.bytes, &sec_name, target_rc)?;
+            }
+        } else if !same_payload {
             let (before, after) = patch_regcount_in_elf_floor(&mut cubin.bytes, &sec_name, new_register_estimate)?;
             let (class_before, warps_before) = regcount_allocation(before);
             let (class_after, warps_after) = regcount_allocation(after);
@@ -4300,6 +4337,182 @@ fn instruction_payloads_unchanged(original: &[u8], replacement: &[u8]) -> bool {
         })
 }
 
+/// Compute a fail-closed minimum safe `EIATTR_REGCOUNT` by decoding every 16-byte
+/// instruction word in `code` through the full ISA decoder + `reg_liveness::reg_xfer`.
+///
+/// Returns `None` (refusing to lower `EIATTR_REGCOUNT`) if:
+/// - `code` is empty or misaligned,
+/// - ANY instruction fails full ISA decoding (opaque `__raw__` words),
+/// - ANY instruction is `CALL`/`RET`/`USETMAXREG`/`SETMAXREG` (ABI / dynamic reg reconfig),
+/// - ANY instruction has unknown operand roles (`!xfer.known`), or
+/// - ANY multi-register span overflows the 255-GPR architectural domain.
+///
+/// Otherwise returns `Some(min_regcount)` enforcing SM120/SM103a BUG-040/075 shadow
+/// clearance (`max_gpr + 3`) and QMMA's 48-register minimum, clamped to `[8, 255]`.
+pub fn verified_decoded_min_regcount(
+    table: &crate::table::IsaTable,
+    index: &crate::decoder::DecodeIndex,
+    code: &[u8],
+) -> Option<u32> {
+    use crate::ir::Operand;
+    use crate::reg_liveness::{reg_xfer, RegDom};
+    use crate::table::Extraction;
+
+    if code.is_empty() || code.len() % 16 != 0 {
+        return None;
+    }
+
+    let mut max_gpr: Option<u32> = None;
+    let mut min_regs: u32 = 8;
+
+    let mut bump = |r: u32| {
+        if r < 255 {
+            max_gpr = Some(max_gpr.map_or(r, |cur| cur.max(r)));
+        }
+    };
+
+    for (idx, chunk) in code.chunks_exact(16).enumerate() {
+        let word = u128::from_le_bytes(chunk.try_into().ok()?);
+        let addr = (idx * 16) as u32;
+        let decoded = index.decode(word, addr, table).ok()?;
+        let text = crate::printer::to_sass_lossless(&decoded);
+        let insn = crate::parser::parse_sass(&text, addr).ok()?;
+
+        if matches!(
+            insn.opcode.as_str(),
+            "CALL" | "RET" | "USETMAXREG" | "SETMAXREG"
+        ) {
+            return None;
+        }
+        if insn.opcode == "QMMA" {
+            min_regs = min_regs.max(48);
+        }
+
+        let xfer = reg_xfer(&insn);
+        if !xfer.known {
+            return None;
+        }
+        for &r in xfer.rdefs.iter().chain(xfer.ruses.iter()) {
+            bump(r as u32);
+        }
+        for sp in &xfer.spans {
+            if sp.dom == RegDom::R && sp.base < 255 {
+                let end = (sp.base as u32) + (sp.width.saturating_sub(1) as u32);
+                if end >= 255 {
+                    return None;
+                }
+                bump(end);
+            }
+        }
+        // Defense-in-depth: also inspect parsed operands and raw decoded GPR fields.
+        for o in &insn.operands {
+            match *o {
+                Operand::Reg { num, .. } => bump(num as u32),
+                Operand::Addr { base_reg: Some(b), .. }
+                | Operand::Desc { base_reg: Some(b), .. }
+                | Operand::ConstMem { base_reg: Some(b), .. } => bump(b as u32),
+                _ => {}
+            }
+        }
+        for f in &decoded.fields {
+            let ext_is_gpr = matches!(
+                f.extraction.as_str(),
+                "reg" | "sub_r" | "sub_r0" | "sub_r1" | "sub_r2"
+            ) || f.extraction.starts_with("reg_shr:")
+                || f.extraction.starts_with("sub_r_shr:");
+            if ext_is_gpr && f.value < 255 {
+                bump(f.value as u32);
+            }
+            let _ = Extraction::Reg;
+        }
+    }
+
+    let raw_floor = match max_gpr {
+        Some(hi) if hi > 252 => 255,
+        Some(hi) => hi + 3,
+        None => min_regs,
+    };
+    Some(raw_floor.clamp(min_regs, 255))
+}
+
+fn find_regcount_eiattr_positions(bytes: &[u8], section_name: &str) -> Result<Vec<usize>> {
+    use object::read::elf::{ElfFile, FileHeader, SectionHeader as _, Sym as _};
+    use object::{elf, Endianness, SectionIndex};
+
+    let file: ElfFile<'_, elf::FileHeader64<Endianness>> = ElfFile::parse(bytes)?;
+    let endian = file.endian();
+    let sections = file.elf_header().sections(endian, bytes)?;
+    let (target_index, target) = sections
+        .enumerate()
+        .find(|(_, section)| {
+            sections.section_name(endian, section).ok() == Some(section_name.as_bytes())
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing resource target {section_name}"))?;
+    let kernel = section_name.strip_prefix(".text.").unwrap_or(section_name);
+    let local_info = format!(".nv.info.{kernel}");
+    let mut positions = Vec::new();
+    for section in sections.iter() {
+        let name = sections.section_name(endian, section)?;
+        if name != b".nv.info" && name != local_info.as_bytes() {
+            continue;
+        }
+        let contents = section.data(endian, bytes)?;
+        let mut offset = 0usize;
+        while offset + 4 <= contents.len() {
+            if contents[offset] == 0 && contents[offset..].iter().all(|&byte| byte == 0) {
+                break;
+            }
+            let format = contents[offset];
+            let payload = match format {
+                4 => u16::from_le_bytes(contents[offset + 2..offset + 4].try_into()?) as usize,
+                1..=3 => 0,
+                _ => anyhow::bail!(
+                    "invalid EIATTR format in {}",
+                    String::from_utf8_lossy(name)
+                ),
+            };
+            let end = offset
+                .checked_add(4 + payload)
+                .filter(|&end| end <= contents.len())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "truncated EIATTR record in {}",
+                        String::from_utf8_lossy(name)
+                    )
+                })?;
+            if format == 4 && contents[offset + 1] == 0x2f {
+                if payload != 8 {
+                    anyhow::bail!(
+                        "invalid REGCOUNT record size in {}",
+                        String::from_utf8_lossy(name)
+                    );
+                }
+                let symbol = u32::from_le_bytes(contents[offset + 4..offset + 8].try_into()?) as usize;
+                let link = match section.sh_link(endian) {
+                    0 => target.sh_link(endian),
+                    link => link,
+                };
+                let symbols =
+                    sections.symbol_table_by_index(endian, bytes, SectionIndex(link as usize))?;
+                let symbol = symbols
+                    .symbols()
+                    .get(symbol)
+                    .ok_or_else(|| anyhow::anyhow!("REGCOUNT symbol index is out of range"))?;
+                if symbol.st_shndx(endian) as usize == target_index.0 {
+                    positions.push(section.sh_offset(endian) as usize + offset + 8);
+                }
+            }
+            offset = end.div_ceil(4) * 4;
+        }
+    }
+    if positions.is_empty() {
+        anyhow::bail!(
+            "cannot infer register allocation growth for {section_name}: no symbol-linked REGCOUNT record; explicit resource metadata is required"
+        );
+    }
+    Ok(positions)
+}
+
 /// Patch REGCOUNT EIATTR records in the raw ELF bytes.
 /// Raise only REGCOUNT records whose symbol belongs to the patched section.
 /// Mercury records and allocations for other kernels are independent. Parse
@@ -4307,58 +4520,7 @@ fn instruction_payloads_unchanged(original: &[u8], replacement: &[u8]) -> bool {
 /// never mistaken for a resource record. Missing bindings make growth ambiguous.
 /// Returns the register count before and after (the maximum over the records).
 fn patch_regcount_in_elf_floor(bytes: &mut [u8], section_name: &str, new_regcount: u32) -> Result<(u32, u32)> {
-    use object::read::elf::{ElfFile, FileHeader, SectionHeader as _, Sym as _};
-    use object::{elf, Endianness, SectionIndex};
-
-    let positions = {
-        let data = &*bytes;
-        let file: ElfFile<'_, elf::FileHeader64<Endianness>> = ElfFile::parse(data)?;
-        let endian = file.endian();
-        let sections = file.elf_header().sections(endian, data)?;
-        let (target_index, target) = sections.enumerate().find(|(_, section)| {
-            sections.section_name(endian, section).ok() == Some(section_name.as_bytes())
-        }).ok_or_else(|| anyhow::anyhow!("missing resource target {section_name}"))?;
-        let kernel = section_name.strip_prefix(".text.").unwrap_or(section_name);
-        let local_info = format!(".nv.info.{kernel}");
-        let mut positions = Vec::new();
-        for section in sections.iter() {
-            let name = sections.section_name(endian, section)?;
-            if name != b".nv.info" && name != local_info.as_bytes() { continue; }
-            let contents = section.data(endian, data)?;
-            let mut offset = 0usize;
-            while offset + 4 <= contents.len() {
-                if contents[offset] == 0 && contents[offset..].iter().all(|&byte| byte == 0) { break; }
-                let format = contents[offset];
-                let payload = match format {
-                    4 => u16::from_le_bytes(contents[offset + 2..offset + 4].try_into()?) as usize,
-                    1..=3 => 0,
-                    _ => anyhow::bail!("invalid EIATTR format in {}", String::from_utf8_lossy(name)),
-                };
-                let end = offset.checked_add(4 + payload)
-                    .filter(|&end| end <= contents.len())
-                    .ok_or_else(|| anyhow::anyhow!("truncated EIATTR record in {}", String::from_utf8_lossy(name)))?;
-                if format == 4 && contents[offset + 1] == 0x2f {
-                    if payload != 8 { anyhow::bail!("invalid REGCOUNT record size in {}", String::from_utf8_lossy(name)); }
-                    let symbol = u32::from_le_bytes(contents[offset + 4..offset + 8].try_into()?) as usize;
-                    let link = match section.sh_link(endian) {
-                        0 => target.sh_link(endian),
-                        link => link,
-                    };
-                    let symbols = sections.symbol_table_by_index(endian, data, SectionIndex(link as usize))?;
-                    let symbol = symbols.symbols().get(symbol)
-                        .ok_or_else(|| anyhow::anyhow!("REGCOUNT symbol index is out of range"))?;
-                    if symbol.st_shndx(endian) as usize == target_index.0 {
-                        positions.push(section.sh_offset(endian) as usize + offset + 8);
-                    }
-                }
-                offset = end.div_ceil(4) * 4;
-            }
-        }
-        if positions.is_empty() {
-            anyhow::bail!("cannot infer register allocation growth for {section_name}: no symbol-linked REGCOUNT record; explicit resource metadata is required");
-        }
-        positions
-    };
+    let positions = find_regcount_eiattr_positions(bytes, section_name)?;
     let (mut before, mut after) = (0u32, 0u32);
     for position in positions {
         let current = u32::from_le_bytes(bytes[position..position + 4].try_into()?);
@@ -4366,6 +4528,22 @@ fn patch_regcount_in_elf_floor(bytes: &mut [u8], section_name: &str, new_regcoun
         bytes[position..position + 4].copy_from_slice(&raised.to_le_bytes());
         before = before.max(current);
         after = after.max(raised);
+    }
+    Ok((before, after))
+}
+
+/// Patch symbol-linked `EIATTR_REGCOUNT` records to an exact ISA-verified target
+/// register count (allowing safe lowering when `allow_regcount_change` is enabled).
+fn patch_regcount_in_elf_exact(bytes: &mut [u8], section_name: &str, new_regcount: u32) -> Result<(u32, u32)> {
+    let positions = find_regcount_eiattr_positions(bytes, section_name)?;
+    let (mut before, mut after) = (0u32, 0u32);
+    for position in positions {
+        let current = u32::from_le_bytes(bytes[position..position + 4].try_into()?);
+        if current != new_regcount {
+            bytes[position..position + 4].copy_from_slice(&new_regcount.to_le_bytes());
+        }
+        before = before.max(current);
+        after = after.max(new_regcount);
     }
     Ok((before, after))
 }

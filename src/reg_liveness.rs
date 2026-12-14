@@ -312,7 +312,26 @@ fn leading_reg_operands(insn: &Instruction) -> usize {
 /// that need the measured direction-class without the full transfer sets
 /// (POSTFIX-103 v2 stallfix uniform/boundary rules).
 pub fn role_class(base_op: &str) -> Option<&'static str> {
-    roles_table().base_ops.get(base_op).map(|e| e.cls.as_str())
+    roles_table()
+        .base_ops
+        .get(base_op)
+        .map(|e| e.cls.as_str())
+        .or(match base_op {
+            // Verified SM120/SM103a families absent from older operand_roles snapshots.
+            "FHFMA" | "UI2FP" | "UF2I" | "UI2F" | "USHF" | "ULEA" | "UVIMNMX" | "FSET"
+            | "UFMUL" | "UFFMA" | "UFADD" | "UFSEL" | "USEL" | "UPOPC" | "UFLO" | "P2R" => {
+                Some("alu")
+            }
+            "IADD" => Some("iadd"),
+            "FRND" => Some("frnd"),
+            "UIMNMX" => Some("uimnmx"),
+            "LEPC" => Some("lepc"),
+            "LDL" => Some("load"),
+            "STL" => Some("store"),
+            "UFSETP" => Some("cmp"),
+            "DSETP" => Some("f64cmp"),
+            _ => None,
+        })
 }
 
 /// The destination slot of an atomic or a `SYNCS` word (BUG-490): the first top-level register
@@ -344,7 +363,7 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
     let op = insn.opcode.as_str();
     let wide = insn.modifiers.iter().any(|m| m == ".WIDE");
 
-    let Some(entry) = roles_table().base_ops.get(op) else {
+    let Some(cls) = role_class(op) else {
         if has_reg_operands(insn) {
             // Unrecognized register-carrying family: fail closed.
             x.known = false;
@@ -367,7 +386,7 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
         }
         return x;
     }
-    match entry.cls.as_str() {
+    match cls {
         // Plain ALU / moves (R and UR twins): dest-first, rest read.
         "alu" => {
             def_operand0(insn, &mut x, w);
@@ -393,6 +412,63 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                         put(&mut x.uuses, &mut x.spans, *num, 2, RegDom::UR, 255, false);
                     }
                     _ => {}
+                }
+            }
+        }
+        // SM120 IADD / IADD.64: `.64` operates on 64-bit register/UR pairs for dest AND sources.
+        "iadd" => {
+            let is64 = insn.modifiers.iter().any(|m| m == ".64");
+            let ew = if is64 { 2 } else { 1 };
+            def_operand0(insn, &mut x, ew);
+            for o in &insn.operands[1.min(insn.operands.len())..] {
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, ew),
+                    _ => use_operand(o, &mut x, 1),
+                }
+            }
+        }
+        // FRND: `.F64` operates on 64-bit pairs, otherwise 32-bit singles.
+        "frnd" => {
+            let ew = if insn.modifiers.iter().any(|m| m == ".F64") { 2 } else { 1 };
+            def_operand0(insn, &mut x, ew);
+            for o in &insn.operands[1.min(insn.operands.len())..] {
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, ew),
+                    _ => use_operand(o, &mut x, 1),
+                }
+            }
+        }
+        // UIMNMX[.S64|.U64]: leading predicate outputs may precede destination UReg.
+        "uimnmx" => {
+            let ew = if insn.modifiers.iter().any(|m| matches!(m.as_str(), ".64" | ".S64" | ".U64")) {
+                2
+            } else {
+                1
+            };
+            let mut dst_done = false;
+            for o in &insn.operands {
+                match o {
+                    Operand::UReg { num, is_zero, .. } if !dst_done => {
+                        if !is_zero && *num < 255 {
+                            put(&mut x.udefs, &mut x.spans, *num, ew, RegDom::UR, 255, true);
+                        }
+                        dst_done = true;
+                    }
+                    Operand::UReg { .. } | Operand::Reg { .. } => use_operand(o, &mut x, ew),
+                    _ => use_operand(o, &mut x, 1),
+                }
+            }
+        }
+        // LEPC Rd, offset: writes 64-bit PC pair (Rd, Rd+1).
+        "lepc" => {
+            def_operand0(insn, &mut x, 2);
+        }
+        // DSETP: FP64 compare reading 64-bit GPR pairs, predicate dest only.
+        "f64cmp" => {
+            for o in &insn.operands {
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, 2),
+                    _ => use_operand(o, &mut x, 1),
                 }
             }
         }

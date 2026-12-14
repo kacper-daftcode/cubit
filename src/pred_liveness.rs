@@ -128,8 +128,8 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             true
         }
         "IMAD" => {
-            if wide {
-                // IMAD.WIDE.*: predicate at operand slot 1 is carry-out.
+            if wide || (mode == XferMode::Strict && insn.modifiers.iter().any(|m| m == ".HI")) {
+                // IMAD.WIDE.* / IMAD.HI.*: predicate at operand slot 1 is carry-out.
                 if matches!(insn.operands.get(1), Some(Operand::Pred { .. })) {
                     def_at(&mut x, 1);
                 }
@@ -141,24 +141,66 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
                         }
                     }
                 }
+                true
             } else if is_x && insn.modifiers.len() == 1 {
                 // IMAD.X: last predicate is the carry-in (read).
                 if let Some(&last) = p.last() {
                     use_at(&mut x, last);
                 }
+                true
+            } else {
+                false
             }
-            wide || (is_x && insn.modifiers.len() == 1)
         }
-        // FSETP (2026-11-10, the sm_120 attention kernel: `FSETP.GT.FTZ.AND P1, PT, R26, RZ, PT`)
-        // is ISETP's float twin, same table shape `P_P_R_{R,UR,FI}_P`: two predicate
-        // destinations, then the combine input. Strict only: Compat keeps predcheck.py's
-        // family list.
-        "ISETP" | "FSETP" if op == "ISETP" || mode == XferMode::Strict => {
+        "IADD" if mode == XferMode::Strict => {
+            // SM120 IADD[.64][.X]: optional carry-out at slot 1, optional carry-in at last slot.
+            if matches!(insn.operands.get(1), Some(Operand::Pred { .. })) {
+                def_at(&mut x, 1);
+            }
+            if is_x {
+                if let Some(&last) = p.last() {
+                    if last != 1 {
+                        use_at(&mut x, last);
+                    }
+                }
+            }
+            true
+        }
+        // FSETP / DSETP / HSETP2 (Strict): ISETP's float/half/double twins, `P_P_..._P`.
+        "ISETP" | "FSETP" | "DSETP" | "HSETP2"
+            if op == "ISETP" || mode == XferMode::Strict =>
+        {
             for (ord, &idx) in p.iter().enumerate() {
                 if ord < 2 {
                     def_at(&mut x, idx);
                 } else if ord == 2 {
                     use_at(&mut x, idx);
+                }
+            }
+            true
+        }
+        "FSET" | "ISET" | "DSET" | "HSET2" | "LDGSTS" if mode == XferMode::Strict => {
+            for &idx in p {
+                use_at(&mut x, idx);
+            }
+            true
+        }
+        "USEL" | "UFSEL" | "UVIMNMX" if mode == XferMode::Strict => {
+            for &idx in &has_up {
+                if let Some(n) = pred_num_at(insn, idx, true) {
+                    x.uuses.insert(n);
+                }
+            }
+            true
+        }
+        "UIMNMX" if mode == XferMode::Strict => {
+            for (ord, &idx) in has_up.iter().enumerate() {
+                if let Some(n) = pred_num_at(insn, idx, true) {
+                    if ord < 2 {
+                        x.udefs.insert(n);
+                    } else {
+                        x.uuses.insert(n);
+                    }
                 }
             }
             true
@@ -330,6 +372,11 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             if mode == XferMode::Strict {
                 for &idx in p {
                     use_at(&mut x, idx);
+                }
+                for &idx in &has_up {
+                    if let Some(n) = pred_num_at(insn, idx, true) {
+                        x.uuses.insert(n);
+                    }
                 }
             }
             true

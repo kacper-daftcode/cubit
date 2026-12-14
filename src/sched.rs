@@ -829,7 +829,7 @@ pub fn fallback_class(ins: &Instruction) -> Option<CtrlClass> {
         "DFMA", "DMUL", "DADD", "DSETP", "FSETP", "FSEL", "FMNMX", "FMNMX3",
         "FADD2", "FMUL2", "FFMA2", "IDP", "MUFU", "FCHK", "FLO", "UFLO",
         "POPC", "BREV", "IABS", "FRND", "I2F", "I2FP", "F2F", "F2FP", "F2I",
-        "F2IP", "I2D", "D2I", "P2R", "R2P", "S2R", "CS2R", "S2UR", "UP2UR",
+        "F2IP", "I2D", "D2I", "UI2F", "UI2FP", "UF2I", "P2R", "R2P", "S2R", "CS2R", "S2UR", "UP2UR",
         "R2UR", "R2P", "S2P", "B2R", "QSPC", "LEPC", "PLOP3", "VOTE", "VOTEU",
         "CREDUX", "REDUX", "MATCH", "SHFL", "SGXT", "BMOV", "LDC",
         // warp/tensor-cooperative MMA families: accumulator legality flows

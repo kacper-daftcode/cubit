@@ -4327,11 +4327,21 @@ fn cmd_asm_build_elf(
             .iter()
             .map(|e| (e.name.as_str(), e.code.clone(), e.mercury_stub.clone()))
             .collect();
+        let mut verified_regcount_floor: std::collections::BTreeMap<String, u32> = Default::default();
+        if allow_regcount_change {
+            let dec_idx = cubit::decoder::DecodeIndex::build(table);
+            for e in &entries {
+                if let Some(floor) = cubit::elf_builder::verified_decoded_min_regcount(table, &dec_idx, &e.code) {
+                    verified_regcount_floor.insert(e.name.clone(), floor);
+                }
+            }
+        }
         let resources = RebuildResources {
-            declared_regcount: Default::default(),
+            declared_regcount: entries.iter().map(|e| (e.name.clone(), e.meta.regcount)).collect(),
             refuse_occupancy_change: !allow_regcount_change,
             allow_stale_metadata,
             relocate_positional_metadata: relocate_metadata,
+            verified_regcount_floor,
         };
         rebuild_cubin_with_resources(&ref_bytes, &patches, &resources)?
     } else {

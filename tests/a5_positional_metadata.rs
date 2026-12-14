@@ -183,3 +183,108 @@ fn a5_6_sm120_fhfma_fp16_and_bf16_roundtrip_bit_exact() {
         assert_eq!(enc, word, "re-encode mismatch for {line}");
     }
 }
+
+#[test]
+fn a5_7_sm120_ldg_el_ui2fp_uf2i_roundtrip_bit_exact() {
+    let table = cubit::table::IsaTable::load_default().unwrap();
+    let index = table.decode_index();
+    let cases: &[(u128, &str)] = &[
+        (0x0000a2000c2e1500000000040c097981, "LDG.E.EL.U16 R9, desc[UR4][R12.64]"),
+        (0x0000a2000c2e15000001000a0403a981, "@!P2 LDG.E.EL.U16 R3, desc[UR10][R4.64+0x100]"),
+        (0x0000a2000c2e1900000000040c087981, "LDG.E.EL R8, desc[UR4][R12.64]"),
+        (0x0000a2000c2e1b000000000612029981, "@!P1 LDG.E.EL.64 R2, desc[UR6][R18.64]"),
+        (0x0000e2000c2e1d0000000004241c8981, "@!P0 LDG.E.EL.128 R28, desc[UR4][R36.64]"),
+        (0x000fe2000c3e1b00000000040c087981, "LDG.E.LU.64 R8, desc[UR4][R12.64]"),
+        (0x000fc800082010000000000a0007725e, "UI2FP.F32.U32 UR7, UR10"),
+        (0x000fe2000820d0000000000a0007725e, "UI2FP.F32.U32.RZ UR7, UR10"),
+        (0x000fc8000820f000000000040004725c, "UF2I.U32.TRUNC.NTZ UR4, UR4"),
+        (0x000fe20008204900000000040004725c, "UF2I.S16.FLOOR UR4, UR4"),
+    ];
+    for &(word, want) in cases {
+        let dec = index.decode(word, 0, &table).unwrap_or_else(|e| panic!("decode {word:032x}: {e}"));
+        let text = cubit::printer::to_sass_lossless(&dec);
+        assert_eq!(text, want, "word {word:032x}");
+        let ctrl = cubit::scheduling::format_control_code(&cubit::scheduling::decode_sched_upper32((word >> 96) as u32));
+        let line = format!("[{ctrl}] {text} ;");
+        let parsed = cubit::parse_cuasm_line(&line, 0).unwrap();
+        let enc = cubit::encoder::encode_instruction(&parsed, &table).unwrap();
+        assert_eq!(enc, word, "re-encode mismatch for {line}");
+        let xfer = cubit::reg_liveness::reg_xfer(&parsed);
+        assert!(xfer.known, "reg_liveness must know operand roles for {text}");
+    }
+    // Also confirm FHFMA now has known operand roles in reg_liveness
+    let fhfma = cubit::parse_cuasm_line("[B------:R-:W-:Y:S06] FHFMA R4, R20, R4, R33 ;", 0).unwrap();
+    let xf = cubit::reg_liveness::reg_xfer(&fhfma);
+    assert!(xf.known && xf.rdefs.contains(&4) && xf.ruses.contains(&20) && xf.ruses.contains(&33));
+}
+
+#[test]
+fn a5_8_verified_regcount_lowering_under_allow_regcount_change() {
+    use cubit::pipeline::{assemble_directive_to_bytes, AsmOptions};
+
+    let table = cubit::table::IsaTable::load_default().unwrap();
+    let base_sass = "\
+.entry reg_lower_k
+    .reg R0-R80
+    .regcount 96
+    .param u64 p0 offset=0x0
+    [B------:R-:W-:Y:S05] IMAD.MOV.U32 R80, RZ, RZ, 0x1 ;
+    [B------:R-:W-:Y:S05] EXIT ;
+.endentry
+";
+    let standalone_opts = AsmOptions {
+        template_bytes: None,
+        eiattr_bytes: None,
+        only_kernel: None,
+        mercury_stub: None,
+        allow_regcount_change: false,
+        allow_stale_metadata: false,
+        relocate_metadata: false,
+        driver_abi: 13,
+        verbose: false,
+        output_label: None,
+    };
+    let tmpl = assemble_directive_to_bytes(&table, base_sass, &standalone_opts).unwrap();
+    assert_eq!(tmpl.kernels[0].regcount, 96);
+
+    // 1. Compacted kernel with .regcount 32 + allow_regcount_change=true -> lowers 96 -> 32!
+    let compacted_sass = "\
+.entry reg_lower_k
+    .reg R0-R10
+    .regcount 32
+    .param u64 p0 offset=0x0
+    [B------:R-:W-:Y:S05] IMAD.MOV.U32 R10, RZ, RZ, 0x1 ;
+    [B------:R-:W-:Y:S05] EXIT ;
+.endentry
+";
+    let lower_opts = AsmOptions {
+        template_bytes: Some(&tmpl.cubin_bytes),
+        allow_regcount_change: true,
+        ..standalone_opts
+    };
+    let lowered = assemble_directive_to_bytes(&table, compacted_sass, &lower_opts).unwrap();
+    assert_eq!(lowered.kernels[0].regcount, 32, "EIATTR_REGCOUNT must lower 96 -> 32");
+
+    // 2. Fail-closed floor enforcement: falsely declaring .regcount 16 while touching R40..R43
+    //    (LDG.E.128 R40 spans R40..R43 -> floor = 43 + 3 = 46) must clamp UP to 46!
+    let under_declared_sass = "\
+.entry reg_lower_k
+    .reg R0-R43
+    .regcount 16
+    .param u64 p0 offset=0x0
+    [B------:R-:W0:Y:S04] LDG.E.128 R40, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:Y:S05] EXIT ;
+.endentry
+";
+    let clamped = assemble_directive_to_bytes(&table, under_declared_sass, &lower_opts).unwrap();
+    assert_eq!(clamped.kernels[0].regcount, 46, "verified ISA floor must block under-allocation (R40..R43 + 3 shadow = 46)");
+
+    // 3. Default allow_regcount_change=false stays raise-only (never lowers template 96 -> 32).
+    let no_change_opts = AsmOptions {
+        template_bytes: Some(&tmpl.cubin_bytes),
+        allow_regcount_change: false,
+        ..standalone_opts
+    };
+    let kept = assemble_directive_to_bytes(&table, compacted_sass, &no_change_opts).unwrap();
+    assert_eq!(kept.kernels[0].regcount, 96, "allow_regcount_change=false must preserve template regcount");
+}

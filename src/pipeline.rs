@@ -2442,11 +2442,22 @@ pub fn assemble_directive_to_bytes(
         );
     }
 
+    let mut verified_regcount_floor: BTreeMap<String, u32> = BTreeMap::new();
+    if opts.allow_regcount_change && (opts.template_bytes.is_some() || opts.eiattr_bytes.is_some()) {
+        let dec_idx = DecodeIndex::build(table);
+        for e in &entries {
+            if let Some(floor) = crate::elf_builder::verified_decoded_min_regcount(table, &dec_idx, &e.code) {
+                verified_regcount_floor.insert(e.name.clone(), floor);
+            }
+        }
+    }
+
     let resources = RebuildResources {
         declared_regcount: declared_regcounts,
         refuse_occupancy_change: !opts.allow_regcount_change,
         allow_stale_metadata: opts.allow_stale_metadata,
         relocate_positional_metadata: opts.relocate_metadata,
+        verified_regcount_floor,
     };
     let mut cubin_bytes = if let Some(tmpl_bytes) = opts.template_bytes {
         preflight_param_footprint_vs_reference(tmpl_bytes, &entries, "-T", opts.verbose)?;

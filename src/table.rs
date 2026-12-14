@@ -1049,6 +1049,203 @@ impl IsaTable {
                 },
             );
         }
+
+        // 2. LDG_R_dARI: missing cache-policy (.EF, .EL, .LU) x width (U8..128) x LTC x scope
+        //    variants verified bit-for-bit against `nvdisasm 13.0 -b SM120`.
+        //    Bits [85:84] = cache policy (0=.EF, 1=default, 2=.EL, 3=.LU);
+        //    Bits [75:73] = width (0=U8..6=128); Bits [69:68] = LTC; Bits [80:76] = scope/strength.
+        if let Some(ldg_ref) = entries.get("LDG_R_dARI") {
+            if let Some(ldg_e) = ldg_ref.mod_groups.get("E") {
+                const BASE_LDG_DESC: u128 = 0x0000_0000_0c0e_1100_0000_0000_0000_0981;
+                const POLICIES: [(&str, u128); 3] = [
+                    ("EF", 0u128 << 84),
+                    ("EL", 2u128 << 84),
+                    ("LU", 3u128 << 84),
+                ];
+                const WIDTHS: [(&str, u128); 7] = [
+                    ("U8",  0u128 << 73),
+                    ("S8",  1u128 << 73),
+                    ("U16", 2u128 << 73),
+                    ("S16", 3u128 << 73),
+                    ("",    4u128 << 73),
+                    ("64",  5u128 << 73),
+                    ("128", 6u128 << 73),
+                ];
+                const LTCS: [(&str, u128); 4] = [
+                    ("",        0x00u128 << 64),
+                    ("LTC64B",  0x10u128 << 64),
+                    ("LTC128B", 0x20u128 << 64),
+                    ("LTC256B", 0x30u128 << 64),
+                ];
+                const SCOPES: [(&[&str], u128); 5] = [
+                    (&[],                0x0000u128 << 64),
+                    (&["CONSTANT"],      0x8000u128 << 64),
+                    (&["SM", "STRONG"],  0xa000u128 << 64),
+                    (&["GPU", "STRONG"], 0xe000u128 << 64),
+                    (&["STRONG", "SYS"], 0x1_4000u128 << 64),
+                ];
+                let mut ldg_mgs: HashMap<String, ModGroupEntry> = HashMap::new();
+                for &(cp_name, cp_bits) in &POLICIES {
+                    for &(w_name, w_bits) in &WIDTHS {
+                        for &(ltc_name, ltc_bits) in &LTCS {
+                            for &(sc_names, sc_bits) in &SCOPES {
+                                let mut parts: Vec<&str> = Vec::with_capacity(6);
+                                parts.push("E");
+                                parts.push(cp_name);
+                                if !w_name.is_empty() {
+                                    parts.push(w_name);
+                                }
+                                if !ltc_name.is_empty() {
+                                    parts.push(ltc_name);
+                                }
+                                parts.extend_from_slice(sc_names);
+                                parts.sort_unstable();
+                                let mg_key = parts.join(",");
+                                if ldg_ref.mod_groups.contains_key(&mg_key) {
+                                    continue;
+                                }
+                                ldg_mgs.insert(
+                                    mg_key,
+                                    ModGroupEntry {
+                                        and_base: BASE_LDG_DESC | cp_bits | w_bits | ltc_bits | sc_bits,
+                                        claim_forbid: Vec::new(),
+                                        variable_mask: ldg_e.variable_mask,
+                                        fields: ldg_e.fields.clone(),
+                                        encode_only: false,
+                                        addr_width: ldg_e.addr_width.clone(),
+                                        row_probe: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                if !ldg_mgs.is_empty() {
+                    out.insert(
+                        "LDG_R_dARI".to_string(),
+                        InsKeyEntry {
+                            mod_groups: ldg_mgs.into(),
+                            ctrl_class: ldg_ref.ctrl_class.clone(),
+                            epoch_upper32: ldg_ref.epoch_upper32,
+                            encode_only: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. UI2FP_UR_UR (opcode 0x25e): missing F32.U32, F32.U32.RZ, F32.S32.RZ
+        //    (complementing existing F32.S32; verified against `nvdisasm 13.0 -b SM120`).
+        if let Some(ui2fp_ref) = entries.get("UI2FP_UR_UR") {
+            if let Some(ui2fp_base) = ui2fp_ref.mod_groups.get("F32,S32") {
+                const UI2FP_ROWS: [(&str, u128); 3] = [
+                    ("F32,U32",    0x0000_0000_0820_1000_0000_0000_0000_025e),
+                    ("F32,RZ,U32", 0x0000_0000_0820_d000_0000_0000_0000_025e),
+                    ("F32,RZ,S32", 0x0000_0000_0820_d400_0000_0000_0000_025e),
+                ];
+                let mut ui2fp_mgs: HashMap<String, ModGroupEntry> = HashMap::new();
+                for &(mg_key, and_base) in &UI2FP_ROWS {
+                    if ui2fp_ref.mod_groups.contains_key(mg_key) {
+                        continue;
+                    }
+                    ui2fp_mgs.insert(
+                        mg_key.to_string(),
+                        ModGroupEntry {
+                            and_base,
+                            claim_forbid: Vec::new(),
+                            variable_mask: ui2fp_base.variable_mask,
+                            fields: ui2fp_base.fields.clone(),
+                            encode_only: false,
+                            addr_width: ui2fp_base.addr_width.clone(),
+                            row_probe: true,
+                        },
+                    );
+                }
+                if !ui2fp_mgs.is_empty() {
+                    out.insert(
+                        "UI2FP_UR_UR".to_string(),
+                        InsKeyEntry {
+                            mod_groups: ui2fp_mgs.into(),
+                            ctrl_class: ui2fp_ref.ctrl_class.clone(),
+                            epoch_upper32: ui2fp_ref.epoch_upper32,
+                            encode_only: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 4. UF2I_UR_UR (opcode 0x25c): uniform float->int conversions across FTZ, dst type
+        //    (U8/S8/U16/S16/U32/S32-default), rounding (RN/FLOOR/CEIL/TRUNC), and NTZ.
+        //    Skips `FTZ,NTZ,TRUNC,U32` already covered by `UF2I.FTZ.U32.TRUNC.NTZ_UR_UR`.
+        if let Some(uf2i_ref) = entries.get("UF2I.FTZ.U32.TRUNC.NTZ_UR_UR") {
+            if let Some(uf2i_base) = uf2i_ref.mod_groups.get("") {
+                const BASE_UF2I: u128 = 0x0000_0000_0820_0000_0000_0000_0000_025c;
+                const FTZ_OPT: [(&str, u128); 2] = [("", 0), ("FTZ", 1u128 << 80)];
+                const DST_TYPES: [(&str, u128); 6] = [
+                    ("U8",  0x00u128 << 72),
+                    ("S8",  0x01u128 << 72),
+                    ("U16", 0x08u128 << 72),
+                    ("S16", 0x09u128 << 72),
+                    ("U32", 0x10u128 << 72),
+                    ("",    0x11u128 << 72),
+                ];
+                const ROUNDS: [(&str, u128); 4] = [
+                    ("",      0u128 << 78),
+                    ("FLOOR", 1u128 << 78),
+                    ("CEIL",  2u128 << 78),
+                    ("TRUNC", 3u128 << 78),
+                ];
+                const NTZ_OPT: [(&str, u128); 2] = [("", 0), ("NTZ", 1u128 << 77)];
+                let existing_uf2i = entries.get("UF2I_UR_UR");
+                let mut uf2i_mgs: HashMap<String, ModGroupEntry> = HashMap::new();
+                for &(ftz_name, ftz_bits) in &FTZ_OPT {
+                    for &(dt_name, dt_bits) in &DST_TYPES {
+                        for &(rnd_name, rnd_bits) in &ROUNDS {
+                            for &(ntz_name, ntz_bits) in &NTZ_OPT {
+                                // Skip the exact row already provided by `UF2I.FTZ.U32.TRUNC.NTZ_UR_UR`
+                                if ftz_name == "FTZ" && dt_name == "U32" && rnd_name == "TRUNC" && ntz_name == "NTZ" {
+                                    continue;
+                                }
+                                let mut parts: Vec<&str> = Vec::with_capacity(4);
+                                if !ftz_name.is_empty() { parts.push(ftz_name); }
+                                if !dt_name.is_empty() { parts.push(dt_name); }
+                                if !rnd_name.is_empty() { parts.push(rnd_name); }
+                                if !ntz_name.is_empty() { parts.push(ntz_name); }
+                                parts.sort_unstable();
+                                let mg_key = parts.join(",");
+                                if existing_uf2i.is_some_and(|e| e.mod_groups.contains_key(&mg_key)) {
+                                    continue;
+                                }
+                                uf2i_mgs.insert(
+                                    mg_key,
+                                    ModGroupEntry {
+                                        and_base: BASE_UF2I | ftz_bits | dt_bits | rnd_bits | ntz_bits,
+                                        claim_forbid: Vec::new(),
+                                        variable_mask: uf2i_base.variable_mask,
+                                        fields: uf2i_base.fields.clone(),
+                                        encode_only: false,
+                                        addr_width: uf2i_base.addr_width.clone(),
+                                        row_probe: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                if !uf2i_mgs.is_empty() {
+                    out.insert(
+                        "UF2I_UR_UR".to_string(),
+                        InsKeyEntry {
+                            mod_groups: uf2i_mgs.into(),
+                            ctrl_class: uf2i_ref.ctrl_class.clone(),
+                            epoch_upper32: uf2i_ref.epoch_upper32,
+                            encode_only: false,
+                        },
+                    );
+                }
+            }
+        }
         out
     }
 

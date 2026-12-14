@@ -1947,7 +1947,7 @@ fn sched2_deficit_lat(op: &str) -> u8 {
         "UIADD3" | "UIMAD" | "USHF" | "USEL" | "UVIMNMX" | "UPRMT" => 4,
         "UMOV" => 2,
         "ULEA" | "UFLO" => 6,
-        "UI2F" => 9,
+        "UI2F" | "UI2FP" | "UF2I" => 9,
         "R2UR" | "S2UR" | "R2P" | "P2R" | "R2B" => 8,
         "DADD" | "DMUL" | "DFMA" => LATENCY_FP64,
         _ => base_latency(op),

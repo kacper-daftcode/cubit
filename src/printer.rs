@@ -1300,7 +1300,7 @@ fn mod_priority_for(base: &str, m: &str) -> u8 {
     // lane). F2I_R_FI resolves through its own key-scoped BUG-125 arm
     // before reaching this code; its law is identical, so its texts stand.
     // F2IP (base `F2IP`) is untouched.
-    if base == "F2I" {
+    if base == "F2I" || base == "UF2I" {
         match m {
             "U8" | "S8" | "U16" | "S16" | "U32" | "S32" | "U64" | "S64" => return 4,
             "F16" | "F32" | "F64" | "BF16" => return 5,
