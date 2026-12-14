@@ -135,7 +135,7 @@ fn measured_row_provenance_and_field_mapping() {
             hex(&group["and_base"]),
             0x00000000000000000000000000000249u128
         );
-        let expected_vm = 0x1c00000001ae0fffc00000fffffff000u128;
+        let expected_vm = 0x1c00000001fe0fffc00000fffffff000u128;
         assert_eq!(hex(&group["variable_mask"]), expected_vm);
         let fields = group["fields"].as_array().unwrap();
         let bit88: Vec<_> = fields.iter().filter(|field| field["shift"] == 88).collect();
@@ -204,6 +204,8 @@ fn legacy_fields_and_non_b300_tables_stay_scoped() {
             (85, 4, "opmod:F32"),
             (124, 4, "reuse"),
             (87, 3, "opmod:LO_HI"),
+            (84, 4, "opmod:LO_HI"),
+            (86, 4, "opmod:NP"),
         ];
         assert_eq!(fields, expected);
     }
