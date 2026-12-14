@@ -97,3 +97,89 @@ fn a5_4_schedule_only_edits_are_never_checked() {
     assert_eq!(exit_record(&output), vec![0x10]);
     assert_eq!(&CubinFile::from_bytes(output).unwrap().text_bytes(0).unwrap()[..32], resched.as_slice());
 }
+
+#[test]
+fn a5_5_relocate_positional_metadata_updates_exit_coop_and_annotations_fail_closed() {
+    use cubit::eiattr::{EiFmt, EiRecord};
+    // Build a cubin with EXIT + COOP_GROUP + ANNOTATIONS positional records
+    const SHFL_DUMMY: u128 = 0x000fe200000000000000000000007f89; // opcode 0xf89
+    const STL_DUMMY: u128 = 0x000fe200000000000000000000007387;  // opcode 0x387
+    let mut tmpl = build_cubin(&[KernelEntry {
+        name: "kernel".into(),
+        code: words(&[IMAD_MOV, STL_DUMMY, SHFL_DUMMY, EXIT]),
+        meta: KernelMeta { name: "kernel".into(), regcount: 32, exit_offsets: vec![0x30], ..Default::default() },
+        mercury_stub: None,
+        opcodes: None,
+    }])
+    .unwrap();
+    // Inject COOP_GROUP_INSTR_OFFSETS (0x28 -> 0x20) and ANNOTATIONS (0x55 -> kind=1, off=0x10)
+    {
+        let mut cf = CubinFile::from_bytes(tmpl).unwrap();
+        let idx = cf.find_section(".nv.info.kernel").unwrap();
+        let mut sec = NvInfoSection::parse(".nv.info.kernel", cf.section_bytes(idx).unwrap()).unwrap();
+        sec.records.push(EiRecord {
+            attr: 0x0028,
+            fmt: EiFmt::SVal,
+            data: 0x20u32.to_le_bytes().to_vec(),
+        });
+        let mut annot = Vec::new();
+        annot.extend_from_slice(&1u32.to_le_bytes());
+        annot.extend_from_slice(&0x10u32.to_le_bytes());
+        sec.records.push(EiRecord {
+            attr: 0x0055,
+            fmt: EiFmt::SVal,
+            data: annot,
+        });
+        cf.patch_section_resize(idx, &sec.to_bytes()).unwrap();
+        tmpl = cf.bytes;
+    }
+
+    // Insert 2 instructions before the body (+0x20 byte shift for STL, SHFL, EXIT!)
+    let shifted = words(&[NOP, NOP, IMAD_MOV, STL_DUMMY, SHFL_DUMMY, EXIT]);
+    let policy = RebuildResources {
+        relocate_positional_metadata: true,
+        ..Default::default()
+    };
+    let output = rebuild_cubin_with_resources(&tmpl, &[("kernel", shifted.clone(), None)], &policy).unwrap();
+    assert_eq!(exit_record(&output), vec![0x50]);
+
+    let cf_out = CubinFile::from_bytes(output).unwrap();
+    let idx = cf_out.find_section(".nv.info.kernel").unwrap();
+    let sec_out = NvInfoSection::parse(".nv.info.kernel", cf_out.section_bytes(idx).unwrap()).unwrap();
+    let coop = sec_out.records.iter().find(|r| r.attr == 0x0028).unwrap();
+    assert_eq!(u32::from_le_bytes(coop.data[0..4].try_into().unwrap()), 0x40);
+    let ann = sec_out.records.iter().find(|r| r.attr == 0x0055).unwrap();
+    assert_eq!(u32::from_le_bytes(ann.data[0..4].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(ann.data[4..8].try_into().unwrap()), 0x30);
+
+    // Fail-closed: deleting the SHFL word causes relocation to refuse cleanly!
+    let broken = words(&[NOP, IMAD_MOV, STL_DUMMY, EXIT]);
+    let err = rebuild_cubin_with_resources(&tmpl, &[("kernel", broken, None)], &policy)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("EIATTR_COOP_GROUP_INSTR_OFFSETS") && err.contains("failed to relocate"), "{err}");
+}
+
+#[test]
+fn a5_6_sm120_fhfma_fp16_and_bf16_roundtrip_bit_exact() {
+    let table = cubit::table::IsaTable::load_default().unwrap();
+    let index = table.decode_index();
+    let cases: &[(u128, &str)] = &[
+        (0x000fe200000200210000000414047223, "FHFMA R4, R20, R4, R33"),
+        (0x040fe200000200040000000515047223, "FHFMA R4, R21.reuse, R5, R4"),
+        (0x000fe200001a00040000000515057223, "FHFMA R5, R21.H1, R5.H1, R4"),
+        (0x040fe200001a00080000000915097223, "FHFMA R9, R21.reuse.H1, R9.H1, R8"),
+        (0x000fc8000006000b00000004040a7223, "FHFMA.BF16 R10, R4, R4, R11"),
+        (0x000fc800001e000a00000005050b7223, "FHFMA.BF16 R11, R5.H1, R5.H1, R10"),
+    ];
+    for &(word, want) in cases {
+        let dec = index.decode(word, 0, &table).unwrap_or_else(|e| panic!("decode {word:032x}: {e}"));
+        let text = cubit::printer::to_sass_lossless(&dec);
+        assert_eq!(text, want, "word {word:032x}");
+        let ctrl = cubit::scheduling::format_control_code(&cubit::scheduling::decode_sched_upper32((word >> 96) as u32));
+        let line = format!("[{ctrl}] {text} ;");
+        let parsed = cubit::parse_cuasm_line(&line, 0).unwrap();
+        let enc = cubit::encoder::encode_instruction(&parsed, &table).unwrap();
+        assert_eq!(enc, word, "re-encode mismatch for {line}");
+    }
+}

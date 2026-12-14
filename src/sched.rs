@@ -746,7 +746,7 @@ pub fn fallback_class(ins: &Instruction) -> Option<CtrlClass> {
         "UIMAD", "UIADD3", "ULOP3", "ULEA", "UISETP", "USEL", "UMOV", "USHF",
         "UPLOP3", "UPRMT", "UIDP", "VIADD", "VIMNMX", "VIADDMNMX", "VIMNMX3",
         "IMAD", "IADD3", "LOP3", "LEA", "ISETP", "SEL", "MOV", "SHF", "PRMT", "IMNMX",
-        "FADD", "FMUL", "FFMA", "HFMA2", "HMUL2", "HADD2", "HSET2", "HSETP2",
+        "FADD", "FMUL", "FFMA", "FHFMA", "FHADD", "HFMA2", "HMUL2", "HADD2", "HSET2", "HSETP2",
         "DFMA", "DMUL", "DADD", "DSETP", "FSETP", "FSEL", "FMNMX", "FMNMX3",
         "FADD2", "FMUL2", "FFMA2", "IDP", "MUFU", "FCHK", "FLO", "UFLO",
         "POPC", "BREV", "IABS", "FRND", "I2F", "I2FP", "F2F", "F2FP", "F2I",

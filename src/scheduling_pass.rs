@@ -1782,8 +1782,9 @@ fn base_latency(op: &str) -> u8 {
         // at <8 cycles when the consumer is the immediate next instruction.
         "R2UR" | "S2UR" | "R2P" | "P2R" | "R2B" => 8,
         "DFMA" | "DMUL" | "DADD" | "DSETP" => LATENCY_FP64,
-        "IMAD" | "LEA" | "FFMA" | "FMUL" | "FADD" | "HFMA2" | "HMMA" |
+        "IMAD" | "LEA" | "FFMA" | "FMUL" | "FADD" | "FHADD" | "HFMA2" | "HMMA" |
         "QMMA" | "IMMA" | "DMMA" => LATENCY_FMA,
+        "FHFMA" => 6,
         // Constant loads: real hit latency (hardware-measured, see LATENCY_LDC).
         // Only consulted for barrier-less defs — stall arithmetic clamps at 15,
         // so consumers also pick up the deficit across intervening issue slots.
@@ -1856,8 +1857,8 @@ fn sched2_deficit_lat(op: &str) -> u8 {
         "IMAD" | "IADD3" | "LEA" | "LOP3" | "SHF" | "HADD2" | "HFMA2"
         | "MOV" | "SEL" | "FSEL" | "FMNMX" | "VIMNMX" | "F2FP" | "PRMT"
         | "I2FP" | "IDP" | "HMUL2" | "F2IP" => 5,
-        // 6-cycle int add
-        "IADD" => 6,
+        // 6-cycle int add / mixed-precision FP16->FP32 FHFMA
+        "IADD" | "FHFMA" => 6,
         // predicate writers (consumed by ALU/branch) — full predicate forward latency
         "ISETP" | "FSETP" | "DSETP" | "HSETP2" | "PLOP3" | "UPLOP3"
         | "UISETP" | "UFSETP" | "ELECT" | "VOTE" | "VOTEU" => LATENCY_PRED,

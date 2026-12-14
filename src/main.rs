@@ -315,6 +315,11 @@ enum Commands {
         /// the record and offset.
         #[arg(long)]
         allow_stale_metadata: bool,
+        /// With -T / --eiattr-from: relocate positional `.nv.info.<kernel>` byte-offset
+        /// records (`EXIT`, `COOP_GROUP`, `INT_WARP_WIDE`, `MBARRIER`, `S2RCTAID`,
+        /// `ANNOTATIONS`) fail-closed to match rebuilt instruction offsets.
+        #[arg(long)]
+        relocate_metadata: bool,
         /// ELF identity of the output cubin: `13` (CUDA-13: EI_OSABI 0x41,
         /// EI_ABIVERSION 8, e_flags 0x06_00_SS_fX -- today's bytes, the default)
         /// or `12` (CUDA-12: EI_OSABI 0x33, EI_ABIVERSION 7, e_flags 0x00_SS_0A_SS).
@@ -450,6 +455,7 @@ fn main() -> Result<()> {
             mercury_stub,
             allow_regcount_change,
             allow_stale_metadata,
+            relocate_metadata,
             driver_abi,
         } => cmd_asm(
             &table,
@@ -461,6 +467,7 @@ fn main() -> Result<()> {
             mercury_stub.as_deref(),
             allow_regcount_change,
             allow_stale_metadata,
+            relocate_metadata,
             driver_abi,
         ),
         Commands::AsmText {
@@ -1912,6 +1919,7 @@ fn cmd_asm(
     mercury_stub_path: Option<&std::path::Path>,
     allow_regcount_change: bool,
     allow_stale_metadata: bool,
+    relocate_metadata: bool,
     driver_abi: u32,
 ) -> Result<()> {
     use cubit::elf::CubinFile;
@@ -1949,6 +1957,7 @@ fn cmd_asm(
             mercury_stub.as_deref(),
             allow_regcount_change,
             allow_stale_metadata,
+            relocate_metadata,
             driver_abi,
         );
     }
@@ -1972,6 +1981,7 @@ fn cmd_asm(
             mercury_stub.as_deref(),
             allow_regcount_change,
             allow_stale_metadata,
+            relocate_metadata,
             driver_abi,
         );
     }
@@ -2205,6 +2215,7 @@ fn cmd_asm_build_elf(
     mercury_stub_data: Option<&[u8]>,
     allow_regcount_change: bool,
     allow_stale_metadata: bool,
+    relocate_metadata: bool,
     driver_abi: u32,
 ) -> Result<()> {
     use cubit::elf_builder::KernelEntry;
@@ -4320,6 +4331,7 @@ fn cmd_asm_build_elf(
             declared_regcount: Default::default(),
             refuse_occupancy_change: !allow_regcount_change,
             allow_stale_metadata,
+            relocate_positional_metadata: relocate_metadata,
         };
         rebuild_cubin_with_resources(&ref_bytes, &patches, &resources)?
     } else {
@@ -4375,6 +4387,7 @@ fn cmd_asm_directive_format(
     mercury_stub: Option<&[u8]>,
     allow_regcount_change: bool,
     allow_stale_metadata: bool,
+    relocate_metadata: bool,
     driver_abi: u32,
 ) -> Result<()> {
     let tmpl_bytes = template_path
@@ -4391,6 +4404,7 @@ fn cmd_asm_directive_format(
         mercury_stub,
         allow_regcount_change,
         allow_stale_metadata,
+        relocate_metadata,
         driver_abi,
         verbose: true,
         output_label: Some(&out_label),

@@ -115,6 +115,21 @@ impl DecodeIndex {
                 ordered.push((key, ike, mods, mg));
             }
         }
+        for (key, ike) in &table.supplemental_entries {
+            if ike.encode_only {
+                continue;
+            }
+            for (mods, mg) in &ike.mod_groups {
+                if mg.encode_only {
+                    continue;
+                }
+                // Canonical JSON table rows always take priority over supplemental rows.
+                if table.entries.get(key).is_some_and(|e| e.mod_groups.contains_key(mods)) {
+                    continue;
+                }
+                ordered.push((key, ike, mods, mg));
+            }
+        }
         ordered.sort_by(|a, b| (a.0, a.2).cmp(&(b.0, b.2)));
         for (key, _ike, mods, mg) in ordered {
             {
@@ -534,7 +549,7 @@ impl DecodeIndex {
                 // `-Rc` 75 are law. Every legal (denormal mode, scale, rounding, SAT / FTZ, NAN, XORSIGN) x
                 // form is a measured row on the 14 keys; fail closed otherwise. The uniform twin (UFADD / UFMUL /
                 // UFFMA / UFSEL, tools/probes/re_sm120_ufp32_alu.py) carries the same law in the same bits.
-                "FADD" | "FMUL" | "FFMA" | "FMNMX" | "UFADD" | "UFMUL" | "UFFMA" | "UFSEL" |
+                "FADD" | "FMUL" | "FFMA" | "FHFMA" | "FHADD" | "FMNMX" | "UFADD" | "UFMUL" | "UFFMA" | "UFSEL" |
                 // I2F / FRND (2026-11-07, session G, tools/probes/re_sm120_conv.py, nvdisasm 13.1): I2F's destination
                 // type [77:75] and FRND's text-inert bits 72-74 sit in the window (the fallback printed the `I2F.???0`
                 // glyph word as `I2F.F16` and FRND's bit-72 neighbour as `FRND R4, -R2`). Every legal (type, rounding,

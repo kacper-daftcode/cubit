@@ -3536,6 +3536,15 @@ pub struct RebuildResources {
     /// [`stale_positional_metadata`]) no longer name the instructions they were
     /// recorded for; the default refuses and names the record and offset.
     pub allow_stale_metadata: bool,
+    /// Relocate the template's positional `.nv.info.<kernel>` byte-offset records
+    /// (`EIATTR_EXIT_INSTR_OFFSETS`, `EIATTR_S2RCTAID_INSTR_OFFSETS`,
+    /// `EIATTR_COOP_GROUP_INSTR_OFFSETS`, `EIATTR_INT_WARP_WIDE_INSTR_OFFSETS`,
+    /// `EIATTR_MBARRIER_INSTR_OFFSETS`, `EIATTR_ANNOTATIONS`) to match the
+    /// rebuilt instruction offsets via exact control-stripped instruction alignment
+    /// (fail-closed: refuses if any positional entry cannot be unambiguously mapped
+    /// to an instruction with the exact same 12-bit opcode in the rebuilt code, or
+    /// if `.rela.text.<kernel>` is non-empty on a length-changed kernel).
+    pub relocate_positional_metadata: bool,
 }
 
 /// The `.nv.info.<kernel>` records that are lists of byte offsets into the kernel's
@@ -3550,6 +3559,19 @@ pub const POSITIONAL_EIATTRS: [(u16, &str, usize); 4] = [
     (0x0028, "EIATTR_COOP_GROUP_INSTR_OFFSETS", 4),
     (0x0031, "EIATTR_INT_WARP_WIDE_INSTR_OFFSETS", 4),
     (0x0039, "EIATTR_MBARRIER_INSTR_OFFSETS", 16),
+];
+
+/// Full table of positional `.nv.info.<kernel>` records for fail-closed offset relocation:
+/// `(attr_id, name, entry_stride, offset_byte_within_entry)`.
+/// Includes `EIATTR_S2RCTAID_INSTR_OFFSETS` (0x1d) and `EIATTR_ANNOTATIONS` (0x55: 8-byte
+/// entries `(kind: u32, offset: u32)` such as `SpillRefill` in Triton/ptxas 13 cubins).
+pub const POSITIONAL_EIATTR_SPECS: [(u16, &str, usize, usize); 6] = [
+    (0x001c, "EIATTR_EXIT_INSTR_OFFSETS", 4, 0),
+    (0x001d, "EIATTR_S2RCTAID_INSTR_OFFSETS", 4, 0),
+    (0x0028, "EIATTR_COOP_GROUP_INSTR_OFFSETS", 4, 0),
+    (0x0031, "EIATTR_INT_WARP_WIDE_INSTR_OFFSETS", 4, 0),
+    (0x0039, "EIATTR_MBARRIER_INSTR_OFFSETS", 16, 0),
+    (0x0055, "EIATTR_ANNOTATIONS", 8, 4),
 ];
 
 /// Extract every code byte offset pinned by [`POSITIONAL_EIATTRS`] inside
@@ -3636,6 +3658,410 @@ pub fn stale_positional_metadata(
         }
     }
     out
+}
+
+/// Strip control-word and reuse bits `[124:105]` from a 128-bit instruction word
+/// to obtain its canonical payload identity for instruction alignment.
+#[inline]
+fn word_payload_key(word: u128) -> u128 {
+    const NON_RESOURCE_BITS: u128 = ((1u128 << 20) - 1) << 105;
+    word & !NON_RESOURCE_BITS
+}
+
+/// Longest increasing subsequence of `(t_idx, n_idx)` pairs ordered by `t_idx`,
+/// returning the subsequence strictly increasing in `n_idx`.
+fn lis_anchors(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut tails_val: Vec<usize> = Vec::new();
+    let mut tails_pos: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+
+    for (i, &(_t, n)) in pairs.iter().enumerate() {
+        let pos = tails_val.partition_point(|&v| v < n);
+        if pos > 0 {
+            prev[i] = Some(tails_pos[pos - 1]);
+        }
+        if pos == tails_val.len() {
+            tails_val.push(n);
+            tails_pos.push(i);
+        } else {
+            tails_val[pos] = n;
+            tails_pos[pos] = i;
+        }
+    }
+
+    let mut out = Vec::with_capacity(tails_pos.len());
+    let mut cur = tails_pos.last().copied();
+    while let Some(i) = cur {
+        out.push(pairs[i]);
+        cur = prev[i];
+    }
+    out.reverse();
+    out
+}
+
+/// Align slice `t[t_lo..t_hi]` to `n[n_lo..n_hi]` on keys `T: Eq + Hash + Copy`,
+/// filling `mapping[ti] = Some(ni)` for matched elements.
+fn align_slice_by_key<T: Eq + std::hash::Hash + Copy>(
+    t: &[T],
+    n: &[T],
+    t_lo: usize,
+    t_hi: usize,
+    n_lo: usize,
+    n_hi: usize,
+    mapping: &mut [Option<usize>],
+) {
+    let mut tl = t_lo;
+    let mut th = t_hi;
+    let mut nl = n_lo;
+    let mut nh = n_hi;
+
+    // Trim matching prefix
+    while tl < th && nl < nh && t[tl] == n[nl] {
+        mapping[tl] = Some(nl);
+        tl += 1;
+        nl += 1;
+    }
+    // Trim matching suffix
+    while tl < th && nl < nh && t[th - 1] == n[nh - 1] {
+        th -= 1;
+        nh -= 1;
+        mapping[th] = Some(nh);
+    }
+    if tl >= th || nl >= nh {
+        return;
+    }
+
+    // Patience anchors: keys occurring exactly once in t[tl..th] and once in n[nl..nh].
+    let mut t_counts: std::collections::HashMap<T, (usize, usize)> = std::collections::HashMap::new();
+    for (ti, &val) in t.iter().enumerate().take(th).skip(tl) {
+        t_counts
+            .entry(val)
+            .and_modify(|e| e.0 += 1)
+            .or_insert((1, ti));
+    }
+    let mut n_counts: std::collections::HashMap<T, (usize, usize)> = std::collections::HashMap::new();
+    for (ni, &val) in n.iter().enumerate().take(nh).skip(nl) {
+        n_counts
+            .entry(val)
+            .and_modify(|e| e.0 += 1)
+            .or_insert((1, ni));
+    }
+
+    let mut unique_pairs: Vec<(usize, usize)> = Vec::new();
+    for (ti, &val) in t.iter().enumerate().take(th).skip(tl) {
+        if t_counts.get(&val).is_some_and(|&(c, _)| c == 1) {
+            if let Some(&(1, ni)) = n_counts.get(&val) {
+                unique_pairs.push((ti, ni));
+            }
+        }
+    }
+
+    let anchors = lis_anchors(&unique_pairs);
+    if !anchors.is_empty() {
+        let mut prev_t = tl;
+        let mut prev_n = nl;
+        for (at, an) in anchors {
+            align_slice_by_key(t, n, prev_t, at, prev_n, an, mapping);
+            mapping[at] = Some(an);
+            prev_t = at + 1;
+            prev_n = an + 1;
+        }
+        align_slice_by_key(t, n, prev_t, th, prev_n, nh, mapping);
+        return;
+    }
+
+    // Small unmatched gap: exact LCS DP
+    let m = th - tl;
+    let k = nh - nl;
+    if m.saturating_mul(k) <= 2_000_000 {
+        let stride = k + 1;
+        let mut dp = vec![0u32; (m + 1) * stride];
+        for i in (0..m).rev() {
+            for j in (0..k).rev() {
+                dp[i * stride + j] = if t[tl + i] == n[nl + j] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0;
+        let mut j = 0;
+        while i < m && j < k {
+            if t[tl + i] == n[nl + j] {
+                mapping[tl + i] = Some(nl + j);
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    } else {
+        // Large repetitive gap without unique anchors: greedy forward queue match
+        let mut queues: std::collections::HashMap<T, std::collections::VecDeque<usize>> =
+            std::collections::HashMap::new();
+        for (ni, &val) in n.iter().enumerate().take(nh).skip(nl) {
+            queues.entry(val).or_default().push_back(ni);
+        }
+        let mut cursor = nl;
+        for (ti, &val) in t.iter().enumerate().take(th).skip(tl) {
+            if let Some(q) = queues.get_mut(&val) {
+                while let Some(&front) = q.front() {
+                    if front < cursor {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(ni) = q.pop_front() {
+                    mapping[ti] = Some(ni);
+                    cursor = ni + 1;
+                }
+            }
+        }
+    }
+}
+
+/// Align template 16-byte instruction words to rebuilt 16-byte instruction words.
+/// Pass 1 aligns on control/reuse-stripped 128-bit payloads; Pass 2 refines remaining
+/// unmatched gaps (e.g. after register reallocation or operand edits) on 12-bit opcodes.
+fn align_template_words(template_code: &[u8], new_code: &[u8]) -> Vec<Option<usize>> {
+    let t_words: Vec<u128> = template_code
+        .chunks_exact(16)
+        .map(|c| word_payload_key(u128::from_le_bytes(c.try_into().unwrap())))
+        .collect();
+    let n_words: Vec<u128> = new_code
+        .chunks_exact(16)
+        .map(|c| word_payload_key(u128::from_le_bytes(c.try_into().unwrap())))
+        .collect();
+    let mut mapping = vec![None; t_words.len()];
+    align_slice_by_key(&t_words, &n_words, 0, t_words.len(), 0, n_words.len(), &mut mapping);
+
+    // Pass 2: align remaining unmatched gaps by 12-bit opcode (handles in-place register
+    // recoloring / desc[UR] retargeting / RA inside otherwise shifted blocks).
+    let t_ops: Vec<u32> = t_words.iter().map(|&w| (w & 0xfff) as u32).collect();
+    let n_ops: Vec<u32> = n_words.iter().map(|&w| (w & 0xfff) as u32).collect();
+    let mut t_cur = 0usize;
+    let mut n_cur = 0usize;
+    while t_cur < t_words.len() {
+        if let Some(ni) = mapping[t_cur] {
+            n_cur = ni + 1;
+            t_cur += 1;
+            continue;
+        }
+        let gap_t_lo = t_cur;
+        while t_cur < t_words.len() && mapping[t_cur].is_none() {
+            t_cur += 1;
+        }
+        let gap_t_hi = t_cur;
+        let gap_n_hi = if t_cur < t_words.len() {
+            mapping[t_cur].unwrap_or(n_words.len())
+        } else {
+            n_words.len()
+        };
+        if n_cur < gap_n_hi {
+            align_slice_by_key(&t_ops, &n_ops, gap_t_lo, gap_t_hi, n_cur, gap_n_hi, &mut mapping);
+        }
+        n_cur = gap_n_hi;
+    }
+
+    mapping
+}
+
+/// Fail-closed relocation of positional `.nv.info.<kernel>` byte-offset records when
+/// `template_code` is replaced by `new_code` (including instruction insertions/deletions).
+///
+/// Relocates:
+/// - `EIATTR_EXIT_INSTR_OFFSETS` (0x1c): recomputed directly from all `EXIT` (0x94d)
+///   instructions in `new_code` (supporting both identical and changed EXIT counts).
+/// - `EIATTR_S2RCTAID_INSTR_OFFSETS` (0x1d), `EIATTR_COOP_GROUP_INSTR_OFFSETS` (0x28),
+///   `EIATTR_INT_WARP_WIDE_INSTR_OFFSETS` (0x31), `EIATTR_MBARRIER_INSTR_OFFSETS` (0x39),
+///   `EIATTR_ANNOTATIONS` (0x55): every entry's byte offset is relocated via exact
+///   instruction alignment + 1-to-1 bijection + exact 12-bit opcode verification.
+///
+/// Refuses (returns `Err`) if `.rela.text.<kernel>` is non-empty on a shifted kernel
+/// or if any positional entry cannot be unambiguously mapped to an instruction with
+/// the exact same 12-bit opcode in `new_code`.
+pub fn relocate_positional_metadata(
+    cubin: &mut crate::elf::CubinFile,
+    kernel: &str,
+    template_code: &[u8],
+    new_code: &[u8],
+) -> Result<usize> {
+    // Fail-closed: refuse relocating shifted code when .rela.text.<kernel> carries entries.
+    if template_code.len() != new_code.len() {
+        if let Some(rela_idx) = cubin.find_section(&format!(".rela.text.{kernel}")) {
+            if let Some(rela_bytes) = cubin.section_bytes(rela_idx) {
+                if !rela_bytes.is_empty() {
+                    anyhow::bail!(
+                        "{kernel}: cannot relocate positional metadata across length-changed code \
+                         because .rela.text.{kernel} is non-empty ({} bytes)",
+                        rela_bytes.len()
+                    );
+                }
+            }
+        }
+    }
+
+    let info_name = format!(".nv.info.{kernel}");
+    let Some(info_idx) = cubin.find_section(&info_name) else {
+        return Ok(0);
+    };
+    let Some(orig_bytes) = cubin.section_bytes(info_idx).map(|b| b.to_vec()) else {
+        return Ok(0);
+    };
+    let mut sec = crate::eiattr::NvInfoSection::parse(&info_name, &orig_bytes)?;
+
+    let has_positional = sec
+        .records
+        .iter()
+        .any(|r| POSITIONAL_EIATTR_SPECS.iter().any(|(a, _, _, _)| *a == r.attr));
+    if !has_positional {
+        return Ok(0);
+    }
+
+    let mapping = align_template_words(template_code, new_code);
+    let n_words = new_code.len() / 16;
+    let mut relocated_total = 0usize;
+    let mut modified = false;
+
+    for rec in &mut sec.records {
+        let Some(&(_attr, name, stride, off_in_entry)) =
+            POSITIONAL_EIATTR_SPECS.iter().find(|(a, _, _, _)| *a == rec.attr)
+        else {
+            continue;
+        };
+
+        // EIATTR_EXIT_INSTR_OFFSETS: exact deterministic scan of all EXIT words in new_code.
+        if rec.attr == 0x001c {
+            let mut new_exits: Vec<u32> = Vec::new();
+            for off in (0..new_code.len()).step_by(16) {
+                if opcode_at(new_code, off) == Some(EXIT_OPCODE) {
+                    new_exits.push(off as u32);
+                }
+            }
+            if new_exits.is_empty() && !rec.data.is_empty() {
+                anyhow::bail!(
+                    "{kernel}: {name} relocation refused: rebuilt code contains zero EXIT (0x94d) instructions"
+                );
+            }
+            let mut new_data = Vec::with_capacity(new_exits.len() * 4);
+            for off in &new_exits {
+                new_data.extend_from_slice(&off.to_le_bytes());
+            }
+            if rec.data != new_data {
+                rec.data = new_data;
+                modified = true;
+            }
+            relocated_total += new_exits.len();
+            continue;
+        }
+
+        // Other positional records: preserve entry count & companion bytes, relocate offset u32.
+        let mut used_new_offs: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut i = 0usize;
+        while i + off_in_entry + 4 <= rec.data.len() {
+            let old_off = u32::from_le_bytes(
+                rec.data[i + off_in_entry..i + off_in_entry + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let Some(old_op) = opcode_at(template_code, old_off) else {
+                i += stride;
+                continue;
+            };
+            if old_off % 16 != 0 {
+                anyhow::bail!(
+                    "{kernel}: {name} entry at byte +{i} has unaligned template offset {old_off:#x}"
+                );
+            }
+            let old_idx = old_off / 16;
+
+            let mut resolved_idx: Option<usize> = None;
+            if let Some(ni) = mapping.get(old_idx).copied().flatten() {
+                let cand_off = ni * 16;
+                if opcode_at(new_code, cand_off) == Some(old_op)
+                    && !used_new_offs.contains(&(cand_off as u32))
+                {
+                    resolved_idx = Some(ni);
+                }
+            }
+
+            if resolved_idx.is_none() {
+                let t_lo = (0..old_idx)
+                    .rev()
+                    .find(|&ti| mapping[ti].is_some())
+                    .map_or(0, |ti| ti + 1);
+                let n_lo = if t_lo == 0 {
+                    0
+                } else {
+                    mapping[t_lo - 1].map_or(0, |ni| ni + 1)
+                };
+                let t_hi = ((old_idx + 1)..mapping.len())
+                    .find(|&ti| mapping[ti].is_some())
+                    .unwrap_or(mapping.len());
+                let n_hi = if t_hi >= mapping.len() {
+                    n_words
+                } else {
+                    mapping[t_hi].unwrap_or(n_words)
+                };
+
+                let claimed_in_gap: std::collections::BTreeSet<usize> = mapping[t_lo..t_hi]
+                    .iter()
+                    .filter_map(|&m| m)
+                    .collect();
+                let cand_n: Vec<usize> = (n_lo..n_hi)
+                    .filter(|&ni| {
+                        !claimed_in_gap.contains(&ni)
+                            && !used_new_offs.contains(&((ni * 16) as u32))
+                            && opcode_at(new_code, ni * 16) == Some(old_op)
+                    })
+                    .collect();
+                let unmatched_t: Vec<usize> = (t_lo..t_hi)
+                    .filter(|&ti| {
+                        mapping[ti].is_none() && opcode_at(template_code, ti * 16) == Some(old_op)
+                    })
+                    .collect();
+
+                if cand_n.len() == 1 && unmatched_t.len() <= 1 {
+                    resolved_idx = Some(cand_n[0]);
+                } else if cand_n.len() == unmatched_t.len() {
+                    if let Some(ord) = unmatched_t.iter().position(|&ti| ti == old_idx) {
+                        resolved_idx = Some(cand_n[ord]);
+                    }
+                }
+            }
+
+            let Some(new_idx) = resolved_idx else {
+                anyhow::bail!(
+                    "{kernel}: failed to relocate {name} offset {old_off:#x} (template opcode {old_op:#05x}): \
+                     no unambiguous matching instruction in rebuilt code ({} bytes)",
+                    new_code.len()
+                );
+            };
+            let new_off = (new_idx * 16) as u32;
+            if new_off as usize != old_off {
+                rec.data[i + off_in_entry..i + off_in_entry + 4]
+                    .copy_from_slice(&new_off.to_le_bytes());
+                modified = true;
+            }
+            used_new_offs.insert(new_off);
+            relocated_total += 1;
+            i += stride;
+        }
+    }
+
+    if modified {
+        let new_bytes = sec.to_bytes();
+        cubin.patch_section_resize(info_idx, &new_bytes)?;
+    }
+
+    Ok(relocated_total)
 }
 
 /// Registers are allocated per warp in units of 256 (8 per thread): the
@@ -3733,26 +4159,31 @@ pub fn rebuild_cubin_with_resources(
         code.resize(target_size, 0);
 
         // A5: the template's positional metadata (EXIT / COOP_GROUP / INT_WARP_WIDE /
-        // MBARRIER instruction-offset lists) is copied verbatim; an edit that moved the
-        // listed instructions would leave it naming other words. Schedule / reuse edits
-        // never move anything, so only a changed payload is checked.
+        // MBARRIER / S2RCTAID / ANNOTATIONS instruction-offset lists) is copied verbatim
+        // unless `relocate_positional_metadata` is enabled. Schedule / reuse edits never
+        // move anything, so only a changed payload is checked or relocated.
         if !same_payload {
-            let stale = stale_positional_metadata(&cubin, kernel_name, &template_code, &code);
-            if !stale.is_empty() {
-                if resources.allow_stale_metadata {
-                    for line in &stale {
-                        eprintln!("warning: {kernel_name}: {line} (kept as copied: --allow-stale-metadata)");
+            if resources.relocate_positional_metadata {
+                relocate_positional_metadata(&mut cubin, kernel_name, &template_code, &code)?;
+            } else {
+                let stale = stale_positional_metadata(&cubin, kernel_name, &template_code, &code);
+                if !stale.is_empty() {
+                    if resources.allow_stale_metadata {
+                        for line in &stale {
+                            eprintln!("warning: {kernel_name}: {line} (kept as copied: --allow-stale-metadata)");
+                        }
+                    } else {
+                        anyhow::bail!(
+                            "{kernel_name}: the rebuilt code moved instructions that the template's \
+                             .nv.info.{kernel_name} records address by byte offset, so the copied metadata \
+                             would be stale:\n  {}\nKeep the listed instructions at their offsets (same-length \
+                             edits; pad with NOP), pass --relocate-metadata to relocate positional records \
+                             fail-closed, build the kernel standalone (`asm` without -T regenerates \
+                             the records), or pass --allow-stale-metadata to write the cubin with the \
+                             template's records as they are.",
+                            stale.join("\n  ")
+                        );
                     }
-                } else {
-                    anyhow::bail!(
-                        "{kernel_name}: the rebuilt code moved instructions that the template's \
-                         .nv.info.{kernel_name} records address by byte offset, so the copied metadata \
-                         would be stale:\n  {}\nKeep the listed instructions at their offsets (same-length \
-                         edits; pad with NOP), build the kernel standalone (`asm` without -T regenerates \
-                         the records), or pass --allow-stale-metadata to write the cubin with the \
-                         template's records as they are.",
-                        stale.join("\n  ")
-                    );
                 }
             }
         }

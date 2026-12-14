@@ -282,6 +282,65 @@ impl CubinFile {
         for b in &mut self.bytes[sec_offset + data.len()..sec_offset + sec_size] { *b = 0; }
         Ok(())
     }
+
+    /// Patch a section's bytes, supporting both exact same-size in-place overwrites
+    /// and resized sections (preserving 128-byte alignment of all subsequent sections).
+    pub fn patch_section_resize(&mut self, sec_idx: usize, data: &[u8]) -> anyhow::Result<()> {
+        let e_shoff = u64::from_le_bytes(self.bytes[0x28..0x30].try_into().unwrap()) as usize;
+        let e_shentsize = u16::from_le_bytes([self.bytes[0x3A], self.bytes[0x3B]]) as usize;
+        let sh_offset_pos = e_shoff + sec_idx * e_shentsize + 0x18;
+        let sh_size_pos = e_shoff + sec_idx * e_shentsize + 0x20;
+        let sec_offset = u64::from_le_bytes(self.bytes[sh_offset_pos..sh_offset_pos + 8].try_into().unwrap()) as usize;
+        let old_size = u64::from_le_bytes(self.bytes[sh_size_pos..sh_size_pos + 8].try_into().unwrap()) as usize;
+
+        if data.len() == old_size {
+            self.bytes[sec_offset..sec_offset + old_size].copy_from_slice(data);
+            return Ok(());
+        }
+
+        // Pad the spliced file span by a multiple of 128 bytes relative to old_size
+        // so all subsequent sections (e.g. .text with sh_addralign=0x80) keep their
+        // exact alignment while sh_size records the exact logical length `data.len()`.
+        let new_span = if data.len() <= old_size {
+            old_size
+        } else {
+            let growth = data.len() - old_size;
+            old_size + growth.div_ceil(128) * 128
+        };
+        if new_span == old_size {
+            self.bytes[sec_offset..sec_offset + data.len()].copy_from_slice(data);
+            for b in &mut self.bytes[sec_offset + data.len()..sec_offset + old_size] {
+                *b = 0;
+            }
+            self.bytes[sh_size_pos..sh_size_pos + 8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            return Ok(());
+        }
+
+        let delta = new_span as i64 - old_size as i64;
+        let end = sec_offset + old_size;
+        let mut padded = Vec::with_capacity(new_span);
+        padded.extend_from_slice(data);
+        padded.resize(new_span, 0);
+
+        let mut result = Vec::with_capacity((self.bytes.len() as i64 + delta) as usize);
+        result.extend_from_slice(&self.bytes[..sec_offset]);
+        result.extend_from_slice(&padded);
+        result.extend_from_slice(&self.bytes[end..]);
+        self.bytes = result;
+
+        self.fix_elf_offsets(sec_offset, old_size, new_span)?;
+        // Restore exact logical sh_size = data.len() (fix_elf_offsets wrote new_span)
+        let new_e_shoff = u64::from_le_bytes(self.bytes[0x28..0x30].try_into().unwrap()) as usize;
+        let new_sh_size_pos = new_e_shoff + sec_idx * e_shentsize + 0x20;
+        self.bytes[new_sh_size_pos..new_sh_size_pos + 8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+
+        for ts in &mut self.text_sections {
+            if (ts.1 as usize) > sec_offset {
+                ts.1 = (ts.1 as i64 + delta) as u64;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Derive the numeric SM arch (e.g. 100, 103, 120) from CUDA ELF e_flags.

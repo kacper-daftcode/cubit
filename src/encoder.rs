@@ -314,7 +314,7 @@ fn zero_payload_junk(
     if BRANCH_OPS.iter().any(|&o| insn.opcode == o) {
         return None;
     }
-    let ike = table.entries.get(key)?;
+    let ike = table.get_key(key)?;
     // Sibling-proven imm/ureg payload windows per token.
     let mut win: std::collections::HashMap<i32, u128> = std::collections::HashMap::new();
     for sib in ike.mod_groups.values() {
