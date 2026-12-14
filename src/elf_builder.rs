@@ -3628,9 +3628,64 @@ pub fn positional_eiattr_offsets(template_bytes: &[u8], kernel: &str) -> std::co
 
 /// The SM120 / SM100-family `EXIT` opcode (bits [11:0] of a word).
 const EXIT_OPCODE: u32 = 0x94d;
+/// The SM120 / SM100-family `NOP` opcode (bits [11:0] of a word).
+const NOP_OPCODE: u32 = 0x918;
 
 fn opcode_at(code: &[u8], off: usize) -> Option<u32> {
     code.get(off..off + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0xfff)
+}
+
+/// PC-sensitive 12-bit opcodes whose targets or return addresses can be encoded as raw
+/// byte-offset immediates (`MOV Rn, 0x... ; CALL.REL.NOINC ; ... RET`), constant-memory
+/// jump tables (`BRX`/`BRXU`/`JMX`/`JMXU`), or PC-relative arithmetic (`LEPC`).
+/// Verified collision-free across `sm_100a`, `sm_103a`, `sm_120`, and `sm_121a`.
+fn pc_sensitive_op_name(lo12: u32) -> Option<&'static str> {
+    match lo12 {
+        0x343 | 0x943 | 0x944 => Some("CALL"),
+        0x949 => Some("BRX"),
+        0x94c => Some("JMX"),
+        0x94e => Some("LEPC"),
+        0x950 => Some("RET"),
+        0x951 => Some("PRET"),
+        0x958 => Some("BRXU"),
+        0x959 => Some("JMXU"),
+        _ => None,
+    }
+}
+
+/// Byte length of `code` excluding trailing 16-byte `NOP` (0x918), zero alignment padding,
+/// and the canonical trailing `BRA -0x10` dead-tail self-loop trampoline emitted by nvcc /
+/// `build_cubin` at the end of a 128-byte aligned `.text` section.
+fn trimmed_code_len(code: &[u8]) -> usize {
+    const BRA_SELF_PAYLOAD: u128 = 0x0000_0000_0383_ffff_ffff_fffc_00fc_7947;
+    let mut len = code.len() - (code.len() % 16);
+    while len >= 16 {
+        let off = len - 16;
+        let op = opcode_at(code, off).unwrap_or(0);
+        let word = u128::from_le_bytes(code[off..len].try_into().unwrap());
+        if op == NOP_OPCODE
+            || word == 0
+            || word_payload_key(word) == BRA_SELF_PAYLOAD
+        {
+            len -= 16;
+        } else {
+            break;
+        }
+    }
+    len
+}
+
+/// Collect `(byte_offset, lo12, name)` for every PC-sensitive instruction in `code`.
+fn scan_pc_sensitive_ops(code: &[u8]) -> Vec<(usize, u32, &'static str)> {
+    let mut out = Vec::new();
+    for off in (0..code.len()).step_by(16) {
+        if let Some(op) = opcode_at(code, off) {
+            if let Some(name) = pc_sensitive_op_name(op) {
+                out.push((off, op, name));
+            }
+        }
+    }
+    out
 }
 
 /// The template's positional `.nv.info.<kernel>` records checked against the rebuilt code
@@ -3905,17 +3960,24 @@ fn align_template_words(template_code: &[u8], new_code: &[u8]) -> Vec<Option<usi
 ///   `EIATTR_ANNOTATIONS` (0x55): every entry's byte offset is relocated via exact
 ///   instruction alignment + 1-to-1 bijection + exact 12-bit opcode verification.
 ///
-/// Refuses (returns `Err`) if `.rela.text.<kernel>` is non-empty on a shifted kernel
-/// or if any positional entry cannot be unambiguously mapped to an instruction with
-/// the exact same 12-bit opcode in `new_code`.
+/// Refuses (returns `Err`) if:
+/// - `.rela.text.<kernel>` is non-empty on a shifted kernel,
+/// - the template contains PC-sensitive instructions (`CALL`/`RET`/`PRET`/`BRX`/`BRXU`/
+///   `JMX`/`JMXU`/`LEPC`) and instructions shifted (length changed, trailing-padding-absorbed
+///   shift, or any PC-sensitive / positional offset moved), or
+/// - any positional entry cannot be unambiguously mapped to an instruction with
+///   the exact same 12-bit opcode in `new_code`.
 pub fn relocate_positional_metadata(
     cubin: &mut crate::elf::CubinFile,
     kernel: &str,
     template_code: &[u8],
     new_code: &[u8],
 ) -> Result<usize> {
+    let length_changed = template_code.len() != new_code.len()
+        || trimmed_code_len(template_code) != trimmed_code_len(new_code);
+
     // Fail-closed: refuse relocating shifted code when .rela.text.<kernel> carries entries.
-    if template_code.len() != new_code.len() {
+    if length_changed {
         if let Some(rela_idx) = cubin.find_section(&format!(".rela.text.{kernel}")) {
             if let Some(rela_bytes) = cubin.section_bytes(rela_idx) {
                 if !rela_bytes.is_empty() {
@@ -3926,6 +3988,24 @@ pub fn relocate_positional_metadata(
                     );
                 }
             }
+        }
+    }
+
+    // Fail-closed: refuse shifting instruction offsets in kernels containing PC-sensitive
+    // instructions (CALL/RET/PRET/BRX/BRXU/JMX/JMXU/LEPC), even when .rela.text is empty
+    // or the insertion fits inside 128-byte trailing NOP padding — ptxas encodes CALL return
+    // addresses as raw immediates (`MOV Rn, 0x...`) and jump tables as raw offsets, so shifting
+    // code offsets turns RET/BRX into an infinite GPU loop.
+    let tmpl_pc_ops = scan_pc_sensitive_ops(template_code);
+    if !tmpl_pc_ops.is_empty() {
+        let new_pc_ops = scan_pc_sensitive_ops(new_code);
+        if length_changed || tmpl_pc_ops != new_pc_ops {
+            let (off, op, name) = tmpl_pc_ops[0];
+            anyhow::bail!(
+                "{kernel}: cannot relocate code across instruction offset shift because template \
+                 contains PC-sensitive instruction {name} (opcode {op:#05x} at offset {off:#x}): \
+                 hardcoded return-PC immediates / jump-table / LEPC offsets cannot be safely shifted"
+            );
         }
     }
 
@@ -4088,6 +4168,13 @@ pub fn relocate_positional_metadata(
     }
 
     if modified {
+        if !tmpl_pc_ops.is_empty() {
+            let (off, op, name) = tmpl_pc_ops[0];
+            anyhow::bail!(
+                "{kernel}: cannot relocate positional metadata across moved instructions because \
+                 template contains PC-sensitive instruction {name} (opcode {op:#05x} at offset {off:#x})"
+            );
+        }
         let new_bytes = sec.to_bytes();
         cubin.patch_section_resize(info_idx, &new_bytes)?;
     }

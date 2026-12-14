@@ -1112,6 +1112,9 @@ impl DepLatTable {
                 m = m.max(ov);
             }
         }
+        // Opaque `__raw__` words settle reaching fixed-latency producers unconditionally (even
+        // without `CUBIT_SYNC_CLASSES`), so never prune below their settle horizon.
+        m = m.max(if has_mma { 29 } else { 13 });
         m.min(CAP)
     }
 
@@ -2730,6 +2733,33 @@ pub(crate) fn needs_of_into(
             }
         }
     }
+    // Fail-closed guard for opaque `__raw__` words: their operand reads are invisible to the
+    // dependency graph, so settle every reaching fixed-latency producer conservatively before the
+    // raw word (GPR=7, uniform/predicate=13, MMA=29) regardless of `CUBIT_SYNC_CLASSES`.
+    if !t.only_barriers && cons.opcode == "__raw__" {
+        for e in st {
+            let (key, d, have) = (e.0, e.1 as usize, e.2);
+            if key >= KEY_RES || d == c {
+                continue;
+            }
+            let psem = &sem[d];
+            if psem.skip_raw_prod {
+                continue;
+            }
+            let l: u8 = if psem.is_warp_mma {
+                29
+            } else if key >= KEY_PRED {
+                // Predicates, uniform registers, and uniform predicates
+                13
+            } else {
+                // Fixed-latency GPR producers (IMAD/IADD3/LEA/MOV/SHF -> opaque LDG/STG/ALU)
+                7
+            };
+            if !out.iter().any(|n| n.def == d && n.need >= l) {
+                out.push(Need { key, def: d, have, need: l, kind: "opaque-raw", res: None, defaulted: false });
+            }
+        }
+    }
 }
 
 /// Every requirement instruction `c` puts on the reaching definitions in `st`.
@@ -4290,5 +4320,39 @@ mod tests {
                 assert!(DepLatTable::from_spec("sm120", 120).is_err());
             });
         }
+    }
+
+    #[test]
+    fn opaque_raw_settles_reaching_producers_conservatively() {
+        let t = DepLatTable::from_json(SM120_TABLE).unwrap();
+        let mut k = kernel(&[
+            "IMAD.U32 R6, R0, 0x8, R3 ;",
+            "__raw__0x000e2400181e0b000000000806087981 ;",
+            "EXIT ;",
+        ]);
+        k[0].ctrl.stall = 1;
+        k[1].ctrl.stall = 2;
+        let rep = apply(&mut k, &t);
+        assert!(rep.unresolved.is_empty(), "{rep:?}");
+        assert!(
+            k[0].ctrl.stall >= 7,
+            "IMAD producer before opaque __raw__ must settle >= 7 cycles, got S{:02}",
+            k[0].ctrl.stall
+        );
+
+        let mut ku = kernel(&[
+            "UMOV UR8, 0x40 ;",
+            "__raw__0x000e2400181e0b000000000806087981 ;",
+            "EXIT ;",
+        ]);
+        ku[0].ctrl.stall = 1;
+        ku[1].ctrl.stall = 2;
+        let rep_u = apply(&mut ku, &t);
+        assert!(rep_u.unresolved.is_empty(), "{rep_u:?}");
+        assert!(
+            ku[0].ctrl.stall >= 13,
+            "uniform producer before opaque __raw__ must settle >= 13 cycles, got S{:02}",
+            ku[0].ctrl.stall
+        );
     }
 }

@@ -230,3 +230,26 @@ fn fhadd_is_a_dest_first_alu() {
         assert_eq!(x.ruses, v(&uses), "{sass}");
     }
 }
+
+#[test]
+fn f2i_and_i2f_64bit_integer_pairs_and_ureg_sources() {
+    let f2i = xfer("F2I.U64.TRUNC R56, R56 ;");
+    assert!(f2i.known);
+    assert_eq!(f2i.rdefs, v(&[56, 57]));
+    assert_eq!(f2i.ruses, v(&[56]));
+
+    let f2i_f64 = xfer("F2I.S64.F64.TRUNC R10, R12 ;");
+    assert!(f2i_f64.known);
+    assert_eq!(f2i_f64.rdefs, v(&[10, 11]));
+    assert_eq!(f2i_f64.ruses, v(&[12, 13]));
+
+    let i2f = xfer("I2F.U64.RP R59, R42 ;");
+    assert!(i2f.known);
+    assert_eq!(i2f.rdefs, v(&[59]));
+    assert_eq!(i2f.ruses, v(&[42, 43]));
+
+    let i2f_u = xfer("I2F.U64.RP R59, UR4 ;");
+    assert!(i2f_u.known);
+    assert_eq!(i2f_u.rdefs, v(&[59]));
+    assert_eq!(i2f_u.uuses, v(&[4, 5]));
+}

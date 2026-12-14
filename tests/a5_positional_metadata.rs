@@ -288,3 +288,76 @@ fn a5_8_verified_regcount_lowering_under_allow_regcount_change() {
     let kept = assemble_directive_to_bytes(&table, compacted_sass, &no_change_opts).unwrap();
     assert_eq!(kept.kernels[0].regcount, 96, "allow_regcount_change=false must preserve template regcount");
 }
+
+#[test]
+fn a5_9_relocate_positional_metadata_refuses_pc_sensitive_offset_shift() {
+    // 12-bit opcodes for CALL.REL (0x944), RET (0x950), BRX (0x949), BRXU (0x958), LEPC (0x94e)
+    const CALL_REL: u128 = 0x000fea00000000000000000000007944;
+    const RET_REL: u128 = 0x000fea00000000000000000000007950;
+    const BRX_W: u128 = 0x000fea00000000000000000000007949;
+    const BRXU_W: u128 = 0x000fea00000000000000000000007958;
+    const LEPC_W: u128 = 0x000fea0000000000000000000000794e;
+
+    let policy = RebuildResources {
+        relocate_positional_metadata: true,
+        ..Default::default()
+    };
+
+    // 1. CALL + RET kernel: inserting 2 prologue instructions shifts offsets EVEN WHEN
+    //    the padded 128-byte section length does not grow (4 -> 6 words both pad to 128 B).
+    let tmpl_call = build_cubin(&[KernelEntry {
+        name: "call_k".into(),
+        code: words(&[NOP, CALL_REL, EXIT, RET_REL]),
+        meta: KernelMeta { name: "call_k".into(), regcount: 32, exit_offsets: vec![0x20], ..Default::default() },
+        mercury_stub: None,
+        opcodes: None,
+    }])
+    .unwrap();
+
+    // Shifted within same 128B alignment padding -> MUST refuse fail-closed!
+    let shifted_small = words(&[IMAD_MOV, IMAD_MOV, NOP, CALL_REL, EXIT, RET_REL]);
+    let err_small = rebuild_cubin_with_resources(&tmpl_call, &[("call_k", shifted_small, None)], &policy)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_small.contains("PC-sensitive instruction CALL") && err_small.contains("0x944"),
+        "expected PC-sensitive CALL refusal, got: {err_small}"
+    );
+
+    // Shifted growing section length (> 128 B) -> MUST also refuse fail-closed!
+    let shifted_large = words(&[
+        IMAD_MOV, IMAD_MOV, IMAD_MOV, IMAD_MOV, IMAD_MOV, IMAD_MOV, NOP, CALL_REL, EXIT, RET_REL,
+    ]);
+    let err_large = rebuild_cubin_with_resources(&tmpl_call, &[("call_k", shifted_large, None)], &policy)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_large.contains("PC-sensitive instruction CALL"),
+        "expected PC-sensitive CALL refusal on grown section, got: {err_large}"
+    );
+
+    // Same-offset in-place edit (e.g. prologue NOP scavenging at offset 0x00) -> MUST succeed!
+    let scavenged = words(&[IMAD_MOV, CALL_REL, EXIT, RET_REL]);
+    let ok = rebuild_cubin_with_resources(&tmpl_call, &[("call_k", scavenged, None)], &policy);
+    assert!(ok.is_ok(), "same-offset edit on CALL/RET kernel should succeed: {:?}", ok.err());
+
+    // 2. BRX / BRXU / LEPC kernels also refuse any offset shift fail-closed (even with empty .rela.text).
+    for (op_word, expected_name) in [(BRX_W, "BRX"), (BRXU_W, "BRXU"), (LEPC_W, "LEPC")] {
+        let tmpl_op = build_cubin(&[KernelEntry {
+            name: "pc_k".into(),
+            code: words(&[NOP, op_word, EXIT]),
+            meta: KernelMeta { name: "pc_k".into(), regcount: 32, exit_offsets: vec![0x20], ..Default::default() },
+            mercury_stub: None,
+            opcodes: None,
+        }])
+        .unwrap();
+        let shifted = words(&[IMAD_MOV, NOP, op_word, EXIT]);
+        let err = rebuild_cubin_with_resources(&tmpl_op, &[("pc_k", shifted, None)], &policy)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("PC-sensitive instruction {expected_name}")),
+            "expected {expected_name} refusal, got: {err}"
+        );
+    }
+}

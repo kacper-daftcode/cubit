@@ -494,6 +494,39 @@ fn sim_spans(lw: &mut Lowering, lowest: &[u8], seen: &mut HashSet<(Vec<u32>, u32
     count
 }
 
+/// Conservative pre-`__raw__` stall-lowering guard: opaque `__raw__` words have unknown operand
+/// reads/writes and may carry embedded scoreboards, so lowering the stall of any instruction in a
+/// backward CFG window ahead of `__raw__` can cause stale-address / misaligned-address faults on
+/// silicon (e.g. `IMAD.U32 R6, R0, 0x8, R3` S06 -> S01 immediately before `__raw__` `LDG.E.64` in
+/// `KernelB`). Freeze the `__raw__` word itself and every CFG predecessor within `PRE_RAW_WINDOW`
+/// steps so `stall_lower` never drops their stalls.
+const PRE_RAW_WINDOW: usize = 16;
+
+fn freeze_pre_raw(insns: &[Instruction], flow: &ds::Flow, frozen: &mut [bool]) {
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut best_depth: Vec<u8> = vec![u8::MAX; insns.len()];
+    for (idx, ins) in insns.iter().enumerate() {
+        if ins.opcode == "__raw__" {
+            frozen[idx] = true;
+            best_depth[idx] = 0;
+            queue.push_back((idx, 0));
+        }
+    }
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= PRE_RAW_WINDOW {
+            continue;
+        }
+        let next_depth = (depth + 1) as u8;
+        for &p in &flow.pred[cur] {
+            frozen[p] = true;
+            if next_depth < best_depth[p] {
+                best_depth[p] = next_depth;
+                queue.push_back((p, next_depth as usize));
+            }
+        }
+    }
+}
+
 /// The pass. `before`: the stalls and yield flags in front of the legaliser; `raised`: the stalls
 /// behind it (in front of the operand hold). Runs behind both; see the module text.
 pub fn run(insns: &mut [Instruction], t: &ds::DepLatTable, table: Option<&IsaTable>, before: &[Before], raised: &[u8]) -> Report {
@@ -514,6 +547,7 @@ pub fn run(insns: &mut [Instruction], t: &ds::DepLatTable, table: Option<&IsaTab
 
     let mut lw = Lowering::new(insns, t);
     let mut frozen = vec![false; n];
+    freeze_pre_raw(lw.insns, &lw.flow, &mut frozen);
     let mut seen: HashSet<(Vec<u32>, u32)> = HashSet::new();
     rep.hold_spans = hold_spans(&mut lw, &lowest, &mut frozen, &mut seen);
     rep.sim_spans = sim_spans(&mut lw, &lowest, &mut seen);
@@ -680,6 +714,7 @@ pub fn reasons(insns: &[Instruction], t: &ds::DepLatTable, first: &[Before]) -> 
     let lowest: Vec<u8> = (0..n).map(|i| if insns[i].hand_sched { insns[i].ctrl.stall } else { first[i].0.min(insns[i].ctrl.stall) }).collect();
     let mut lw = Lowering::new(&mut copy, t);
     let mut frozen = vec![false; n];
+    freeze_pre_raw(lw.insns, &lw.flow, &mut frozen);
     let mut seen: HashSet<(Vec<u32>, u32)> = HashSet::new();
     hold_spans(&mut lw, &lowest, &mut frozen, &mut seen);
     let holds = lw.spans.len();
@@ -937,5 +972,32 @@ mod tests {
         let r = reasons(&k, &t, &first(&[5, 2, 1]));
         assert_eq!(r.iter().map(|x| x.class()).collect::<Vec<_>>(), ["FIRST", "LEFT", "HAND"], "{r:?}");
         assert!(r.iter().all(|x| x.floor == 0 && x.holder.is_none()), "{r:?}");
+    }
+
+    /// Conservative pre-`__raw__` guard: an instruction within `PRE_RAW_WINDOW` CFG steps before an
+    /// opaque `__raw__` word (like `IMAD.U32 R6, R0, 0x8, R3` before `__raw__` `LDG.E.64` in
+    /// KernelB) is frozen and never has its stall lowered, while words strictly after `__raw__`
+    /// remain free to lower normally.
+    #[test]
+    fn a_word_in_front_of_opaque_raw_is_never_lowered() {
+        let mut k = vec![
+            word("IMAD.U32 R6, R0, 0x8, R3", 9, 7, 7, 0),
+            word("__raw__0x000e2400181e0b000000000806087981", 2, 0, 7, 0),
+            word("MOV R80, R20", 9, 7, 7, 0),
+            word("MOV R81, RZ", 1, 7, 7, 0),
+        ];
+        let t = ds::DepLatTable::from_json(ds::SM120_TABLE).unwrap();
+        let first: Vec<Before> = [1u8, 2, 1, 1].iter().map(|s| (*s, true)).collect();
+        let rs = reasons(&k, &t, &first);
+        assert!(rs[0].frozen, "pre-__raw__ producer must be frozen: {:?}", rs[0]);
+        assert!(rs[1].frozen, "__raw__ itself must be frozen: {:?}", rs[1]);
+        assert!(!rs[2].frozen, "word after __raw__ should not be frozen: {:?}", rs[2]);
+
+        let rep = lower(&mut k, &[1, 2, 1, 1]);
+        assert_eq!(k[0].ctrl.stall, 9, "IMAD stall before __raw__ must stay S09 (frozen above settle floor 7): {rep:?}");
+        assert_eq!(k[1].ctrl.stall, 2, "__raw__ stall must stay untouched: {rep:?}");
+        assert_eq!(k[2].ctrl.stall, 1, "post-__raw__ independent MOV lowers normally: {rep:?}");
+        assert_eq!(rep.guard_raised, 0);
+        assert!(rep.withdrawn.is_none());
     }
 }

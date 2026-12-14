@@ -629,18 +629,24 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                 }
             }
         }
-        // Float/int converts around f64 (BUG-118): the f64
-        // half of the conversion spans the register pair. Type-slot
-        // semantics differ per base op (vendor anchors: p17_f64 nvcc
-        // sm_103a, "F2F.F64.F32 R8, R13" / corpus "F2I.F64.TRUNC R10, R6"):
+        // Float/int converts around 64-bit types (BUG-118 + SM120 .U64/.S64):
         //   F2F.<dst>.<src>: dst type first, src second
-        //   F2I.<F64>.TRUNC: single float suffix names the SOURCE (dst i32)
-        //   I2F.<F64|..>*: dst is the float side (pair iff .F64 first), the
-        //     integer source is always one 32-bit register
+        //   F2I[.<dst_int>][.<src_flt>]: `.U64`/`.S64` => 64-bit int dest pair; `.F64` => 64-bit float src pair
+        //   I2F[.<dst_flt>][.<src_int>]: `.F64` first => 64-bit float dest pair; `.U64`/`.S64` => 64-bit int src pair
         "fcvt" => {
+            let has_i64 = insn
+                .modifiers
+                .iter()
+                .any(|m| matches!(m.as_str(), ".U64" | ".S64"));
             let (wd, ws) = match insn.opcode.as_str() {
-                "F2I" => (1, if insn.modifiers.iter().any(|m| m == ".F64") { 2 } else { 1 }),
-                "I2F" => (if insn.modifiers.first().is_some_and(|m| m == ".F64") { 2 } else { 1 }, 1),
+                "F2I" => (
+                    if has_i64 { 2 } else { 1 },
+                    if insn.modifiers.iter().any(|m| m == ".F64") { 2 } else { 1 },
+                ),
+                "I2F" => (
+                    if insn.modifiers.first().is_some_and(|m| m == ".F64") { 2 } else { 1 },
+                    if has_i64 { 2 } else { 1 },
+                ),
                 // F2F and any other: both sides by modifier position,
                 // conservative both-pairs when the shape is unclear.
                 _ => (
@@ -650,10 +656,9 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
             };
             def_operand0(insn, &mut x, wd);
             for o in &insn.operands[1.min(insn.operands.len())..] {
-                if let Operand::Reg { num, .. } = *o {
-                    if num != 255 {
-                        put(&mut x.ruses, &mut x.spans, num, ws, RegDom::R, 255, false);
-                    }
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, ws),
+                    _ => use_operand(o, &mut x, 1),
                 }
             }
         }
