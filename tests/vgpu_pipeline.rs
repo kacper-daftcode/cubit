@@ -552,7 +552,7 @@ fn vgpu_pipeline_patch_cubin_text_growth_eiattr_remap_and_strip_capmerc() {
 
     // Grow `.text.grow_k` from 64B (4 insns) to 160B (10 insns -> 256B aligned!),
     // shifting every original instruction by +0x40 (4 prelude instructions) AND inserting a brand-new EXIT at 0x20!
-    let mut new_words = vec![NOP; 10];
+    let mut new_words = [NOP; 10];
     new_words[2] = EXIT; // newly inserted early EXIT at 0x20!
     new_words[7] = EXIT; // original EXIT shifted 0x30 -> 0x70!
     let new_code: Vec<u8> = new_words.iter().flat_map(|w| w.to_le_bytes()).collect();

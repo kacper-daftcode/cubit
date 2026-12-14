@@ -1636,7 +1636,7 @@ fn build_fast_instruction(
                 if matched.key.starts_with("BRA_P_") {
                     let p = ((code >> 87) & 0x7) as u8;
                     let n = ((code >> 90) & 1) != 0;
-                    if !(p == 7 && !n) {
+                    if p != 7 || n {
                         operands.push(Operand::Pred { num: p, neg: n });
                     }
                 }

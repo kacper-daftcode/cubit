@@ -111,7 +111,7 @@ fn scaled_unpack_b_twenty_measured_groups_and_provenance() {
                 let fields = group["fields"].as_array().unwrap();
                 // the canonical table layout writes a tag once per level (tools/tablefmt.py): a field carries `_src`
                 // only where it differs from its row's -- none does here (the candidate's file tagged every field)
-                assert!(fields.iter().all(|f| f.get("_src").map_or(true, |s| s == SRC)));
+                assert!(fields.iter().all(|f| f.get("_src").is_none_or(|s| s == SRC)));
                 assert!(fields.iter().any(|f| f["shift"] == 24
                     && f["bits"] == 3 && f["extraction"] == "f2fp_scale_sel"
                     && f["token_idx"] == 3));

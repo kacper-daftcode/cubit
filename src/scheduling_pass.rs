@@ -2443,9 +2443,11 @@ pub(crate) fn dest_regs_with_xfer(
     out
 }
 
+pub(crate) type RegKeyList = Vec<(bool, u16)>;
+
 pub(crate) fn dest_and_src_regs_with_rx(
     insn: &Instruction,
-) -> (Vec<(bool, u16)>, Vec<(bool, u16)>, Option<crate::reg_liveness::RegXfer>) {
+) -> (RegKeyList, RegKeyList, Option<crate::reg_liveness::RegXfer>) {
     let mut dests = dest_regs_plain(insn);
     let mut srcs = src_regs_plain(insn);
     let mut rx_out = None;
@@ -2484,7 +2486,7 @@ pub(crate) fn dest_and_src_regs_with_rx(
     (dests, srcs, rx_out)
 }
 
-pub(crate) fn dest_and_src_regs(insn: &Instruction) -> (Vec<(bool, u16)>, Vec<(bool, u16)>) {
+pub(crate) fn dest_and_src_regs(insn: &Instruction) -> (RegKeyList, RegKeyList) {
     let (d, s, _) = dest_and_src_regs_with_rx(insn);
     (d, s)
 }

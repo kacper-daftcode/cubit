@@ -3989,7 +3989,7 @@ pub fn relocate_positional_metadata(
                 i += stride;
                 continue;
             };
-            if old_off % 16 != 0 {
+            if !old_off.is_multiple_of(16) {
                 anyhow::bail!(
                     "{kernel}: {name} entry at byte +{i} has unaligned template offset {old_off:#x}"
                 );

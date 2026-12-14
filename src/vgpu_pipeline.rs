@@ -2827,7 +2827,7 @@ pub fn patch_cubin_text(cubin_bytes: &[u8], spec: &TextPatchSpec<'_>) -> Result<
     if cubin_bytes.len() < 64 || &cubin_bytes[..4] != b"\x7fELF" {
         return Err(SfiError::ElfError("input is not a valid ELF64 cubin".into()));
     }
-    if spec.new_code.is_empty() || spec.new_code.len() % 16 != 0 {
+    if spec.new_code.is_empty() || !spec.new_code.len().is_multiple_of(16) {
         return Err(SfiError::ElfError(format!(
             "new_code length {} must be a non-empty multiple of 16 bytes",
             spec.new_code.len()

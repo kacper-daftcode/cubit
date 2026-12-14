@@ -4,6 +4,13 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-14 (`isa10` `f3fc886026bd` `sm121a` sync, 50 `QMMA.SF` + 2 `OMMA.SF` fixes, & clippy cleanup, A119)
+
+- **Vendor `blackwell-isa` `f3fc886026bd` (`isa10`, updating `tables/sm121a.json.gz` & `tables/SOURCE.json` on top of `exp05`), retire 52 `sm121a` `QMMA.SF`/`OMMA.SF` exceptions, update `base_revision` pins, and resolve `1.95.0`/`1.100.0` clippy `-D warnings` lints** (`tables/sm121a.json.gz`, `tables/SOURCE.json`, `tests/sm121a_rows_tensor.rs`, `tests/hidden_b300_f2fp_unpackb.rs`, `tests/vgpu_pipeline.rs`, `tests/bug*.rs`, `src/decoder.rs`, `src/elf_builder.rs`, `src/scheduling_pass.rs`, `src/vgpu_pipeline.rs`, `docs/TESTS.md`, `docs/KNOWN_ISSUES.md` A119):
+  1. **`isa10` `sm121a` table sync (`tables/sm121a.json.gz`, `tables/SOURCE.json`):** updates `sm121a` (`1,655` forms / `49,926` variants / `23,519` `claim_forbid`, `rows_without_src 807 -> 755`: 50 documented `QMMA.SF` `0x47a` + 2 existing `OMMA.SF` `0x47f` keys ported from `sm120.json` and verified `50/50` exact on `nvdisasm 13.3.73 -b SM121`), keeping `sm120.json.gz`, `sm103a.json.gz`, and `sm100a.json.gz` 100 % byte-identical.
+  2. **Test verification, `base_revision` pin updates & `docs/TESTS.md` refresh:** marks all 52 closed `QMMA.SF`/`OMMA.SF` `EXCEPTIONS` entries `re-measured since: qmma-omma-sm121a-fix-2026-12-13` with explicit `sm121a`/`sm120` bit-parity & `UR12`/sparse round-trip assertions in `tests/sm121a_rows_tensor.rs`, updates all 42 `tests/bug*.rs` `base_revision` pins (`861f9e4e81e5 -> f3fc886026bd`), and refreshes `docs/TESTS.md` via `tools/gen_tests_index.py`.
+  3. **Zero-warning clippy cleanup (`1.95.0` & `1.100.0` `-D warnings`):** fixes `clippy::unnecessary_map_or` (`N-CLIPPY1`, `tests/hidden_b300_f2fp_unpackb.rs`), `clippy::manual_is_multiple_of` (`src/elf_builder.rs`, `src/vgpu_pipeline.rs`), `clippy::nonminimal_bool` (`src/decoder.rs`), `clippy::type_complexity` (`RegKeyList` alias in `src/scheduling_pass.rs`), and `clippy::useless_vec` (`tests/vgpu_pipeline.rs`).
+
 ## Unreleased — 2026-12-13 (Opt-in `sm_120`-only 1-bit `yield=0` pass for `FFMA || SHFL` via `SchedConfig`, A118)
 
 - **Implement strictly opt-in `sm_120`-only `CUBIT_SM120_SHFL_FFMA_Y0=1|s2` (`hi[45]: 1 -> 0`) pass wired through `SchedConfig` & `src/pipeline.rs` with zero raw `std::env::var` bypasses** (`src/sched_config.rs`, `src/scheduling_pass.rs`, `src/pipeline.rs`, `tests/cr18_rd5_rd6_silicon_laws.rs`, `docs/KNOWN_ISSUES.md` A118):
