@@ -218,6 +218,12 @@ pub struct SchedConfig {
     /// `CUBIT_BSYNC_SETTLE`: override `BSYNC` register settle distance.
     #[serde(default)]
     pub bsync_settle: Option<u8>,
+    /// `CUBIT_MMA_SPACING`: override `mma` resource spacing (`1..=16`; e.g. `11` for ptxas 13.0 FP16 `HMMA.16816.F32` or `1..=2` for SM120 TC hardware interlock).
+    #[serde(default)]
+    pub mma_spacing: Option<u8>,
+    /// `CUBIT_MMA_ACC_LATENCY`: override `mma.to_mma_accumulate` latency (`1..=32`; SM120 TC pipe interlocks MMA->MMA accumulate C-operand while `to_data=28` and `to_waw=25` stay fixed).
+    #[serde(default)]
+    pub mma_acc_latency: Option<u8>,
     /// `CUBIT_CELL_ROWS`: path to cell-rows JSON file, or `"0"`.
     #[serde(default, deserialize_with = "de_opt_mode_string")]
     pub cell_rows: Option<String>,
@@ -298,6 +304,12 @@ impl SchedConfig {
             bsync_settle: std::env::var("CUBIT_BSYNC_SETTLE")
                 .ok()
                 .and_then(|s| s.parse().ok()),
+            mma_spacing: std::env::var("CUBIT_MMA_SPACING")
+                .ok()
+                .and_then(|s| s.parse().ok()),
+            mma_acc_latency: std::env::var("CUBIT_MMA_ACC_LATENCY")
+                .ok()
+                .and_then(|s| s.parse().ok()),
             cell_rows: std::env::var("CUBIT_CELL_ROWS").ok(),
             verify_flow: env_bool_eq1("CUBIT_VERIFY_FLOW"),
         }
@@ -363,6 +375,8 @@ impl SchedConfig {
             "CUBIT_FLAG_RULE" => self.flag_rule.clone(),
             "CUBIT_DEP_UNIFORM_FORMS" => bool_to_01(self.dep_uniform_forms),
             "CUBIT_BSYNC_SETTLE" => self.bsync_settle.map(|v| v.to_string()),
+            "CUBIT_MMA_SPACING" => self.mma_spacing.map(|v| v.to_string()),
+            "CUBIT_MMA_ACC_LATENCY" => self.mma_acc_latency.map(|v| v.to_string()),
             "CUBIT_CELL_ROWS" => self.cell_rows.clone(),
             "CUBIT_VERIFY_FLOW" => bool_to_01(self.verify_flow),
             _ => None,

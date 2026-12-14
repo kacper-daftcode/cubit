@@ -743,6 +743,73 @@ impl DepLatTable {
         }
     }
 
+    fn recompute_max_res(&mut self) {
+        let mut max_res_non_mma: u8 = 0;
+        let mut max_res_all: u8 = 0;
+        for r in &self.resources {
+            let mut rmax = r.spacing.unwrap_or(0);
+            if let Some(by) = &r.spacing_by_first {
+                for &v in by.values() {
+                    rmax = rmax.max(v);
+                }
+            }
+            if let Some(then) = &r.then {
+                for &v in then.values() {
+                    rmax = rmax.max(v);
+                }
+            }
+            max_res_all = max_res_all.max(rmax);
+            if r.name != "mma" {
+                max_res_non_mma = max_res_non_mma.max(rmax);
+            }
+        }
+        self.max_res_non_mma = max_res_non_mma;
+        self.max_res_all = max_res_all;
+    }
+
+    /// Apply opt-in `CUBIT_MMA_SPACING` (`1..=16`) and `CUBIT_MMA_ACC_LATENCY` (`1..=32`) overrides.
+    /// Leaves `mma.to_data` (`28`) and `mma.to_waw` (`25`) strictly untouched. Fails closed on
+    /// invalid or out-of-range values.
+    pub(crate) fn apply_mma_overrides(&mut self) -> anyhow::Result<()> {
+        if let Some(raw) = crate::sched_config::env_var("CUBIT_MMA_SPACING") {
+            let s = raw.trim();
+            if !s.is_empty() {
+                let v: u8 = s.parse().map_err(|_| {
+                    anyhow::anyhow!("CUBIT_MMA_SPACING: expected integer in 1..=16, got `{s}`")
+                })?;
+                if !(1..=16).contains(&v) {
+                    anyhow::bail!("CUBIT_MMA_SPACING: expected integer in 1..=16, got `{v}`");
+                }
+                for r in &mut self.resources {
+                    if r.name == "mma" {
+                        r.spacing = Some(v);
+                        if let Some(by) = r.spacing_by_first.as_mut() {
+                            for val in by.values_mut() {
+                                *val = (*val).min(v);
+                            }
+                        }
+                    }
+                }
+                self.recompute_max_res();
+            }
+        }
+        if let Some(raw) = crate::sched_config::env_var("CUBIT_MMA_ACC_LATENCY") {
+            let s = raw.trim();
+            if !s.is_empty() {
+                let v: u8 = s.parse().map_err(|_| {
+                    anyhow::anyhow!("CUBIT_MMA_ACC_LATENCY: expected integer in 1..=32, got `{s}`")
+                })?;
+                if !(1..=32).contains(&v) {
+                    anyhow::bail!("CUBIT_MMA_ACC_LATENCY: expected integer in 1..=32, got `{v}`");
+                }
+                if !self.mma.classes.is_empty() {
+                    self.mma.to_mma_accumulate = v;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Load a dependency-latency table by canonical spec (`"sm120"`, `"sm103a"`,
     /// `"sm120-silicon"`, or a JSON file path) and verify architecture match against `target_sm`.
     pub fn from_spec(spec: &str, target_sm: u32) -> anyhow::Result<Self> {
@@ -764,6 +831,7 @@ impl DepLatTable {
             );
         }
         t.uniform_forms |= Self::uniform_forms_request()?;
+        t.apply_mma_overrides()?;
         Ok(t)
     }
 
@@ -776,6 +844,7 @@ impl DepLatTable {
             Self::from_json(SM120_TABLE)?
         };
         t.uniform_forms |= Self::uniform_forms_request()?;
+        t.apply_mma_overrides()?;
         Ok(t)
     }
 
@@ -803,6 +872,7 @@ impl DepLatTable {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         t.uniform_forms = Self::uniform_forms_request()?;
+        t.apply_mma_overrides()?;
         Ok(Some(t))
     }
 
@@ -842,6 +912,7 @@ impl DepLatTable {
             },
         };
         t.uniform_forms |= uf;
+        t.apply_mma_overrides()?;
         Ok(t)
     }
 
@@ -4164,5 +4235,60 @@ mod tests {
             vec!["F2F", "SYNCS"],
             "unexpected CUBIT_SYNC_CLASSES-only entries in sm103a variable_latency"
         );
+    }
+
+    #[test]
+    fn mma_spacing_and_acc_overrides_eliminate_mma_pads_while_preserving_data_and_waw() {
+        let k = vec![
+            ins("HMMA.16816.F32 R20, R48, R4, R20"),
+            ins("HMMA.16816.F32 R16, R60, R4, R16"),
+            ins("FADD.FTZ R4, R16, R5"),
+            ins("HMMA.16816.F32 R20, R72, R6, R20"),
+            ins("HMMA.16816.F32 R20, R76, R8, R20"),
+        ];
+        // Default SM120 table: spacing=16 -> pads at (1,1), (2,1) [to_data=28], (4,1) [to_acc=29]
+        let t_def = DepLatTable::from_spec("sm120", 120).unwrap();
+        assert_eq!(pads_needed(&k, &t_def), vec![(1, 1), (2, 1), (4, 1)]);
+
+        // mma_spacing=11 (ptxas 13.0 FP16 HMMA): eliminates independent HMMA->HMMA pad at idx 1,
+        // keeps to_data=28 pad at idx 2 and to_acc=29 pad at idx 4.
+        let cfg11 = crate::sched_config::SchedConfig {
+            mma_spacing: Some(11),
+            ..Default::default()
+        };
+        crate::sched_config::with_config(&cfg11, || {
+            let t = DepLatTable::from_spec("sm120", 120).unwrap();
+            assert_eq!(pads_needed(&k, &t), vec![(2, 1), (4, 1)]);
+            assert_eq!(t.mma.to_data, 28);
+            assert_eq!(t.mma.to_waw, 25);
+            assert_eq!(t.mma.to_mma_accumulate, 29);
+        });
+
+        // mma_spacing=1 + mma_acc_latency=1 (SM120 TC hardware interlock): eliminates both MMA->MMA
+        // pads while keeping non-MMA reader to_data=28 and to_waw=25 untouched.
+        let cfg1 = crate::sched_config::SchedConfig {
+            mma_spacing: Some(1),
+            mma_acc_latency: Some(1),
+            ..Default::default()
+        };
+        crate::sched_config::with_config(&cfg1, || {
+            let t = DepLatTable::from_spec("sm120", 120).unwrap();
+            assert_eq!(pads_needed(&k, &t), vec![(2, 1)]);
+            assert_eq!(t.mma.to_data, 28);
+            assert_eq!(t.mma.to_waw, 25);
+            assert_eq!(t.mma.to_mma_accumulate, 1);
+        });
+
+        // Fail-closed validation on out-of-range values
+        for bad in [
+            crate::sched_config::SchedConfig { mma_spacing: Some(0), ..Default::default() },
+            crate::sched_config::SchedConfig { mma_spacing: Some(17), ..Default::default() },
+            crate::sched_config::SchedConfig { mma_acc_latency: Some(0), ..Default::default() },
+            crate::sched_config::SchedConfig { mma_acc_latency: Some(33), ..Default::default() },
+        ] {
+            crate::sched_config::with_config(&bad, || {
+                assert!(DepLatTable::from_spec("sm120", 120).is_err());
+            });
+        }
     }
 }

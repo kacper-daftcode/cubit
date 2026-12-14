@@ -1377,6 +1377,21 @@ pub fn run_file_opts(text: &str, mode: RaMode, opts: &RaOptions) -> Result<RaRun
         let mut peak_live_r: Option<usize> = None;
         let (mut plan, mut full_stats) = match &mode {
             RaMode::Full => {
+                // Fail-closed: indirect register-computed branches (BRX/BRXU/JMX/JMXU) have
+                // CFG targets that static liveness cannot resolve (e.g. RCKangaroo KernelB's
+                // `BRXU.U UR22 -0x2fe0` loop back-edge), so full RA would miscompute live
+                // ranges across the indirect edge and clobber loop-live registers.
+                if let Some(ind) = src_k.instructions.iter().find(|ins| {
+                    matches!(ins.opcode.as_str(), "BRX" | "BRXU" | "JMX" | "JMXU")
+                }) {
+                    bail!(
+                        "ra: kernel {} contains indirect register branch {} @0x{:x}; refusing \
+                         full register reallocation over unresolvable CFG targets",
+                        src_k.name,
+                        ind.opcode_full,
+                        ind.addr
+                    );
+                }
                 let (live, plive) = match opts.target {
                     Some(_) => crate::ra_target::target_liveness(&src_k.instructions, &xfers, &pxfers),
                     None => (

@@ -323,4 +323,50 @@ fn sm120_32bit_atomg_odd_dest_and_imnmx_s64_and_allow_uninit_entry() {
     let src_call = kernel("    CALL.REL.NOINC L_sub ;\n    EXIT ;\nL_sub:\n    RET.REL.NODEC R4 0x0 ;\n");
     let err_call = run_file_opts(&src_call, RaMode::Full, &sm120_uninit).expect_err("CALL/RET must fail closed");
     assert!(format!("{err_call:#}").contains("CALL/RET"), "{err_call:#}");
+
+    // Fail-closed: indirect register branch (BRXU/BRX) has unresolvable CFG targets and must fail closed
+    // under both strict and allow_uninit_entry full RA (proven live on RCKangaroo KernelB BRXU.U loop).
+    let src_brxu = kernel(
+        "    UMOV UR22, 0x0 ;\n    LDCU.64 UR16, c[0x0][0x3a0] ;\n    UIMAD.WIDE.U32 UR26, UR22, 0x400, UR16 ;\n    \
+         BRXU.U UR22 -0x20 ;\n",
+    );
+    let err_brxu = run_file_opts(&src_brxu, RaMode::Full, &sm120()).expect_err("BRXU must fail closed in ra_full");
+    assert!(format!("{err_brxu:#}").contains("indirect register branch"), "{err_brxu:#}");
+    let err_brxu2 = run_file_opts(&src_brxu, RaMode::Full, &sm120_uninit).expect_err("BRXU must fail closed with allow_uninit_entry");
+    assert!(format!("{err_brxu2:#}").contains("indirect register branch"), "{err_brxu2:#}");
+
+    // Soundness: BRA.U !UP0 loop back-edge and guarded @P0 EXIT both fall through; registers
+    // defined before the loop and read after `@P0 EXIT` MUST stay live across the loop body
+    // (proven on vLLM `_prepare_uniform_decode_kernel`, where missing fallthrough clobbered R2:R3).
+    let src_brau_exit = kernel(
+        "    LDC.64 R2, c[0x0][0x380] ;\n\
+         LDCU.64 UR6, c[0x0][0x358] ;\n\
+         LDCU UR4, c[0x0][0x3a8] ;\n\
+         S2R R16, SR_TID.X ;\n\
+         UISETP.GE.AND UP0, UPT, UR4, 0x1, UPT ;\n\
+         BRA.U !UP0, L_tail ;\n\
+     L_loop:\n\
+         MOV R17, RZ ;\n\
+         MOV R19, RZ ;\n\
+         UIADD3 UR4, UPT, UPT, UR4, -0x1, URZ ;\n\
+         UISETP.GE.AND UP0, UPT, UR4, 0x1, UPT ;\n\
+         BRA.U !UP0, L_loop ;\n\
+     L_tail:\n\
+         ISETP.NE.AND P0, PT, R16, RZ, PT ;\n\
+     @P0 EXIT ;\n\
+         STG.E desc[UR6][R2.64], R16 ;\n",
+    );
+    let run_bu = run_file_opts(&src_brau_exit, RaMode::Full, &sm120()).expect("BRA.U + @P0 EXIT ra_full");
+    let mp_bu = rplan(&run_bu);
+    let r2_new = mp_bu[&2];
+    let r3_new = mp_bu.get(&3).copied().unwrap_or(r2_new + 1);
+    let r16_new = mp_bu[&16];
+    let r17_new = mp_bu[&17];
+    let r19_new = mp_bu[&19];
+    assert_ne!(r17_new, r2_new, "loop def R17 must not clobber post-loop addr R2: {mp_bu:?}");
+    assert_ne!(r17_new, r3_new, "loop def R17 must not clobber post-loop addr R3: {mp_bu:?}");
+    assert_ne!(r19_new, r2_new, "loop def R19 must not clobber post-loop addr R2: {mp_bu:?}");
+    assert_ne!(r19_new, r3_new, "loop def R19 must not clobber post-loop addr R3: {mp_bu:?}");
+    assert_ne!(r17_new, r16_new, "loop def R17 must not clobber post-loop R16: {mp_bu:?}");
+    assert_ne!(r19_new, r16_new, "loop def R19 must not clobber post-loop R16: {mp_bu:?}");
 }

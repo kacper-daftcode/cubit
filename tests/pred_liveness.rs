@@ -177,6 +177,26 @@ L_done:
     assert_eq!(cfg_successors(ins, 0), vec![1]);
     // EXIT terminal
     assert!(cfg_successors(ins, 3).is_empty());
+
+    // Uniform conditional BRA.U and guarded @P0 EXIT must both fall through!
+    let src_u = r#"
+.entry k_u
+    UISETP.GE.AND UP0, UPT, UR4, 0x1, UPT ;
+    BRA.U !UP0, L_tail ;
+    IADD3 R0, PT, PT, R1, 0x1, RZ ;
+    BRA.U !UP0, L_loop ;
+L_loop:
+    IADD3 R2, PT, PT, R0, 0x2, RZ ;
+L_tail:
+@P0 EXIT ;
+    STG.E [R2.64], R0 ;
+    EXIT ;
+"#;
+    let file_u = cubit::sass_file::parse_sass_file_str_strict(src_u).unwrap();
+    let insu = &file_u.kernels[0].instructions;
+    assert_eq!(cfg_successors(insu, 1), vec![5, 2], "BRA.U !UP0 must have target + fallthrough");
+    assert_eq!(cfg_successors(insu, 5), vec![6], "guarded @P0 EXIT must fall through");
+    assert!(cfg_successors(insu, 7).is_empty(), "unguarded EXIT is terminal");
 }
 
 #[test]

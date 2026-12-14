@@ -504,8 +504,35 @@ pub fn cfg_successors(insns: &[Instruction], i: usize) -> Vec<usize> {
         _ => None,
     });
 
+    let has_cond_guard = insn
+        .guard
+        .as_ref()
+        .is_some_and(|g| g.pred < 7 || g.negated);
+    let has_cond_pred_op = insn.operands.iter().any(|o| {
+        matches!(
+            o,
+            Operand::Pred { num, neg } | Operand::UPred { num, neg }
+                if *num < 7 || *neg
+        )
+    });
+    let never_taken = insn.guard.as_ref().is_some_and(|g| g.pred == 7 && g.negated)
+        || insn.operands.iter().any(|o| {
+            matches!(
+                o,
+                Operand::Pred { num: 7, neg: true }
+                    | Operand::UPred { num: 7, neg: true }
+            )
+        });
+
     match insn.opcode.as_str() {
-        "EXIT" => vec![],
+        "EXIT" => {
+            // Conditional `@P0 EXIT` / `@!P0 EXIT` / `@UP0 EXIT` falls through when guard is false!
+            if has_cond_guard {
+                nxt
+            } else {
+                vec![]
+            }
+        }
         "BRA" => {
             let convdiv = insn
                 .modifiers
@@ -520,11 +547,14 @@ pub fn cfg_successors(insns: &[Instruction], i: usize) -> Vec<usize> {
                 e
             } else {
                 let mut e: Vec<usize> = Vec::new();
-                if let Some(t) = branch_target.and_then(target_idx) {
-                    e.push(t);
+                if !never_taken {
+                    if let Some(t) = branch_target.and_then(target_idx) {
+                        e.push(t);
+                    }
                 }
-                // Guarded plain BRA also falls through.
-                if insn.guard.is_some() {
+                // Guarded BRA (`@P0 BRA`, `@!P0 BRA`, `@UP0 BRA`) and predicate-operand BRA
+                // (`BRA.U UP0, L`, `BRA.U !UP0, L`, `BRA P0, L`, `BRA.U !UPT, L`) also fall through!
+                if has_cond_guard || has_cond_pred_op {
                     e.extend(nxt);
                 }
                 e
@@ -569,7 +599,13 @@ pub fn cfg_successors(insns: &[Instruction], i: usize) -> Vec<usize> {
             e.extend(nxt);
             e
         }
-        "RET" => vec![], // terminal (not in corpus; documented choice)
+        "RET" => {
+            if has_cond_guard {
+                nxt
+            } else {
+                vec![]
+            }
+        }
         _ => nxt,
     }
 }

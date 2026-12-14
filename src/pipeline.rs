@@ -754,7 +754,9 @@ fn schedule_directive_kernel_pre(
         } else {
             0
         };
-        Some(DepLatTable::mma_and_barriers_sm120(arm))
+        let mut fb = DepLatTable::mma_and_barriers_sm120(arm);
+        fb.apply_mma_overrides()?;
+        Some(fb)
     } else {
         None
     };
