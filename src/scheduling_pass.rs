@@ -2174,6 +2174,10 @@ struct SchedulerState {
     current_batch_count: u8,
     /// CUBIT_SCHED2: memory class of the currently open load batch (see `load_kind_sched2`).
     current_batch_kind: u8,
+    /// CUBIT_SCHED2: instruction indices in the currently open load batch, checked pairwise via
+    /// `same_completion_class` so out-of-line loads (e.g. `LDL.LU [R1+0x10]` + `[R1+0xf0]`,
+    /// `|Δoff| >= 0x80`) never share a write barrier and trigger `recycle-stale`.
+    current_batch_insns: Vec<usize>,
     /// CUBIT_SCHED2: ptxas-like barrier batching + MMA-waits-its-barrier discipline.
     sched2: bool,
     /// Stage-3 learned rules active (= sched2 AND not CUBIT_SCHED2_LEGACY). When false but
@@ -2247,6 +2251,7 @@ impl SchedulerState {
             current_load_barrier: None,
             current_batch_count: 0,
             current_batch_kind: 0,
+            current_batch_insns: Vec::new(),
             sched2: crate::sched_config::env_var("CUBIT_SCHED2").is_some(),
             stage3: crate::sched_config::env_var("CUBIT_SCHED2").is_some(),
             yield_lut: crate::sched_config::env_var("CUBIT_SCHED2_YIELD").as_deref() == Some("lut"),
@@ -3421,6 +3426,7 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
                     st.current_load_barrier = None;
                     st.current_batch_count = 0;
                     st.current_batch_kind = 0;
+                    st.current_batch_insns.clear();
                 }
             }
         }
@@ -3658,14 +3664,18 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
         // must not share a counting load batch (ptxas gives each its own scoreboard).
         let no_batch = op == "REDUX" || op == "SHFL" || op == "FCHK"
             || (st.sched2 && is_variable_latency_sched2(op));
-        if !is_load || no_batch { st.current_load_barrier = None; st.current_batch_count = 0; st.current_batch_kind = 0; }
+        if !is_load || no_batch {
+            st.current_load_barrier = None;
+            st.current_batch_count = 0;
+            st.current_batch_kind = 0;
+            st.current_batch_insns.clear();
+        }
         if is_load && st.sched2 && !no_batch {
             // CUBIT_SCHED2: ptxas-like barrier batching. Consecutive loads of the same
-            // memory class share ONE counting write barrier; the consumer waits it once
-            // (drains the whole group). The batch was already closed above if a consumer
-            // waited it; a class change also starts a fresh barrier. This keeps the
-            // PV loop inside the 6-barrier budget (no premature recycle → no stale read),
-            // unlike the default one-barrier-per-load allocation.
+            // memory class AND pairwise `same_completion_class` (same opcode, width, and
+            // `< 0x80` cache-line proximity) share ONE counting write barrier; the consumer
+            // waits it once (drains the whole group). The batch was already closed above if a
+            // consumer waited it; a class or cache-line change also starts a fresh barrier.
             let kind = load_kind_sched2(op);
             // Experiment knob: CUBIT_SCHED2_NOGBATCH disables batching of global/variable
             // loads (kind 1), giving each its own barrier (A/B for the last-only question).
@@ -3673,13 +3683,20 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // Address-feeding loads never join a batch (own barrier — see compute_addr_feeding).
             // Such a load also doesn't anchor a batch the next load could join.
             let solo = addr_feeding[i];
+            let same_class = !st.current_batch_insns.is_empty()
+                && st
+                    .current_batch_insns
+                    .iter()
+                    .all(|&prev| same_completion_class(&insns[prev], &insns[i]));
             let reuse = st.current_load_barrier.is_some()
                 && st.current_batch_kind == kind
                 && st.current_batch_count < SCHED2_MAX_BATCH
                 && !no_gbatch
-                && !solo;
+                && !solo
+                && same_class;
             let b = if reuse {
                 st.current_batch_count += 1;
+                st.current_batch_insns.push(i);
                 st.current_load_barrier.unwrap()
             } else {
                 let nb = st.alloc_barrier();
@@ -3709,6 +3726,8 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
                 st.current_load_barrier = Some(nb);
                 st.current_batch_kind = kind;
                 st.current_batch_count = 1;
+                st.current_batch_insns.clear();
+                st.current_batch_insns.push(i);
                 nb
             };
             insns[i].ctrl.write_bar = b;
@@ -3717,7 +3736,12 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
                 insns[i].ctrl.read_bar = 0;
             }
             // A solo (address-feeding) load must not anchor a batch for the following load.
-            if solo { st.current_load_barrier = None; st.current_batch_count = 0; st.current_batch_kind = 0; }
+            if solo {
+                st.current_load_barrier = None;
+                st.current_batch_count = 0;
+                st.current_batch_kind = 0;
+                st.current_batch_insns.clear();
+            }
         } else if is_load {
             // SM120 write barriers are LAST-ONLY (not counting): if N in-flight loads share
             // one write barrier, the barrier only tracks the most-recently-issued load. At
@@ -6820,14 +6844,11 @@ fn reallocate_barriers_in(
                         }
                     }
                     if !(kind == 2 && shared_batch_unsafe) {
-                        // memory loads: provably same-line only; non-memory producers
-                        // (no address operand -> (None, None)) stay class-batchable
-                        // (in-order on their pipe)
-                        let same_line = match (key0, load_addr_key(&insns[j])) {
-                            (Some((k0, o0)), Some((kj, oj))) => k0 == kj && (oj - o0).abs() < 0x80,
-                            (None, None) => true,
-                            _ => false,
-                        };
+                        // memory loads: provably same-line pairwise across EVERY load already in
+                        // `group` (not just `group[0]`), since `|o_a - o_b| < 0x80` is non-transitive!
+                        let same_line = group
+                            .iter()
+                            .all(|&g| same_completion_class(&insns[g], &insns[j]));
                         if !same_line { break; }
                     }
                     group.push(j);
@@ -13293,5 +13314,70 @@ mod sync_class_symmetry_tests {
             uses.contains(&(true, UPRED_KEY + 4)),
             "trailing UP4 must stay in src_regs_plain: {uses:?}"
         );
+    }
+
+    #[test]
+    fn ldl_cross_cacheline_batch_never_recycles_stale() {
+        // Exact spill-reload pattern from Triton `causal_conv1d_bwd_kernel` under `.maxnreg 240`:
+        // consecutive `LDL.LU` loads jumping across `>= 0x80` stack offsets (`0xd8 -> 0x04 -> 0xf4`
+        // and `0x10 -> 0xf0`) violate pairwise `same_completion_class` and MUST NOT share a write
+        // barrier without draining, under BOTH `schedule_with_config` and `reallocate_barriers_with_config`.
+        let src = ".entry ldl_spill_test\n\
+            .param u64 io\n\
+            LDL.LU R226, [R1+0x10] ;\n\
+            LDL.LU R209, [R1+0xf0] ;\n\
+            LDL.LU R235, [R1+0xd8] ;\n\
+            LDL.LU R216, [R1+0xc8] ;\n\
+            LDL.LU R211, [R1+0xb4] ;\n\
+            LDL.LU R224, [R1+0xa0] ;\n\
+            LDL.LU R225, [R1+0x4] ;\n\
+            LDL.LU R234, [R1+0xf4] ;\n\
+            LDL.LU R222, [R1+0xe0] ;\n\
+            FFMA R39, R110, R14, R226 ;\n\
+            FFMA R130, R130, R24, R209 ;\n\
+            FFMA R150, R26, R150, R235 ;\n\
+            FFMA R151, R27, R151, R216 ;\n\
+            FFMA R148, R108, R148, R211 ;\n\
+            FFMA R146, R110, R146, R225 ;\n\
+            FFMA R149, R109, R149, R224 ;\n\
+            FFMA R56, R42, R24, R234 ;\n\
+            FFMA R41, R41, R25, R222 ;\n\
+            EXIT ;\n";
+        let base_insns = crate::sass_file::parse_sass_file_str_strict(src)
+            .unwrap()
+            .kernels[0]
+            .instructions
+            .clone();
+
+        let cfg = SchedPassConfig {
+            sched2: true,
+            dep_legaliser_follows: true,
+            sync_classes: true,
+        };
+
+        // 1. `schedule_with_config` alone (fallback path in SFI) must emit 0 `recycle-stale`!
+        let mut insns1 = base_insns.clone();
+        schedule_with_config(&mut insns1, None, cfg);
+        let flow1 = crate::sb_flow::walk(&insns1, None, false);
+        assert_eq!(
+            flow1.count("recycle-stale"),
+            0,
+            "schedule_with_config produced recycle-stale on cross-line LDL.LU: {:?}",
+            flow1.findings
+        );
+        assert_eq!(flow1.count("raw"), 0);
+
+        // 2. `schedule_with_config` + `reallocate_barriers_with_config` must also emit 0!
+        let mut insns2 = base_insns;
+        schedule_with_config(&mut insns2, None, cfg);
+        reallocate_barriers_with_config(&mut insns2, None, true);
+        let flow2 = crate::sb_flow::walk(&insns2, None, false);
+        assert_eq!(
+            flow2.count("recycle-stale"),
+            0,
+            "reallocate_barriers_with_config produced recycle-stale on cross-line LDL.LU: {:?}",
+            flow2.findings
+        );
+        assert_eq!(flow2.count("raw"), 0);
     }
 }
