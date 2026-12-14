@@ -355,6 +355,21 @@ impl DecodeIndex {
                 ordered.push((key, ike, mods, mg));
             }
         }
+        for (key, ike) in &table.supplemental_entries {
+            if ike.encode_only {
+                continue;
+            }
+            for (mods, mg) in &ike.mod_groups {
+                if mg.encode_only {
+                    continue;
+                }
+                // Canonical JSON table rows always take priority over supplemental rows.
+                if table.entries.get(key).is_some_and(|e| e.mod_groups.contains_key(mods)) {
+                    continue;
+                }
+                ordered.push((key, ike, mods, mg));
+            }
+        }
         ordered.sort_by(|a, b| (a.0, a.2).cmp(&(b.0, b.2)));
 
         let mut candidates: Vec<DecodeCandidate> = Vec::with_capacity(ordered.len());
@@ -2649,6 +2664,8 @@ fn is_prio3_memlike_base(base: &str) -> bool {
             | "FADD"
             | "FMUL"
             | "FFMA"
+            | "FHFMA"
+            | "FHADD"
             | "FMNMX"
             | "UFADD"
             | "UFMUL"

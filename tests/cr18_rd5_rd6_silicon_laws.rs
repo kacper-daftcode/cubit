@@ -548,6 +548,7 @@ L_shfl:
         mercury_stub: None,
         allow_regcount_change: false,
         allow_stale_metadata: false,
+        relocate_metadata: false,
         driver_abi: 12,
         verbose: false,
         output_label: None,

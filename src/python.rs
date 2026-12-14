@@ -1179,7 +1179,7 @@ fn disassemble_frozen<'py>(
 #[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (sass_text, template_bytes, config=None, kernel=None, allow_regcount_change=false, allow_stale_metadata=false, driver_abi=13))]
+#[pyo3(signature = (sass_text, template_bytes, config=None, kernel=None, allow_regcount_change=false, allow_stale_metadata=false, driver_abi=13, relocate_metadata=false))]
 fn asm_template<'py>(
     py: Python<'py>,
     sass_text: &str,
@@ -1189,6 +1189,7 @@ fn asm_template<'py>(
     allow_regcount_change: bool,
     allow_stale_metadata: bool,
     driver_abi: u32,
+    relocate_metadata: bool,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
     let cfg = parse_py_config(config)?;
     let table = get_table();
@@ -1202,6 +1203,7 @@ fn asm_template<'py>(
                     mercury_stub: None,
                     allow_regcount_change,
                     allow_stale_metadata,
+                    relocate_metadata,
                     driver_abi,
                     verbose: false,
                     output_label: None,
@@ -1240,6 +1242,7 @@ fn asm_standalone<'py>(
                     mercury_stub: None,
                     allow_regcount_change: false,
                     allow_stale_metadata: false,
+                    relocate_metadata: false,
                     driver_abi,
                     verbose: false,
                     output_label: None,

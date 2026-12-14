@@ -632,6 +632,7 @@ pub struct AsmOptions<'a> {
     pub mercury_stub: Option<&'a [u8]>,
     pub allow_regcount_change: bool,
     pub allow_stale_metadata: bool,
+    pub relocate_metadata: bool,
     pub driver_abi: u32,
     /// When `true` (CLI), prints the exact same progress / diagnostic stdout & stderr
     /// messages as `cubit asm`. When `false` (in-memory / PyO3), suppresses chatter.
@@ -1997,7 +1998,7 @@ fn compute_reuse_findings(
             .map(|i| match idx_ref.decode(word(i), insns[i].addr, table) {
                 Ok(d) => {
                     let ks = key_slots.entry(d.key.clone()).or_insert_with(|| {
-                        table.entries.get(&d.key).map_or_else(Vec::new, |e| {
+                        table.get_key(&d.key).map_or_else(Vec::new, |e| {
                             crate::store_paths::ReuseSlots::slots_of_key(e.mod_groups.values())
                         })
                     });
@@ -2445,6 +2446,7 @@ pub fn assemble_directive_to_bytes(
         declared_regcount: declared_regcounts,
         refuse_occupancy_change: !opts.allow_regcount_change,
         allow_stale_metadata: opts.allow_stale_metadata,
+        relocate_positional_metadata: opts.relocate_metadata,
     };
     let mut cubin_bytes = if let Some(tmpl_bytes) = opts.template_bytes {
         preflight_param_footprint_vs_reference(tmpl_bytes, &entries, "-T", opts.verbose)?;

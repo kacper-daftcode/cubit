@@ -652,6 +652,11 @@ pub struct InsKeyEntry {
 pub struct IsaTable {
     /// Map from InsKey to modifier groups.
     pub entries: HashMap<String, InsKeyEntry>,
+    /// Verified supplemental codec entries (e.g. SM120/SM103a `FHFMA_R_R_R_R`
+    /// FP16/BF16 rows absent from older vendored JSON snapshots). Kept separate
+    /// from `entries` so canonical JSON census counts (`num_keys` / `num_groups`)
+    /// stay byte-exact while the decoder and encoder support them first-class.
+    pub supplemental_entries: HashMap<String, InsKeyEntry>,
     /// ELF e_flags for the target architecture (from _meta.architecture).
     pub ef_flags: u32,
     /// Aux sections carried inside the canonical table (O2 layout: one table
@@ -665,7 +670,9 @@ pub struct IsaTable {
 
 impl Default for IsaTable {
     fn default() -> Self {
-        Self { entries: HashMap::new(), ef_flags: crate::elf_builder::EF_CUDA_SM120,
+        Self { entries: HashMap::new(),
+               supplemental_entries: HashMap::new(),
+               ef_flags: crate::elf_builder::EF_CUDA_SM120,
                aux: HashMap::new(),
                decode_index_cache: DecodeIndexCache::default() }
     }
@@ -934,7 +941,115 @@ impl IsaTable {
             .iter()
             .filter_map(|k| raw.get(*k).map(|v| (k.to_string(), v.clone())))
             .collect();
-        Ok(IsaTable { entries, ef_flags, aux, decode_index_cache: DecodeIndexCache::default() })
+        let supplemental_entries = Self::build_supplemental_entries(&entries, ef_flags);
+        Ok(IsaTable {
+            entries,
+            supplemental_entries,
+            ef_flags,
+            aux,
+            decode_index_cache: DecodeIndexCache::default(),
+        })
+    }
+
+    /// Populate verified supplemental codec rows absent from older vendored JSON snapshots
+    /// without altering `self.entries` (so `num_keys()` / `num_groups()` / `SOURCE.json` pins
+    /// stay byte-exact).
+    ///
+    /// Currently adds SM120-family `FHFMA_R_R_R_R` (opcode `0x223`, bit 81=1; bit 82=BF16;
+    /// bits [79:78]=RN/RM/RP/RZ; bit 77=SAT; bits 83/84=Ra.H1/Rb.H1) across all 16 FP16 + BF16
+    /// rounding/SAT variants, verified bit-for-bit against `nvdisasm 13.0 -b SM120` and
+    /// Triton 3.7 GEMV/RMSNorm cubins. Scoped to SM120/SM121a (`sm_103a`/`sm_100a` ship
+    /// measured BF16-only `FHFMA_R_R_R_R` rows and enforce fail-closed FP16 rejection in
+    /// `tests/hidden_b300_fhfma_bf16.rs`).
+    fn build_supplemental_entries(
+        entries: &HashMap<String, InsKeyEntry>,
+        ef_flags: u32,
+    ) -> HashMap<String, InsKeyEntry> {
+        let mut out = HashMap::new();
+        if !is_sm120_encoding_family(ef_flags) {
+            return out;
+        }
+        // Only add when the table actually carries FFMA_R_R_R_R (avoids polluting tiny unit-test tables).
+        let Some(ffma_ref) = entries.get("FFMA_R_R_R_R") else {
+            return out;
+        };
+
+        let f = |shift: u32, bits: u32, token_idx: i32, extraction: Extraction| Field {
+            shift,
+            bits,
+            mask: if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 },
+            token_idx,
+            extraction,
+        };
+        let fields = vec![
+            f(12, 4, 0, Extraction::Guard),
+            f(16, 8, 1, Extraction::Reg),
+            f(24, 8, 2, Extraction::Reg),
+            f(72, 1, 2, Extraction::Neg),
+            f(73, 1, 2, Extraction::Abs),
+            f(122, 1, 2, Extraction::Reuse),
+            f(83, 1, 2, Extraction::OpModFlag("H1".to_string())),
+            f(32, 8, 3, Extraction::Reg),
+            f(63, 1, 3, Extraction::Neg),
+            f(62, 1, 3, Extraction::Abs),
+            f(123, 1, 3, Extraction::Reuse),
+            f(84, 1, 3, Extraction::OpModFlag("H1".to_string())),
+            f(64, 8, 4, Extraction::Reg),
+            f(75, 1, 4, Extraction::Neg),
+            f(74, 1, 4, Extraction::Abs),
+            f(124, 1, 4, Extraction::Reuse),
+        ];
+        const VAR_MASK: u128 = 0x1c00000000180fffc00000fffffff000;
+        const BASE_FP16: u128 = 0x00000000000200000000000000000223;
+        const ROUND_SAT: [(&str, u128); 8] = [
+            ("",        0x0000_0000_0000_0000_0000_0000_0000_0000),
+            ("RM",      0x0000_0000_0000_4000_0000_0000_0000_0000),
+            ("RP",      0x0000_0000_0000_8000_0000_0000_0000_0000),
+            ("RZ",      0x0000_0000_0000_c000_0000_0000_0000_0000),
+            ("SAT",     0x0000_0000_0000_2000_0000_0000_0000_0000),
+            ("RM,SAT",  0x0000_0000_0000_6000_0000_0000_0000_0000),
+            ("RP,SAT",  0x0000_0000_0000_a000_0000_0000_0000_0000),
+            ("RZ,SAT",  0x0000_0000_0000_e000_0000_0000_0000_0000),
+        ];
+        let existing = entries.get("FHFMA_R_R_R_R");
+        let mut mgs: HashMap<String, ModGroupEntry> = HashMap::new();
+        for &(is_bf16, bf_bit) in &[(false, 0u128), (true, 1u128 << 82)] {
+            for &(rs_name, rs_bits) in &ROUND_SAT {
+                let mg_key = match (is_bf16, rs_name.is_empty()) {
+                    (false, true)  => String::new(),
+                    (false, false) => rs_name.to_string(),
+                    (true,  true)  => "BF16".to_string(),
+                    (true,  false) => format!("BF16,{rs_name}"),
+                };
+                if existing.is_some_and(|e| e.mod_groups.contains_key(&mg_key)) {
+                    continue;
+                }
+                mgs.insert(
+                    mg_key,
+                    ModGroupEntry {
+                        and_base: BASE_FP16 | bf_bit | rs_bits,
+                        claim_forbid: Vec::new(),
+                        variable_mask: VAR_MASK,
+                        fields: fields.clone(),
+                        encode_only: false,
+                        addr_width: None,
+                        row_probe: true,
+                    },
+                );
+            }
+        }
+        if !mgs.is_empty() {
+            out.insert(
+                "FHFMA_R_R_R_R".to_string(),
+                InsKeyEntry {
+                    mod_groups: mgs.into(),
+                    ctrl_class: ffma_ref.ctrl_class.clone(),
+                    epoch_upper32: ffma_ref.epoch_upper32,
+                    encode_only: false,
+                },
+            );
+        }
+        out
     }
 
     /// Resolve _meta.ctrl_classes + _meta.ctrl_epochs into a map from
@@ -1030,18 +1145,27 @@ impl IsaTable {
             entries.insert(key, InsKeyEntry { mod_groups: mod_groups.into(), ctrl_class: None, epoch_upper32: None, encode_only: jik.encode_only });
         }
 
-        Ok(IsaTable { entries, ef_flags: crate::elf_builder::EF_CUDA_SM120, aux: HashMap::new(),
+        Ok(IsaTable { entries, supplemental_entries: HashMap::new(), ef_flags: crate::elf_builder::EF_CUDA_SM120, aux: HashMap::new(),
                       decode_index_cache: DecodeIndexCache::default() })
     }
 
     /// Look up encoding for (InsKey, modifier_group).
     pub fn get(&self, key: &str, mod_group: &str) -> Option<&ModGroupEntry> {
-        self.entries.get(key)?.mod_groups.get(mod_group)
+        self.entries
+            .get(key)
+            .and_then(|e| e.mod_groups.get(mod_group))
+            .or_else(|| {
+                self.supplemental_entries
+                    .get(key)
+                    .and_then(|e| e.mod_groups.get(mod_group))
+            })
     }
 
     /// Get the InsKey entry (all modifier groups).
     pub fn get_key(&self, key: &str) -> Option<&InsKeyEntry> {
-        self.entries.get(key)
+        self.entries
+            .get(key)
+            .or_else(|| self.supplemental_entries.get(key))
     }
 
     /// Top-level aux section shipped inside the canonical table
@@ -1079,13 +1203,13 @@ impl IsaTable {
     /// Look up the ctrl_class for an InsKey. Returns None if the key is
     /// unknown or the table was loaded from a format without ctrl_class data.
     pub fn ctrl_class(&self, key: &str) -> Option<&crate::ctrl_class::CtrlClass> {
-        self.entries.get(key)?.ctrl_class.as_ref()
+        self.get_key(key)?.ctrl_class.as_ref()
     }
 
     /// Look up the resolved epoch upper32 for an InsKey.
     /// Returns None if the key is unknown or the table lacks epoch data.
     pub fn epoch_upper32(&self, key: &str) -> Option<u32> {
-        self.entries.get(key)?.epoch_upper32
+        self.get_key(key)?.epoch_upper32
     }
 
     pub fn num_keys(&self) -> usize {
