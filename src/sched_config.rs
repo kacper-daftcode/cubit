@@ -224,6 +224,9 @@ pub struct SchedConfig {
     /// `CUBIT_MMA_ACC_LATENCY`: override `mma.to_mma_accumulate` latency (`1..=32`; SM120 TC pipe interlocks MMA->MMA accumulate C-operand while `to_data=28` and `to_waw=25` stay fixed).
     #[serde(default)]
     pub mma_acc_latency: Option<u8>,
+    /// `CUBIT_KEEP_BARRIERS`: preserve original frozen `[B:R:W]` scoreboards verbatim while re-solving stalls (`dep_stall` + `stall_lower`) and yield flags (`flag_rule`).
+    #[serde(default)]
+    pub keep_barriers: Option<bool>,
     /// `CUBIT_CELL_ROWS`: path to cell-rows JSON file, or `"0"`.
     #[serde(default, deserialize_with = "de_opt_mode_string")]
     pub cell_rows: Option<String>,
@@ -310,6 +313,7 @@ impl SchedConfig {
             mma_acc_latency: std::env::var("CUBIT_MMA_ACC_LATENCY")
                 .ok()
                 .and_then(|s| s.parse().ok()),
+            keep_barriers: env_bool_eq1("CUBIT_KEEP_BARRIERS"),
             cell_rows: std::env::var("CUBIT_CELL_ROWS").ok(),
             verify_flow: env_bool_eq1("CUBIT_VERIFY_FLOW"),
         }
@@ -377,6 +381,7 @@ impl SchedConfig {
             "CUBIT_BSYNC_SETTLE" => self.bsync_settle.map(|v| v.to_string()),
             "CUBIT_MMA_SPACING" => self.mma_spacing.map(|v| v.to_string()),
             "CUBIT_MMA_ACC_LATENCY" => self.mma_acc_latency.map(|v| v.to_string()),
+            "CUBIT_KEEP_BARRIERS" => bool_to_01(self.keep_barriers),
             "CUBIT_CELL_ROWS" => self.cell_rows.clone(),
             "CUBIT_VERIFY_FLOW" => bool_to_01(self.verify_flow),
             _ => None,
@@ -645,6 +650,13 @@ mod tests {
         let coff = SchedConfig::default();
         with_config(&coff, || {
             assert_eq!(crate::scheduling_pass::sm120_shfl_ffma_y0_request(), Ok(None));
+        });
+
+        let vkb = json!({"keep_barriers": true, "mma_spacing": 2, "mma_acc_latency": 2});
+        let ckb = SchedConfig::from_json_value(&vkb).unwrap();
+        assert_eq!(ckb.keep_barriers, Some(true));
+        with_config(&ckb, || {
+            assert_eq!(env_var("CUBIT_KEEP_BARRIERS").as_deref(), Some("1"));
         });
     }
 }

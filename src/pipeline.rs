@@ -889,6 +889,20 @@ fn schedule_directive_kernel_pre(
         }
     }
 
+    let keep_barriers = env_var("CUBIT_KEEP_BARRIERS").as_deref() == Some("1");
+    if keep_barriers {
+        if !fully_frozen {
+            bail!(
+                "CUBIT_KEEP_BARRIERS=1 requires fully-frozen SASS input carrying original [B:R:W] scoreboards"
+            );
+        }
+        if dep_table.is_none() {
+            bail!(
+                "CUBIT_KEEP_BARRIERS=1 requires CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table>"
+            );
+        }
+    }
+
     if !fully_frozen {
         {
             let is_mma = |op: &str| matches!(op, "QMMA" | "HMMA" | "IMMA" | "DMMA");
@@ -1681,13 +1695,95 @@ fn schedule_directive_kernel_pre(
                 }
             }
         }
+    } else if keep_barriers {
+        // Barrier-preserving stall & yield re-scheduler (`CUBIT_KEEP_BARRIERS=1`):
+        // Keep every instruction's original `[B:R:W]` scoreboards verbatim (0 instruction
+        // insertions, 0 barrier reallocation, 0 recycle-stale delta) while re-solving
+        // fixed-latency / resource / MMA stalls (`dep_stall` + `stall_lower`) and yield flags
+        // (`flag_rule` in post-pass).
+        let orig_barriers: Vec<(u8, u8, u8)> = insns_with_ctrl
+            .iter()
+            .map(|x| (x.ctrl.wait_mask, x.ctrl.read_bar, x.ctrl.write_bar))
+            .collect();
+
+        for insn in &mut insns_with_ctrl {
+            if insn.opcode == "__raw__" {
+                continue;
+            }
+            insn.hand_sched = false;
+            let op = insn.opcode.as_str();
+            let preserve_sync_stall = scheduling_pass::is_control_flow(op)
+                || matches!(
+                    op,
+                    "DEPBAR"
+                        | "LDGDEPBAR"
+                        | "MEMBAR"
+                        | "FENCE"
+                        | "BAR"
+                        | "BARRIER"
+                        | "SYNCS"
+                        | "ARRIVES"
+                        | "WARPSYNC"
+                        | "NANOSLEEP"
+                        | "YIELD"
+                        | "CGAERRBAR"
+                );
+            if !preserve_sync_stall {
+                insn.ctrl.stall = 1;
+            }
+        }
+
+        if let Some(dt) = &dep_table {
+            let dump_unpaced = env_var("CUBIT_DUMP_STALL")
+                .is_some()
+                .then(|| crate::stall_lower::snapshot(&insns_with_ctrl));
+            if pace_unit {
+                let _ = crate::sched2_pace::apply(&mut insns_with_ctrl);
+            }
+            let before_raises =
+                lower_stalls.then(|| crate::stall_lower::snapshot(&insns_with_ctrl));
+            if let Some(unpaced) = dump_unpaced {
+                dump_stall = Some((unpaced, crate::stall_lower::snapshot(&insns_with_ctrl)));
+            }
+            let rep = crate::dep_stall::apply(&mut insns_with_ctrl, dt);
+            if !rep.unresolved.is_empty() {
+                bail!(
+                    "{}: {} fixed-latency dependencies cannot be reached under CUBIT_KEEP_BARRIERS=1",
+                    def.name,
+                    rep.unresolved.len()
+                );
+            }
+            if let Some(before) = &before_raises {
+                let raised: Vec<u8> = insns_with_ctrl.iter().map(|x| x.ctrl.stall).collect();
+                let _ = crate::sync_class::hold_operands(&mut insns_with_ctrl);
+                let _ = crate::stall_lower::run(
+                    &mut insns_with_ctrl,
+                    dt,
+                    Some(table),
+                    before,
+                    &raised,
+                );
+            }
+        }
+
+        // Fail-closed invariant: barriers [B:R:W] must be 100% bit-identical to input.
+        for (idx, (ins, &(wm, rb, wb))) in
+            insns_with_ctrl.iter().zip(orig_barriers.iter()).enumerate()
+        {
+            if (ins.ctrl.wait_mask, ins.ctrl.read_bar, ins.ctrl.write_bar) != (wm, rb, wb) {
+                bail!(
+                    "{}: CUBIT_KEEP_BARRIERS=1 internal invariant violated at insn[{idx}]",
+                    def.name
+                );
+            }
+        }
     } else if env_var("CUBIT_VERIFY").is_some() {
         scheduling_pass::verify_scoreboard_public(&insns_with_ctrl, Some(table));
     }
 
     Ok(ScheduledKernel {
         insns: insns_with_ctrl,
-        fully_frozen,
+        fully_frozen: fully_frozen && !keep_barriers,
         sync_classes,
         dep_table,
         flag_rule,

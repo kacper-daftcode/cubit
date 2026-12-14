@@ -208,3 +208,69 @@ fn ldgsts_depbar_sb2_reserves_sb2_across_allocators() {
         );
     }
 }
+
+#[test]
+fn keep_barriers_preserves_ptxas_scoreboards_while_lowering_mma_stalls_and_alu_yield() {
+    // Frozen kernel with ptxas-style FIFO-covered LDSM (W- on 1st, W1 on 2nd, W5 batched on 3rd+4th)
+    // and HMMA at S11 + ALU at Y=1.
+    let frozen_in = r#".entry keep_sb_mma_k
+    .reg R0-R63
+    .regcount 64
+    .param u64 p0 offset=0x0
+    [B------:R-:W-:Y:S04] LDSM.16.M88.4 R4, [R20] ;
+    [B------:R-:W1:Y:S04] LDSM.16.M88.4 R8, [R20+0x800] ;
+    [B------:R-:W5:Y:S04] LDSM.16.M88.4 R12, [R20+0x1000] ;
+    [B------:R-:W5:Y:S01] LDSM.16.M88.4 R16, [R20+0x1800] ;
+    [B-1----:R-:W-:Y:S11] HMMA.16816.F32 R32, R4, R8, R32 ;
+    [B-----5:R-:W-:Y:S11] HMMA.16816.F32 R36, R12, R16, R36 ;
+    [B------:R-:W-:Y:S11] HMMA.16816.F32 R32, R12, R8, R32 ;
+    [B------:R-:W-:Y:S04] IADD3 R20, PT, PT, R20, 0x10, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"#;
+    let cfg = SchedConfig {
+        keep_barriers: Some(true),
+        sync_classes: Some(true),
+        sched2: Some(true),
+        sched2_lat: Some("sm120".into()),
+        sched2_memstall: Some("table".into()),
+        sched2_lower: Some(true),
+        mma_spacing: Some(2),
+        mma_acc_latency: Some(2),
+        flag_rule: Some("alu".into()),
+        ..Default::default()
+    };
+    let out1 = assemble_and_disasm_frozen(frozen_in, &cfg);
+    // 1. Original [B:R:W] scoreboards are preserved verbatim on every instruction!
+    assert!(out1.contains("[B------:R-:W-:") && out1.contains("LDSM.16.M88.4 R4, [R20]"), "{out1}");
+    assert!(out1.contains("[B------:R-:W1:") && out1.contains("LDSM.16.M88.4 R8, [R20+0x800]"), "{out1}");
+    assert!(out1.contains("[B------:R-:W5:") && out1.contains("LDSM.16.M88.4 R12, [R20+0x1000]"), "{out1}");
+    // 2. Interior HMMA->HMMA drops S11 -> S02 (Y=1), while EXIT still gets full 28-cycle MMA settle!
+    assert!(out1.contains("[B-1----:R-:W-:Y:S02] HMMA.16816.F32 R32, R4, R8, R32"), "{out1}");
+    assert!(out1.contains("[B-----5:R-:W-:Y:S02] HMMA.16816.F32 R36, R12, R16, R36"), "{out1}");
+    // 3. ALU gets Y=0 under flag_rule=alu
+    assert!(out1.contains("R-:W-:-:S") && out1.contains("IADD3 R20, PT, PT, R20, 0x10, RZ"), "{out1}");
+    // 3. Idempotent when re-applied to its own frozen output
+    let out2 = assemble_and_disasm_frozen(&out1, &cfg);
+    assert_eq!(out1, out2, "keep_barriers must be idempotent");
+
+    // 4. Fail-closed on unfrozen input
+    let table = cubit::IsaTable::load_default().expect("load sm120 table");
+    let unfrozen = ".entry bad_k\n    .regcount 32\n    MOV R0, RZ ;\n    EXIT ;\n.endentry\n";
+    let opts = cubit::pipeline::AsmOptions {
+        template_bytes: None,
+        eiattr_bytes: None,
+        only_kernel: None,
+        mercury_stub: None,
+        allow_regcount_change: false,
+        allow_stale_metadata: false,
+        relocate_metadata: false,
+        driver_abi: 12,
+        verbose: false,
+        output_label: None,
+    };
+    let err = with_config(&cfg, || cubit::pipeline::assemble_directive_to_bytes(&table, unfrozen, &opts))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("CUBIT_KEEP_BARRIERS=1 requires fully-frozen SASS"), "{err}");
+}
