@@ -49,14 +49,77 @@ pub(crate) struct DealiasUse {
 }
 
 /// Validate `CUBIT_SB_DEALIAS` (opt-in): unset / `""` / `"0"` -> `false`, `"1"` -> `true` (when
-/// `CUBIT_WAIT_POLICY=1` is active), anything else -> refusal by name.
+/// `CUBIT_WAIT_POLICY=1` is active and `CUBIT_SB_KIND` is NOT `narrow`, `CR15-R2`), anything else
+/// -> refusal by name.
 pub fn request() -> Result<bool, String> {
     match crate::sched_config::env_var("CUBIT_SB_DEALIAS") {
         None => Ok(false),
         Some(v) if v.is_empty() || v == "0" => Ok(false),
-        Some(v) if v == "1" => Ok(sp::wait_policy()),
+        Some(v) if v == "1" => Ok(
+            sp::wait_policy()
+                && sp::sb_kind_request().ok().flatten() != Some(sp::SbKind::Narrow),
+        ),
         Some(v) => Err(format!(
             "CUBIT_SB_DEALIAS={v}: expected `1` or `0` (`1`: latency-class overflow guard, 2-pass multi-class P0-4e de-aliaser, and LDG-burst consistent :R anchor under CUBIT_WAIT_POLICY=1); unset = off"
+        )),
+    }
+}
+
+/// Validate `CUBIT_DRAM_WAVE_COALESCE` (opt-in, `CR15-R5`): unset / `""` / `"0"` -> `false`,
+/// `"1"` -> `true` (under `CUBIT_WAIT_POLICY=1`, coalesces straight-line in-loop `>= 4`-load
+/// `DRAM_W` waves whose consumers all sit after the burst onto `SB5`), anything else -> refusal.
+pub fn dram_wave_coalesce_request() -> Result<bool, String> {
+    match crate::sched_config::env_var("CUBIT_DRAM_WAVE_COALESCE") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(sp::wait_policy()),
+        Some(v) => Err(format!(
+            "CUBIT_DRAM_WAVE_COALESCE={v}: expected `1` or `0` (`1`: coalesce straight-line in-loop >=4-load DRAM_W waves onto SB5 under CUBIT_WAIT_POLICY=1); unset = off"
+        )),
+    }
+}
+
+/// Validate `CUBIT_LDG_SAMEBASE_RB` (opt-in, `CR15-R5`): unset / `""` -> `None` (enabled under
+/// `CUBIT_SM120_PRESET=1`), `"0"` -> `Some(false)`, `"1"` -> `Some(sp::wait_policy())`, else
+/// refusal by name.
+pub fn ldg_samebase_rb_request() -> Result<Option<bool>, String> {
+    match crate::sched_config::env_var("CUBIT_LDG_SAMEBASE_RB") {
+        None => Ok(None),
+        Some(v) if v.is_empty() => Ok(None),
+        Some(v) if v == "0" => Ok(Some(false)),
+        Some(v) if v == "1" => Ok(Some(sp::wait_policy())),
+        Some(v) => Err(format!(
+            "CUBIT_LDG_SAMEBASE_RB={v}: expected `1` or `0` (`1`: straight-line same-base LDG :R cover under CUBIT_WAIT_POLICY=1); unset = follow CUBIT_SM120_PRESET"
+        )),
+    }
+}
+
+/// Validate `CUBIT_SHFL_STS_RB_ELIDE` (opt-in `CR16-R3`, default off): unset / `""` / `"0"` ->
+/// `false`, `"1"` -> `true` (elides redundant same-BB `SHFL :R` and straight-line same-base
+/// `STS :R`, and anti-aliases `MUFU`/`SHFL` off overlapping later-consumer `LDS` under `Wide`),
+/// anything else -> refusal by name.
+pub fn shfl_sts_rb_elide_request() -> Result<bool, String> {
+    match crate::sched_config::env_var("CUBIT_SHFL_STS_RB_ELIDE") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(v) => Err(format!(
+            "CUBIT_SHFL_STS_RB_ELIDE={v}: expected `1` or `0` (`1`: opt-in SM120 redundant SHFL/STS :R elision and Wide LDS/MUFU anti-aliasing); unset = off"
+        )),
+    }
+}
+
+/// Validate `CUBIT_LDS_DEBATCH` (opt-in `CR17-R3`, default off): unset / `""` / `"0"` -> `false`,
+/// `"1"` -> `true` (under `CUBIT_WAIT_POLICY=1` on `sm_120`, gated on `regcount >= 64`: un-batches
+/// staggered-consumer straight-line `LDS` batches across free scoreboards with `DRAM_W`-loop `SB5`
+/// protection and tail-sharing fallback), anything else -> refusal by name.
+pub fn lds_debatch_request() -> Result<bool, String> {
+    match crate::sched_config::env_var("CUBIT_LDS_DEBATCH") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(sp::wait_policy()),
+        Some(v) => Err(format!(
+            "CUBIT_LDS_DEBATCH={v}: expected `1` or `0` (`1`: opt-in SM120 regcount>=64 staggered-consumer LDS/MUFU de-batching under CUBIT_WAIT_POLICY=1); unset = off"
         )),
     }
 }
@@ -171,24 +234,140 @@ fn seg_cut_cyc(insns: &[Instruction], target: &DealiasUse, w_hit: usize) -> usiz
     best
 }
 
-/// Mutual early-wait cut estimate (cycles) if `u` and `v` share one scoreboard.
-pub(crate) fn mutual_cut_cyc(insns: &[Instruction], u: &DealiasUse, v: &DealiasUse) -> usize {
+/// Mutual early-wait cut estimate (cycles) between two `(setters, waiters)` pairs.
+pub(crate) fn use_mutual_cut(
+    insns: &[Instruction],
+    u_setters: &[usize],
+    u_waiters: &[usize],
+    v_setters: &[usize],
+    v_waiters: &[usize],
+) -> usize {
     let mut c = 0usize;
-    if let Some(&su) = u.setters.iter().max() {
-        if let Some(wu) = u.waiters.iter().copied().filter(|&w| w > su).min() {
-            if let Some(ev) = v.waiters.iter().copied().filter(|&w| su < w && w < wu).min() {
+    if let Some(&su) = u_setters.iter().max() {
+        if let Some(wu) = u_waiters.iter().copied().filter(|&w| w > su).min() {
+            if let Some(ev) = v_waiters.iter().copied().filter(|&w| su < w && w < wu).min() {
                 c += est_cyc(insns, ev, wu);
             }
         }
     }
-    if let Some(&sv) = v.setters.iter().max() {
-        if let Some(wv) = v.waiters.iter().copied().filter(|&w| w > sv).min() {
-            if let Some(eu) = u.waiters.iter().copied().filter(|&w| sv < w && w < wv).min() {
+    if let Some(&sv) = v_setters.iter().max() {
+        if let Some(wv) = v_waiters.iter().copied().filter(|&w| w > sv).min() {
+            if let Some(eu) = u_waiters.iter().copied().filter(|&w| sv < w && w < wv).min() {
                 c += est_cyc(insns, eu, wv);
             }
         }
     }
     c
+}
+
+/// Mutual early-wait cut estimate (cycles) if `u` and `v` share one scoreboard.
+pub(crate) fn mutual_cut_cyc(insns: &[Instruction], u: &DealiasUse, v: &DealiasUse) -> usize {
+    use_mutual_cut(insns, &u.setters, &u.waiters, &v.setters, &v.waiters)
+}
+
+/// CR15-R5 / CR17-R4: Detect in-loop straight-line `DRAM_W` load-issue waves (`>= 4` unpinned
+/// `LDG`/`LD` uses inside the same natural loop `[lp, lb]` whose earliest forward consumers all
+/// lie strictly after the wave's last load and inside the loop) eligible for `SB5` coalescing
+/// under `CUBIT_DRAM_WAVE_COALESCE=1`. Returns a distinct `Some(wave_id)` per qualifying wave so
+/// earlier-wave conservative CFG `segs` never block later waves in `color_sm120_v5` or `Wide`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dram_wave_uses(
+    insns: &[Instruction],
+    cfg: &Cfg,
+    ltop: &[usize],
+    lback: &[usize],
+    uses: &[DealiasUse],
+    pin_of: &[Option<u8>],
+    covered: &[usize],
+    not_written: &[usize],
+) -> Vec<Option<usize>> {
+    let mut out = vec![None; uses.len()];
+    let mut next_wid = 0usize;
+    let mut cands: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (u, use_) in uses.iter().enumerate() {
+        if use_.is_rb
+            || pin_of[u].is_some()
+            || covered.contains(&u)
+            || not_written.contains(&u)
+            || use_.setters.is_empty()
+            || classify_use(false, &use_.setters, insns) != UseClass::DramW
+        {
+            continue;
+        }
+        let s = *use_.setters.iter().max().unwrap();
+        if s >= ltop.len() || ltop[s] == usize::MAX || use_.setters.iter().any(|&k| k >= ltop.len() || ltop[k] != ltop[s] || insns[k].hand_sched) {
+            continue;
+        }
+        let lp = ltop[s];
+        let lb = lback[s];
+        let Some(min_w) = use_.waiters.iter().copied().filter(|&w| w > s).min() else {
+            continue;
+        };
+        if min_w > lb {
+            continue;
+        }
+        cands.push((s, u, lp, min_w));
+    }
+    cands.sort_unstable_by_key(|&(s, u, _, _)| (s, u));
+    let mut i = 0usize;
+    while i < cands.len() {
+        let lp = cands[i].2;
+        let mut wave_end = i;
+        let mut earliest_w = cands[i].3;
+        while wave_end + 1 < cands.len() {
+            let s_prev = cands[wave_end].0;
+            let (s_next, _, lp_next, w_next) = cands[wave_end + 1];
+            if lp_next != lp || s_next >= earliest_w || s_next.saturating_sub(s_prev) > 28 {
+                break;
+            }
+            let straight = (s_prev..s_next).all(|k| {
+                k < cfg.succ.len()
+                    && cfg.succ[k].len() == 1
+                    && cfg.succ[k][0] == k + 1
+                    && !matches!(
+                        insns[k].opcode.as_str(),
+                        "BRA" | "JMP" | "BRX" | "JMX" | "BRXU" | "JMXU"
+                            | "CALL" | "JCAL" | "RET" | "EXIT"
+                            | "BAR" | "BARRIER" | "BSYNC" | "WARPSYNC"
+                    )
+                    && ltop[k] == lp
+                    && ltop[k + 1] == lp
+            });
+            if !straight {
+                break;
+            }
+            earliest_w = earliest_w.min(w_next);
+            wave_end += 1;
+        }
+        let wave = &cands[i..=wave_end];
+        if wave.len() >= 4 {
+            let s_hi = wave[wave.len() - 1].0;
+            let mut ws: Vec<usize> = wave.iter().map(|&(_, _, _, w)| w).collect();
+            ws.sort_unstable();
+            let min_c = ws[0];
+            // CR16-R2 / CR17-R4 early-outlier + 3-horizon stagger guard: coalesce continuous
+            // single- and 2-phase K-loop DRAM bursts onto SB5, rejecting true early outliers
+            // (`min_c < s_hi + 12` with `<= 2` consumers before a `>= 28`-insn dead gap) and
+            // 3-horizon staggered waves (`>= 3` consumer clusters separated by `>= 25` insns with
+            // `min_c < s_hi + 8`, protecting `mt2`-style staggered waves).
+            let early_outlier = min_c < s_hi.saturating_add(12)
+                && ws
+                    .windows(2)
+                    .enumerate()
+                    .any(|(k, w)| w[1].saturating_sub(w[0]) >= 28 && k < 2);
+            let cluster_count = 1 + ws.windows(2).filter(|w| w[1].saturating_sub(w[0]) >= 25).count();
+            let staggered_three_horizon = cluster_count >= 3 && min_c < s_hi.saturating_add(8);
+            if min_c > s_hi && !early_outlier && !staggered_three_horizon {
+                let wid = next_wid;
+                next_wid += 1;
+                for &(_, u, _, _) in wave {
+                    out[u] = Some(wid);
+                }
+            }
+        }
+        i = wave_end + 1;
+    }
+    out
 }
 
 /// Latency-class overflow penalty (`SM120_BEAT_VENDOR_SPEC.md` Rule 2A).
@@ -438,6 +617,7 @@ pub(crate) fn color_sm120_v5(
     pin_of: &[Option<u8>],
     covered: &[usize],
     not_written: &[usize],
+    wave_sb5: &[Option<usize>],
     sb0_reserved: bool,
 ) -> Vec<u8> {
     const NB: usize = sp::NUM_BARRIERS;
@@ -527,9 +707,9 @@ pub(crate) fn color_sm120_v5(
         let wfu = uses[u].waiters.iter().copied().filter(|&w| w > su).min();
         let horizon = wfu.map(|w| est_cyc(insns, su, w)).unwrap_or(0);
 
-        if in_loop_use(u)
-            && overlaps_smem(u)
-            && horizon >= 200
+        let wave_id = wave_sb5.get(u).copied().flatten();
+        let is_wave = wave_id.is_some();
+        if ((in_loop_use(u) && overlaps_smem(u) && horizon >= 200) || is_wave)
             && (forb & (1 << 5)) == 0
             && lowest <= 5
         {
@@ -542,15 +722,28 @@ pub(crate) fn color_sm120_v5(
                 .iter()
                 .all(|&v| classes[v] == UseClass::DramW && in_loop_use(v));
             if all_lp {
+                // CR17-R4: for a tagged K-loop wave (`Some(wid)`), check `min_w > max_s` only
+                // against same-wave or untagged `DRAM_W` uses so an earlier wave's leaked
+                // conservative CFG `segs` (`@P6 LDG` wrapping across the loop) never blocks
+                // Wave 1 / Wave 2 coalescing onto `SB5`.
+                let check_ovs: Vec<usize> = if let Some(wid) = wave_id {
+                    ovs5.iter()
+                        .copied()
+                        .filter(|&v| wave_sb5.get(v).copied().flatten() == Some(wid))
+                        .collect()
+                } else {
+                    ovs5
+                };
                 let max_s = std::iter::once(su)
                     .chain(
-                        ovs5.iter()
+                        check_ovs
+                            .iter()
                             .filter_map(|&v| uses[v].setters.iter().copied().max()),
                     )
                     .max()
                     .unwrap();
                 let min_w = std::iter::once(wfu.unwrap_or(usize::MAX))
-                    .chain(ovs5.iter().map(|&v| {
+                    .chain(check_ovs.iter().map(|&v| {
                         let sv = uses[v].setters.iter().copied().max().unwrap_or(0);
                         uses[v]
                             .waiters
@@ -562,7 +755,10 @@ pub(crate) fn color_sm120_v5(
                     }))
                     .min()
                     .unwrap();
-                if min_w < usize::MAX && min_w > max_s && est_cyc(insns, max_s, min_w) >= 200 {
+                if min_w < usize::MAX
+                    && min_w > max_s
+                    && (is_wave || est_cyc(insns, max_s, min_w) >= 200)
+                {
                     assigned[u] = 5;
                     sb_uses[5].push(u);
                     last_use[5] = tick;
@@ -623,6 +819,13 @@ pub(crate) fn color_sm120_v5(
     }
 
     // Passes 2..5: COPY_W, SMEM_W, SHORT_W, RB (with FIFO LRU free-SB rotation!).
+    let has_loop_dram: bool = wave_sb5.iter().any(|w| w.is_some())
+        || (0..uses.len()).any(|v| {
+            !covered.contains(&v)
+                && !not_written.contains(&v)
+                && classes[v] == UseClass::DramW
+                && in_loop_use(v)
+        });
     let groups: [(UseClass, [u8; 6]); 4] = [
         (UseClass::CopyW, [5, 4, 3, 2, 1, 0]),
         (UseClass::SmemW, [1, 2, 3, 4, 0, 5]),
@@ -671,8 +874,14 @@ pub(crate) fn color_sm120_v5(
                 } else {
                     0
                 };
-                // Cap free RB rotation to [0..=3] so STS.128 bursts stay off SB5/SB4 when [0..=3] are free.
-                let rb_hi_pen: u64 = if grp_cls == UseClass::Rb && b >= 4 {
+                // Cap free RB rotation to [0..=3] so STS.128 bursts stay off SB5/SB4 when [0..=3] are free,
+                // and reserve SB5 off SmemW/ShortW (LDS/MUFU/SHFL/LDC) whenever loop DramW exists.
+                let rb_hi_pen: u64 = if matches!(grp_cls, UseClass::SmemW | UseClass::ShortW)
+                    && b == 5
+                    && has_loop_dram
+                {
+                    500_000_000
+                } else if grp_cls == UseClass::Rb && b >= 4 {
                     50_000
                 } else {
                     0
@@ -737,7 +946,9 @@ pub(crate) fn dealias_uses(
     not_written: &[usize],
     topped: &[usize],
     inject_wait: &[u8],
+    wave_sb5: &[Option<usize>],
     sb0_reserved: bool,
+    use_w_min: bool,
 ) -> usize {
     const NB: usize = sp::NUM_BARRIERS;
     let lowest: u8 = if sb0_reserved { 1 } else { 0 };
@@ -802,7 +1013,11 @@ pub(crate) fn dealias_uses(
     for _pass in 0..2 {
         let mut cands: Vec<(u8, usize, usize, usize)> = Vec::new();
         for u in 0..uses.len() {
-            if !active_use(u, assigned) || pin_of[u].is_some() || topped.contains(&u) {
+            if !active_use(u, assigned)
+                || pin_of[u].is_some()
+                || topped.contains(&u)
+                || (wave_sb5.get(u).copied().flatten().is_some() && assigned[u] == 5)
+            {
                 continue;
             }
             let p = prio_of(u);
@@ -814,8 +1029,21 @@ pub(crate) fn dealias_uses(
             let Some(w_min) = uses[u].waiters.iter().copied().filter(|&w| w > s_max).min() else {
                 continue;
             };
-            let w_max = uses[u].waiters.iter().copied().filter(|&w| w > s_max).max().unwrap_or(w_min);
-            if w_max.saturating_sub(s_min) > 600 {
+            // Under explicit `no_early_alias`, check inner-loop consumer `w_min` (not distant
+            // epilogue `w_max`); under default `CUBIT_SM120_PRESET=1`, keep `w_max` so dense
+            // GEMM and fused kernels match baseline de-aliasing.
+            let w_lim = if use_w_min {
+                w_min
+            } else {
+                uses[u]
+                    .waiters
+                    .iter()
+                    .copied()
+                    .filter(|&w| w > s_max)
+                    .max()
+                    .unwrap_or(w_min)
+            };
+            if w_lim.saturating_sub(s_min) > 600 {
                 continue;
             }
             let b = assigned[u];
@@ -904,6 +1132,23 @@ pub(crate) fn dealias_uses(
                             if ovs.iter().any(|&v| classes[v] != UseClass::DramW) {
                                 continue;
                             }
+                            // CR17-R2: never share a short-span DRAM_W (<= 16 insns) with a
+                            // long-horizon DRAM_W (>= 48 insns, waiter > u's waiter + 15).
+                            if use_w_min {
+                                let u_span = w_min.saturating_sub(s_max);
+                                let sol_clash = ovs.iter().any(|&v| {
+                                    let sv = uses[v].setters.iter().copied().max().unwrap_or(0);
+                                    let Some(wv) = uses[v].waiters.iter().copied().filter(|&w| w > sv).min() else {
+                                        return false;
+                                    };
+                                    let v_span = wv.saturating_sub(sv);
+                                    (u_span <= 16 && v_span >= 48 && wv > w_min.saturating_add(15))
+                                        || (u_span >= 48 && v_span <= 16 && w_min > wv.saturating_add(15))
+                                });
+                                if sol_clash {
+                                    continue;
+                                }
+                            }
                         } else if ovs.iter().any(|&v| classes[v] == UseClass::DramW) {
                             continue;
                         }
@@ -926,6 +1171,72 @@ pub(crate) fn dealias_uses(
                 assigned[u] = bp;
                 moved_this += 1;
                 total_moved += 1;
+            } else if use_w_min && classes[u] == UseClass::DramW {
+                // CR17-R2 fallback: when a `DRAM_W` use is cut early solely by overlapping `:R`
+                // uses on `b` (and no clean `DRAM_W` SB was available for `u`), relocate those
+                // colliding `:R` uses onto a non-`DRAM_W` scoreboard `bp`.
+                let bit_b = 1u8 << b;
+                let has_inject = inject_wait
+                    .iter()
+                    .enumerate()
+                    .take(w_min)
+                    .skip(s_max + 1)
+                    .any(|(_, &wm)| (wm & bit_b) != 0);
+                let mut rb_cutters: Vec<usize> = Vec::new();
+                let mut non_rb_cutter = has_inject;
+                for (v, uv) in uses.iter().enumerate() {
+                    if v == u || !active_use(v, assigned) || assigned[v] != b {
+                        continue;
+                    }
+                    if uv.waiters.iter().any(|&wv| wv > s_max && wv < w_min) {
+                        if uv.is_rb && pin_of[v].is_none() && !topped.contains(&v) {
+                            rb_cutters.push(v);
+                        } else {
+                            non_rb_cutter = true;
+                            break;
+                        }
+                    }
+                }
+                if !non_rb_cutter && !rb_cutters.is_empty() {
+                    let mut plan: Vec<(usize, u8)> = Vec::new();
+                    let mut all_ok = true;
+                    for &rv in &rb_cutters {
+                        let rv_own_other: u8 = (0..uses.len())
+                            .filter(|&w| {
+                                w != rv
+                                    && active_use(w, assigned)
+                                    && uses[w].is_rb != uses[rv].is_rb
+                                    && uses[w].setters.iter().any(|s| uses[rv].setters.contains(s))
+                            })
+                            .fold(0u8, |m, w| m | (1 << assigned[w]));
+                        let dest = [0u8, 1, 2, 3, 4, 5].into_iter().find(|&bp| {
+                            bp != b
+                                && bp >= lowest
+                                && (rv_own_other & (1 << bp)) == 0
+                                && (topped_sbs & (1 << bp)) == 0
+                                && !(0..uses.len()).any(|w| {
+                                    w != rv
+                                        && active_use(w, assigned)
+                                        && assigned[w] == bp
+                                        && (classes[w] == UseClass::DramW || pin_of[w].is_some())
+                                        && segs_overlap(&uses[rv].segs, &uses[w].segs)
+                                })
+                        });
+                        if let Some(bp) = dest {
+                            plan.push((rv, bp));
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        for (rv, bp) in plan {
+                            assigned[rv] = bp;
+                            moved_this += 1;
+                            total_moved += 1;
+                        }
+                    }
+                }
             }
         }
         if moved_this == 0 {

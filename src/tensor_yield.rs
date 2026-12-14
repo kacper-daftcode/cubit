@@ -279,13 +279,9 @@ fn is_hmma_alu_word(w: &Instruction) -> bool {
     !has_reuse
 }
 
-/// Drop `.reuse` flags on every register operand of `w` (SM120 OPEX forbids `.reuse` with `Y=0`).
+/// Drop `.reuse` flags (and covert `!rsd[122..=124]` reuse residue bits) on `w` (SM120 OPEX forbids `.reuse` with `Y=0`).
 fn clear_reuse(w: &mut Instruction) {
-    for op in &mut w.operands {
-        if let Operand::Reg { reuse, .. } | Operand::UReg { reuse, .. } = op {
-            *reuse = false;
-        }
-    }
+    crate::sync_class::drop_reuse(w);
 }
 
 /// `CUBIT_TENSOR_YIELD=hmma` on a finished schedule: set `Y=1` on warp tensor instructions
@@ -339,7 +335,7 @@ pub fn apply_hmma(insns: &mut [Instruction], keep: &[bool]) -> (usize, usize) {
 }
 
 /// Highest non-RZ general register number referenced in `insns`, plus 1 (0 if no GPRs).
-fn max_gpr_count(insns: &[Instruction]) -> usize {
+pub fn max_gpr_count(insns: &[Instruction]) -> usize {
     let mut hi: Option<u8> = None;
     for w in insns {
         for o in &w.operands {
@@ -367,8 +363,9 @@ fn max_gpr_count(insns: &[Instruction]) -> usize {
 ///
 /// 1. Low-occupancy tensor loops (`max_regs >= 148`, `tloop_words > 0`): apply [`apply`] (`Holds`)
 ///    first so high-register persistent GEMMs with compact inner loops keep ALU yields.
-/// 2. Higher-occupancy short tensor loops (`max_regs < 148`, `0 < tloop_words <= 512`): apply
-///    [`apply_hmma`] (`Hmma`).
+/// 2. Higher-occupancy dense short tensor loops (`max_regs < 148`, `0 < tloop_words <= 512`,
+///    and warp-MMA density `mma_count / tloop_words >= 0.08`): apply [`apply_hmma`] (`Hmma`).
+///    Sparse-MMA ALU-dominated loops (`< 8 %` MMA density) stay on baseline yields (`CR15-R4`).
 /// 3. Higher-occupancy long tensor loops (`max_regs < 148`, `tloop_words > 512`): keep baseline yields.
 ///
 /// Returns `(selected_mode, set_count, cleared_count)`.
@@ -378,11 +375,16 @@ pub fn apply_auto(insns: &mut [Instruction], keep: &[bool]) -> (Option<Mode>, us
     }
     let inside = sp::tensor_loop_words(insns);
     let tloop_words = inside.iter().filter(|&&x| x).count();
+    let mma_count = insns
+        .iter()
+        .enumerate()
+        .filter(|&(i, w)| inside[i] && sp::is_warp_mma(w.opcode.as_str()))
+        .count();
     let max_regs = max_gpr_count(insns);
     if max_regs >= 148 && tloop_words > 0 {
         let set = apply(insns, keep);
         (Some(Mode::Holds), set, 0)
-    } else if tloop_words > 0 && tloop_words <= 512 {
+    } else if tloop_words > 0 && tloop_words <= 512 && mma_count * 100 >= tloop_words * 8 {
         let (t_set, a_clr) = apply_hmma(insns, keep);
         (Some(Mode::Hmma), t_set, a_clr)
     } else {

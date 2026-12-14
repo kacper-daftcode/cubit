@@ -639,6 +639,31 @@ pub fn never_waits(insn: &Instruction) -> bool {
     }
 }
 
+/// Clear `.reuse` operand marks AND covert `!rsd[122..=124:1]` reuse residue bits on `insn`.
+/// Returns `true` if at least one operand `.reuse` mark or reuse residue bit was removed.
+pub fn drop_reuse(insn: &mut Instruction) -> bool {
+    let mut dropped = false;
+    for o in insn.operands.iter_mut() {
+        if let Operand::Reg { reuse, .. } | Operand::UReg { reuse, .. } = o {
+            if *reuse {
+                *reuse = false;
+                dropped = true;
+            }
+        }
+    }
+    if let Some(rsd) = insn.rsd.as_mut() {
+        let before = rsd.len();
+        rsd.retain(|&(bit, _)| !(122..=124).contains(&bit));
+        if rsd.len() != before {
+            dropped = true;
+        }
+        if rsd.is_empty() {
+            insn.rsd = None;
+        }
+    }
+    dropped
+}
+
 /// The operand-reuse flag (`R6.reuse`) under a changed schedule (ptxas's practice, followed
 /// conservatively: ten flags at S03 / S05 without yield give identical bits on silicon, which
 /// does not show the flag is safe at any stall). ptxas sets it only on a word
@@ -646,16 +671,34 @@ pub fn never_waits(insn: &Instruction) -> bool {
 /// at S01, 2 679 at S02; nvdisasm does not even render `.reuse` without the yield bit). A plain
 /// instruction text of nvcc carries the flags of ptxas's schedule: where this schedule gives the
 /// word another stall the flag is dropped (the operand is read from the register file -- always
-/// correct), where it keeps a stall of 1 or 2 the word keeps its yield.
+/// correct), where it keeps a stall of 1 or 2 the word keeps its yield. Covert `!rsd[122..=124]`
+/// reuse residue bits from disassembled vendor `Y=0` words are always stripped on non-frozen words.
 pub fn settle_reuse(insns: &mut [Instruction]) -> usize {
     let mut dropped = 0;
     for ins in insns.iter_mut().filter(|x| !x.hand_sched) {
+        let mut rsd_dropped = false;
+        if let Some(rsd) = ins.rsd.as_mut() {
+            let before = rsd.len();
+            rsd.retain(|&(bit, _)| !(122..=124).contains(&bit));
+            if rsd.len() != before {
+                rsd_dropped = true;
+            }
+            if rsd.is_empty() {
+                ins.rsd = None;
+            }
+        }
         let flagged = ins.operands.iter().any(|o| matches!(o, Operand::Reg { reuse: true, .. } | Operand::UReg { reuse: true, .. }));
         if !flagged {
+            if rsd_dropped {
+                dropped += 1;
+            }
             continue;
         }
         if (1..=2).contains(&ins.ctrl.stall) {
             ins.ctrl.yield_flag = true;
+            if rsd_dropped {
+                dropped += 1;
+            }
         } else {
             for o in ins.operands.iter_mut() {
                 if let Operand::Reg { reuse, .. } | Operand::UReg { reuse, .. } = o {
@@ -973,6 +1016,34 @@ pub(crate) fn certified_xfer_from(
             _ => {}
         }
     }
+    // `IMNMX[.U64|.S64] P0, P1, Rd, Ra, Rb, Pin0, Pin1`: operand 2 is the register destination
+    // (`Rd`, or `Rd:Rd+1` for 64-bit forms), while `reg_xfer` (`alu`) checks operand 0 and lists
+    // operand 2 as a use.
+    if insn.opcode == "IMNMX" {
+        let is64 = insn.opcode_full.split('.').any(|m| matches!(m, "64" | "U64" | "S64"));
+        if let Some(Operand::Reg { num, .. }) = insn.operands.get(2) {
+            if *num < 255 {
+                let k0 = (false, *num as u16);
+                let read_elsewhere = insn
+                    .operands
+                    .iter()
+                    .skip(3)
+                    .any(|o| matches!(o, Operand::Reg { num: n, .. } if n == num));
+                if !read_elsewhere {
+                    uses.retain(|x| *x != k0);
+                }
+                if !defs.contains(&k0) {
+                    defs.push(k0);
+                }
+                if is64 && *num < 254 {
+                    let k1 = (false, *num as u16 + 1);
+                    if !defs.contains(&k1) {
+                        defs.push(k1);
+                    }
+                }
+            }
+        }
+    }
     Some((defs, uses))
 }
 
@@ -1169,7 +1240,7 @@ pub fn wide_operand_uses(insn: &Instruction) -> Vec<(bool, u16)> {
     let wide = |full: &str| full.split('.').any(|m| m == "64" || m == "U64" || m == "S64");
     // (64-bit operands, the destination is operand 0)
     let (is_wide, skip_dest) = match op {
-        "IADD" | "MOV" | "UMOV" | "SEL" | "USEL" | "UIADD3" | "I2F" => (wide(insn.opcode_full.as_str()), true),
+        "IADD" | "MOV" | "UMOV" | "SEL" | "USEL" | "UIADD3" | "I2F" | "IMNMX" | "UIMNMX" => (wide(insn.opcode_full.as_str()), true),
         "ISETP" | "UISETP" => (wide(insn.opcode_full.as_str()), false),
         "BRX" | "JMX" | "RET" => (true, false),
         _ => (false, false),

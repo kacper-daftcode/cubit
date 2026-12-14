@@ -675,10 +675,30 @@ fn render(text: &str) -> PyResult<String> {
 /// span-group linear scan -> whole-kernel apply -> M4.3a render + render
 /// proof. Returns (output_text, per-kernel reports incl. full stats and the
 /// renaming plan maps). Fail-closed like the CLI.
+/// Full register allocation from zero (`--mode full`), optionally target-aware (`target="sm120"`)
+/// and/or injective (`no_share=True`).
+/// Returns `(out_text, reports)` where `reports` is one dict per kernel.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn ra_full<'py>(py: Python<'py>, text: &str) -> PyResult<(String, Vec<Bound<'py, PyDict>>)> {
-    let run = crate::ra::run_file(text, crate::ra::RaMode::Full)
+#[pyo3(signature = (text, target=None, no_share=false))]
+fn ra_full<'py>(
+    py: Python<'py>,
+    text: &str,
+    target: Option<&str>,
+    no_share: bool,
+) -> PyResult<(String, Vec<Bound<'py, PyDict>>)> {
+    let parsed_target = match target {
+        Some(t) => Some(
+            crate::ra_target::RaTarget::parse(t)
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("ra full: {e:#}")))?,
+        ),
+        None => None,
+    };
+    let opts = crate::ra::RaOptions {
+        target: parsed_target,
+        no_share,
+    };
+    let run = crate::ra::run_file_opts(text, crate::ra::RaMode::Full, &opts)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("ra full: {e:#}")))?;
     let mut out = Vec::new();
     for k in &run.report.kernels {
@@ -686,6 +706,12 @@ fn ra_full<'py>(py: Python<'py>, text: &str) -> PyResult<(String, Vec<Bound<'py,
         kd.set_item("name", &k.name)?;
         kd.set_item("n", k.n_ins)?;
         kd.set_item("changed", k.changed)?;
+        if let Some(rc) = k.regcount {
+            kd.set_item("regcount", rc)?;
+        }
+        if let Some(pl) = k.peak_live_r {
+            kd.set_item("peak_live_r", pl)?;
+        }
         if let Some(f) = &k.full {
             let fd = PyDict::new(py);
             fd.set_item("r_watermark", f.r.watermark)?;

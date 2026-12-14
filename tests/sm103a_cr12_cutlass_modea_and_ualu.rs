@@ -269,8 +269,12 @@ fn sm103a_utcomma_4x_and_utmaldg_s02_yield_and_ldtm_no_rb() {
     // UTMALDG lowered to S02:Y (NOT SM120's S12:-)
     let tma = insns.iter().copied().find(|l| l.contains("UTMALDG.1D")).unwrap();
     assert!(tma.contains(":Y:S02]"), "sm_103a UTMALDG must issue at S02:Y:\n{tma}\n{fz}");
-    // LDTM.F32.MAX.STAT.x32 MUST NEVER emit a :R read barrier!
-    let ldtm = insns.iter().copied().find(|l| l.contains("LDTM.F32.MAX.STAT.x32")).unwrap();
+    // LDTM.STAT.x32.MAX.F32 MUST NEVER emit a :R read barrier!
+    let ldtm = insns
+        .iter()
+        .copied()
+        .find(|l| l.contains("LDTM.STAT.x32.MAX.F32"))
+        .unwrap();
     assert!(ldtm.contains(":R-:"), "LDTM.STAT must NEVER carry a :R read barrier:\n{ldtm}\n{fz}");
 }
 

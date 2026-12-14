@@ -2,11 +2,22 @@
  "anti_pairing": [],
  "arch": "sm_120",
  "ceilings_smsp_ipc": {
+  "class_a_class_s_overlap": 0.94,
+  "class_a_port_b_overlap": 0.66,
+  "class_a_self_overlap": 0.5,
   "fp32": 0.5,
   "hfma2": 0.5,
   "imad_lop3_overlap": 0.66,
   "int32": 0.5,
-  "note": "SM120 Blackwell consumer/workstation SMSP issue ceilings (1 issue slot/cycle per SMSP across FMA, INT, XU, TC, LSU, and UDP pipes)"
+  "lsu_shfl_extra_depth_cy": 5,
+  "lsu_shfl_sm_issue": 0.5,
+  "lsu_shfl_smsp_issue": 0.125,
+  "note": "SM120 Blackwell consumer/workstation SMSP issue ceilings (Class A shared 0.50-IPC pipe for IMAD/IDP/HFMA2/FFMA/IADD3; Class S SHF/SGXT/BMSK with A|S=0.94; Port B LOP3/PRMT with A|B=0.66, B|S=0.50; plus TC, LSU, UDP, XU)",
+  "port_b_class_s_overlap": 0.5,
+  "udp_alu_1pair": 1.0,
+  "udp_umov": 1.0,
+  "urf_2pair": 0.5,
+  "urf_3pair": 0.3333
  },
  "credits": {
   "ATOM": 2,
@@ -31,6 +42,7 @@
   "FADD2": 1,
   "FFMA": 1,
   "FFMA2": 1,
+  "FHADD": 1,
   "FLO": 2,
   "FMNMX": 1,
   "FMNMX3": 1,
@@ -95,6 +107,8 @@
   "STG": 2,
   "STL": 1,
   "STS": 1,
+  "STS.128": 1,
+  "STS.64": 1,
   "STSM": 2,
   "UBREV": 1,
   "UF2FP": 1,
@@ -355,6 +369,48 @@
    "consumer_kind": "data",
    "producer_class": "SHFL",
    "scoreboard_only": true
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "data",
+   "producer_class": "FHADD",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 4.0,
+   "consumer_kind": "r2ur",
+   "producer_class": "IADD3",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 5.0,
+   "consumer_kind": "r2ur",
+   "producer_class": "FFMA",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 5.0,
+   "consumer_kind": "r2ur",
+   "producer_class": "IMAD",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 8.0,
+   "consumer_kind": "uniform",
+   "producer_class": "R2UR",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 10.0,
+   "consumer_kind": "data",
+   "producer_class": "R2UR",
+   "scoreboard_only": false
+  },
+  {
+   "L_cy": 10.0,
+   "consumer_kind": "xread",
+   "producer_class": "R2UR",
+   "scoreboard_only": false
   }
  ],
  "dep_latency_default_cy": {
@@ -371,42 +427,47 @@
   ],
   "kind": "sm120 Tier-2 intra-block latency, resource, and register-pressure-capped list scheduler"
  },
+ "pacing_notes": {
+  "sm120_half_lsu_shfl": "SM120 halves LSU (LDS.32/STS.32) and SHFL issue to 0.50 op/cy/SM (0.125/SMSP) with +5c pipeline depth vs sm_103a; consequence: 2-way 32-bit LDS.32/STS.32 bank conflicts are 100% FREE (63.9 == 63.9 B/cy). 4-lane-quad ({4k..4k+3}, <=2 unique/quad) broadcast coalescer applies to LDS.128 (LDSM.x4 exempt).",
+  "sm120_ldcu_vs_ldc": "LDCU hits a 4 KB/SM shared L0UC in 10.06-10.56c (miss 43.9c L1.5C); LDC hits a 2 KB/SM shared L1C in 28-29c (29.3c; miss 124.2c) and serializes divergent lanes linearly at +11.0c/unique-addr even within one 64 B line.",
+  "sm120_r2ur_fixed_latency": "R2UR is strictly fixed-latency (8c -> UDP ALU, 10c -> Vector, 12c -> ARRIVES) and IGNORES W0/B0 hardware scoreboards.",
+  "sm120_shfl_ffma_yield0": "Flipping hi[45] (bit 109) from 1 (NO-YIELD, :Y:) to 0 (YIELD, :-:) on SM120 vector FFMA loops co-resident with SHFL warps cures 16w split-warp lock-in from eta=1.00 -> 1.86 (1.92 at S02, -45.9%..-47.8% wall, +0.40% solo cost).",
+  "sm120_urf_64b_pair_port": "SM120 shares Blackwell's single 64b-pair URF read port (UR[2k]:UR[2k+1]): 1-pair or same-pair (UR4+UR5) runs at 1.028 cy/op, 2 distinct pairs (UR4+UR9) drop to 2.03 cy/op (0.50/cy), 3 distinct pairs drop to 3.04 cy/op (0.33/cy)."
+ },
+ "pipe_overlap": {
+  "CLASS_A|CLASS_A": 0.5,
+  "CLASS_A|CLASS_S": 0.94,
+  "CLASS_A|PORT_B": 0.66,
+  "CLASS_S|CLASS_S": 0.5,
+  "PORT_B|CLASS_S": 0.5,
+  "PORT_B|PORT_B": 0.5
+ },
  "pipes": {
-  "FMA": [
+  "CLASS_A": [
+   "IMAD",
+   "IDP",
+   "HFMA2",
+   "HADD2",
+   "HMUL2",
    "FFMA",
    "FADD",
+   "FHADD",
    "FMUL",
+   "F2FP",
+   "I2FP",
+   "F2IP",
    "FMNMX",
    "FMNMX3",
    "FSEL",
    "FSETP",
-   "HFMA2",
-   "HADD2",
-   "HMUL2",
    "HSET2",
    "HSETP2",
-   "FFMA2",
-   "FADD2",
-   "FMUL2",
-   "F2FP",
-   "I2FP",
-   "F2IP",
    "FRND",
-   "DFMA",
-   "DADD",
-   "DMUL",
-   "DSETP"
-  ],
-  "INT": [
    "IADD3",
    "IADD",
-   "IMAD",
    "LEA",
-   "LOP3",
-   "MOV",
-   "PRMT",
    "SEL",
-   "SHF",
+   "MOV",
    "ISETP",
    "IMNMX",
    "IABS",
@@ -415,13 +476,22 @@
    "VIADDMNMX",
    "VIMNMX3",
    "PLOP3",
-   "SGXT",
-   "BMSK",
    "BREV",
-   "IDP",
    "VOTE",
    "VOTEU",
-   "R2UR"
+   "R2UR",
+   "DFMA",
+   "DADD",
+   "DMUL",
+   "DSETP",
+   "FFMA2",
+   "FADD2",
+   "FMUL2"
+  ],
+  "CLASS_S": [
+   "SHF",
+   "SGXT",
+   "BMSK"
   ],
   "LSU": [
    "LDG",
@@ -441,6 +511,10 @@
    "ATOMS",
    "RED",
    "REDG"
+  ],
+  "PORT_B": [
+   "LOP3",
+   "PRMT"
   ],
   "TC": [
    "QMMA",
@@ -490,7 +564,8 @@
  },
  "provenance": {
   "convention": "SM120 SMSP pipe credits, resource spacings, and variable-latency hiding targets aligned with tables/dep_latency_sm120.json",
-  "derived": "2026-12-08 SM120 Blackwell SMSP resource and latency cost model for opt-in Tier-2 intra-block list scheduling"
+  "derived": "2026-12-08 SM120 Blackwell SMSP resource and latency cost model for opt-in Tier-2 intra-block list scheduling",
+  "sm120_rd5_rd6_silicon_laws_2026_12_13": "RD5-RD6 SM120 silicon laws (2026-12-13, Notes #017-#023): single 64b-pair URF read port, FHADD 4c FP32 pipe (CLASS_A), R2UR fixed-latency ignoring W0/B0 (8c UDP / 10c Vec), LDC 28c / LDCU 10c / SHFL 29c / REDUX 45c hide targets, 0.50 LSU/SHFL issue cut, and hi[45] yield=0 FFMA||SHFL cure."
  },
  "quantum_cy": 4.0,
  "resources": {
@@ -543,13 +618,24 @@
   }
  },
  "schema": 2,
+ "urf_64b_pair_read_port": {
+  "cy_by_distinct_pairs": {
+   "1": 1.03,
+   "2": 2.03,
+   "3": 3.04
+  },
+  "enabled": true,
+  "formula": "max(II_ALU, r_64) where II_ALU=1.0 on SM120; 2 distinct non-URZ 64b pairs (UR[2k]:UR[2k+1]) drop SM120 UDP ALU to 0.50 op/cy (2.022-2.035 cy/op) and 3 pairs to 0.33 op/cy (3.041 cy/op).",
+  "pair_alignment": 2
+ },
  "var_latency_hide_cy": {
   "F2F": 16.0,
   "F2I": 16.0,
   "FLO": 14.0,
   "I2F": 16.0,
   "LD": 300.0,
-  "LDC": 20.0,
+  "LDC": 28.0,
+  "LDCU": 10.0,
   "LDG": 300.0,
   "LDGSTS": 150.0,
   "LDL": 24.0,
@@ -557,9 +643,9 @@
   "LDSM": 48.0,
   "MUFU": 16.0,
   "POPC": 14.0,
-  "REDUX": 16.0,
+  "REDUX": 45.0,
   "S2R": 14.0,
   "S2UR": 14.0,
-  "SHFL": 16.0
+  "SHFL": 29.0
  }
 }

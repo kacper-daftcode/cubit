@@ -253,7 +253,7 @@ fn the_state_kernel_pairs_are_priced_at_or_above_their_floors() {
     let runs = ["mismatches", "mismatches_second_run", "mismatches_rtx_run_a", "mismatches_rtx_run_b", "mismatches_rtx_run_c"];
     let (n, tight) = floors_hold(&t, g, &runs);
     assert_eq!(n, 11);
-    assert_eq!(tight, ["MOV -> IADD r2", "UIADD3 -> UISETP u0"], "the pairs priced exactly at their floor");
+    assert_eq!(tight, ["MOV -> IADD r2", "R2UR -> UIADD3 u1", "UIADD3 -> UISETP u0"], "the pairs priced exactly at their floor");
     let floor = |pair: &str| g["floors"][pair].as_u64().unwrap();
     // a uniform register written through R2UR is the slowest path found on sm_120: 8 issue cycles (the default 13)
     assert_eq!((floor("r2ur_uiadd3_d0"), floor("r2ur_uiadd3_d1"), floor("r2ur_uiadd3_d2")), (8, 6, 4));

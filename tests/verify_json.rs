@@ -67,22 +67,23 @@ fn the_dependency_findings_are_the_lines_of_the_text_report() {
     assert_eq!(k["sync_classes"], false);
     let dep = &k["dep"];
     assert_eq!(dep["table"], "sm_120");
-    assert_eq!((n(&dep["below_cell"]), n(&dep["barrier_arm"]), n(&dep["below_resource"]), n(&dep["below_default"])), (0, 0, 0, 3));
+    assert_eq!((n(&dep["below_cell"]), n(&dep["barrier_arm"]), n(&dep["below_resource"]), n(&dep["below_default"])), (1, 0, 0, 2));
     let f: Vec<(u64, u64, u64, u64, bool, &str)> = dep["findings"]
         .as_array()
         .unwrap()
         .iter()
         .map(|f| (n(&f["producer"]), n(&f["consumer"]), n(&f["have"]), n(&f["need"]), f["defaulted"].as_bool().unwrap(), f["kind"].as_str().unwrap()))
         .collect();
-    assert_eq!(f, [(7, 8, 1, 6, true, "raw"), (7, 9, 3, 13, true, "raw"), (7, 10, 4, 13, true, "raw")]);
+    assert_eq!(f, [(7, 8, 1, 6, true, "raw"), (7, 9, 3, 13, true, "raw"), (7, 10, 4, 8, false, "raw")]);
     // ... word for word what CUBIT_DEP_VERIFY prints
     let dir = scratch("r2ur_text");
     let (log, _) = asm(&dir, R2UR, &[("CUBIT_VERIFY", "1"), ("CUBIT_DEP_VERIFY", "40")]);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 3 below a default"), "{log}");
+    assert!(log.contains("DEP_VERIFY 1 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 2 below a default"), "{log}");
     for f in dep["findings"].as_array().unwrap() {
         let text = f["text"].as_str().unwrap();
-        assert!(log.lines().any(|l| l.trim() == format!("DEP dflt {text}")), "not in the text report: {text}\n{log}");
+        let tag = if f["defaulted"].as_bool().unwrap() { "DEP dflt" } else { "DEP cell" };
+        assert!(log.lines().any(|l| l.trim() == format!("{tag} {text}")), "not in the text report: {text}\n{log}");
     }
     // the scoreboard simulation and the path check have nothing on this kernel, as the text says
     assert!(log.contains("CUBIT_VERIFY: 0 unprotected RAW, 0 broken WAR, 0 recycle-stale"), "{log}");
@@ -164,5 +165,6 @@ fn the_variable_changes_no_byte_prints_nothing_and_the_file_is_appended_to() {
 fn the_switch_of_the_synchronisation_classes_is_recorded() {
     let l = lines("sync", R2UR, &[("CUBIT_SYNC_CLASSES", "1")]);
     assert_eq!(l[0]["sync_classes"], true);
-    assert_eq!(n(&l[0]["dep"]["below_default"]), 3);
+    assert_eq!(n(&l[0]["dep"]["below_cell"]), 1);
+    assert_eq!(n(&l[0]["dep"]["below_default"]), 2);
 }

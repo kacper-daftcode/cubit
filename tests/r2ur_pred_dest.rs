@@ -101,9 +101,9 @@ fn the_schedule_of_6264d55_read_both_results_before_they_landed() {
     assert_eq!(
         dep_lines("old", &old),
         [
+            "DEP cell [7] R2UR P1, UR4, R3 -> [10] UIADD3 UR5, UPT, UPT, UR4, 0x8, URZ (raw UR4): distance 4 < 8",
             "DEP dflt [7] R2UR P1, UR4, R3 -> [8] PLOP3.LUT P2, PT, P1, PT, PT, 0x80, 0x8 (raw P1): distance 1 < 6 (default: no cell for the pair)",
             "DEP dflt [7] R2UR P1, UR4, R3 -> [9] @!P1 IADD3 R5, PT, PT, R5, 0x1, RZ (raw P1): distance 3 < 13 (default: no cell for the pair)",
-            "DEP dflt [7] R2UR P1, UR4, R3 -> [10] UIADD3 UR5, UPT, UPT, UR4, 0x8, URZ (raw UR4): distance 4 < 13 (default: no cell for the pair)",
         ]
     );
 }

@@ -134,6 +134,23 @@ pub struct CostModel {
     /// for v1/legacy cost models (zero behaviour change).
     #[serde(default)]
     pub anti_pairing: Vec<AntiPairRule>,
+    /// Single 64-bit-pair URF read port model (`UR[2k]:UR[2k+1]`, RD6 #020).
+    /// Absent (`None`) in legacy cost-model fixtures for 100 % backward compatibility.
+    #[serde(default)]
+    pub urf_64b_pair_read_port: Option<UrfPortModel>,
+}
+
+/// Blackwell single 64-bit-pair URF read port model (`UR[2k]:UR[2k+1]`, RD6 #020):
+/// effective UDP issue cost is `max(II_ALU, r_64)` where `r_64` is the count of
+/// distinct non-`URZ` aligned 64-bit uniform register pairs read by the instruction.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct UrfPortModel {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub pair_alignment: u8,
+    #[serde(default)]
+    pub cy_by_distinct_pairs: BTreeMap<String, f64>,
 }
 
 /// One adjacent-issue (d=1) anti-pairing penalty rule in a cost model.
@@ -334,10 +351,7 @@ impl CostModel {
         Ok(cm)
     }
 
-    /// Issue-slot cost of one instruction. Lookup order: full opcode
-    /// (`IMAD.WIDE.MOV`), then base + each single modifier (`IMAD.WIDE`),
-    /// then base opcode (`IMAD`), then `credits_default` (counted).
-    pub fn credit_of(&self, ins: &Instruction, defaulted: &mut usize) -> f64 {
+    fn lookup_credit(&self, ins: &Instruction, defaulted: &mut usize) -> f64 {
         let mut cand: Vec<String> = vec![ins.opcode_full.clone()];
         for m in &ins.modifiers {
             cand.push(format!("{}{}", ins.opcode, m));
@@ -350,6 +364,32 @@ impl CostModel {
         }
         *defaulted += 1;
         self.credits_default
+    }
+
+    /// Effective issue-slot cost of one instruction, applying Blackwell's single
+    /// 64-bit-pair URF read port law (`max(II_ALU, r_64)`) to UDP ALU/MOV instructions
+    /// whenever `urf_64b_pair_read_port` is enabled.
+    pub fn effective_credit_of(&self, ins: &Instruction, defaulted: &mut usize) -> f64 {
+        let base = self.lookup_credit(ins, defaulted);
+        if self
+            .urf_64b_pair_read_port
+            .as_ref()
+            .is_some_and(|p| p.enabled)
+            && is_udp_alu_or_mov(ins.opcode.as_str())
+        {
+            let r64 = urf_distinct_64b_source_pairs(ins) as f64;
+            base.max(r64)
+        } else {
+            base
+        }
+    }
+
+    /// Issue-slot cost of one instruction. Lookup order: full opcode
+    /// (`IMAD.WIDE.MOV`), then base + each single modifier (`IMAD.WIDE`),
+    /// then base opcode (`IMAD`), then `credits_default` (counted), followed by
+    /// the single 64-bit-pair URF read port floor when enabled.
+    pub fn credit_of(&self, ins: &Instruction, defaulted: &mut usize) -> f64 {
+        self.effective_credit_of(ins, defaulted)
     }
 
     /// Adjacent-issue (`d=1`) serialization penalty in cycles between `prev`
@@ -373,6 +413,55 @@ impl CostModel {
     pub fn is_anti_paired(&self, a: &Instruction, b: &Instruction) -> bool {
         self.adjacent_penalty_cy(a, b) > 0.0
     }
+}
+
+/// True for Uniform Datapath (UDP) ALU and `UMOV` instructions subject to
+/// Blackwell's single 64-bit-pair URF read port (`UR[2k]:UR[2k+1]`).
+pub fn is_udp_alu_or_mov(op: &str) -> bool {
+    matches!(
+        op,
+        "UIADD3"
+            | "ULOP3"
+            | "UIMAD"
+            | "ULEA"
+            | "USHF"
+            | "UISETP"
+            | "USEL"
+            | "UPRMT"
+            | "UMOV"
+            | "UIMNMX"
+            | "UVIMNMX"
+            | "UFLO"
+            | "UPOPC"
+            | "UBREV"
+            | "UFFMA"
+            | "UFADD"
+            | "UFMUL"
+            | "UF2FP"
+            | "UFSEL"
+            | "UFSETP"
+            | "UPLOP3"
+    )
+}
+
+/// Count distinct non-`URZ` 64-bit aligned uniform register pairs `UR[2k]:UR[2k+1]`
+/// read (source operands only) by `ins` using [`crate::reg_liveness::reg_xfer`].
+pub fn urf_distinct_64b_source_pairs(ins: &Instruction) -> usize {
+    let xfer = crate::reg_liveness::reg_xfer(ins);
+    let mut pairs = BTreeSet::<u8>::new();
+    for sp in xfer
+        .spans
+        .iter()
+        .filter(|s| !s.is_def && s.dom == crate::reg_liveness::RegDom::UR)
+    {
+        for off in 0..sp.width {
+            let u = sp.base.saturating_add(off as u8);
+            if u < 255 {
+                pairs.insert(u / 2);
+            }
+        }
+    }
+    pairs.len()
 }
 
 /// Dependency-edge classes. R/UR/P/UP triples come straight from the
@@ -2200,16 +2289,24 @@ fn run_file_list(
 /// Bundled SM120 SMSP port/resource/hiding cost model (`tables/cost_sm120.json`).
 pub const SM120_COST_MODEL: &str = include_str!("../tables/cost_sm120.json");
 
-/// Companion hints parsed from `tables/cost_sm120.json` without changing the
-/// public field layout of [`CostModel`].
+/// Bundled SM103a SMSP port/resource/hiding cost model (`tables/cost_sm103a.json`).
+pub const SM103A_COST_MODEL: &str = include_str!("../tables/cost_sm103a.json");
+
+/// Companion hints parsed from `tables/cost_sm120.json` / `tables/cost_sm103a.json` without
+/// changing the public field layout of [`CostModel`].
 #[derive(Debug, Clone, Default)]
 pub struct Tier2CostHints {
     pub var_latency_hide_cy: BTreeMap<String, f64>,
     pub pipes: HashMap<String, String>,
+    pub pipe_overlap: HashMap<(String, String), f64>,
+    pub anti_pairing: Vec<AntiPairRule>,
+    pub urf_64b_pair_read_port: Option<UrfPortModel>,
+    credits: BTreeMap<String, f64>,
 }
 
 impl Tier2CostHints {
-    /// Parse `var_latency_hide_cy` and `pipes` sections from a cost-model JSON string.
+    /// Parse `var_latency_hide_cy`, `pipes`, `pipe_overlap`, `anti_pairing`, `credits`, and
+    /// `urf_64b_pair_read_port` sections from a cost-model JSON string.
     pub fn from_str_json(text: &str) -> Self {
         let mut out = Self::default();
         let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -2222,6 +2319,13 @@ impl Tier2CostHints {
                 }
             }
         }
+        if let Some(obj) = v.get("credits").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(f) = val.as_f64() {
+                    out.credits.insert(k.clone(), f);
+                }
+            }
+        }
         if let Some(obj) = v.get("pipes").and_then(|x| x.as_object()) {
             for (pipe_name, arr) in obj {
                 if let Some(ops) = arr.as_array() {
@@ -2231,6 +2335,26 @@ impl Tier2CostHints {
                         }
                     }
                 }
+            }
+        }
+        if let Some(obj) = v.get("pipe_overlap").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let (Some((pa, pb)), Some(f)) = (k.split_once('|'), val.as_f64()) {
+                    out.pipe_overlap
+                        .insert((pa.to_string(), pb.to_string()), f);
+                    out.pipe_overlap
+                        .insert((pb.to_string(), pa.to_string()), f);
+                }
+            }
+        }
+        if let Some(arr) = v.get("anti_pairing") {
+            if let Ok(rules) = serde_json::from_value::<Vec<AntiPairRule>>(arr.clone()) {
+                out.anti_pairing = rules;
+            }
+        }
+        if let Some(up) = v.get("urf_64b_pair_read_port") {
+            if let Ok(m) = serde_json::from_value::<UrfPortModel>(up.clone()) {
+                out.urf_64b_pair_read_port = Some(m);
             }
         }
         out
@@ -2249,6 +2373,35 @@ impl Tier2CostHints {
         Self::from_str_json(SM120_COST_MODEL)
     }
 
+    /// Bundled SM103a Tier-2 cost hints.
+    pub fn sm103a() -> Self {
+        Self::from_str_json(SM103A_COST_MODEL)
+    }
+
+    /// True if `a` and `b` match a positive-penalty `anti_pairing` rule (symmetric in `(a, b)`).
+    pub fn is_anti_paired(&self, a: &Instruction, b: &Instruction) -> bool {
+        self.anti_pair_penalty_cy(a, b) > 0
+    }
+
+    /// Silicon `d=1` structural serialization penalty (in cycles) for issuing `a` immediately
+    /// before `b` (`0` when no `anti_pairing` rule matches, including all SM120 blocks).
+    pub fn anti_pair_penalty_cy(&self, a: &Instruction, b: &Instruction) -> u64 {
+        let mut max_pen = 0u64;
+        for rule in &self.anti_pairing {
+            if rule.penalty_cy <= 0.0 {
+                continue;
+            }
+            let a_in_a = rule.a.iter().any(|op| op == &a.opcode);
+            let a_in_b = rule.b.iter().any(|op| op == &a.opcode);
+            let b_in_a = rule.a.iter().any(|op| op == &b.opcode);
+            let b_in_b = rule.b.iter().any(|op| op == &b.opcode);
+            if (a_in_a && b_in_b) || (a_in_b && b_in_a) {
+                max_pen = max_pen.max(rule.penalty_cy.round() as u64);
+            }
+        }
+        max_pen
+    }
+
     fn var_hide_cy(&self, ins: &Instruction) -> f64 {
         self.var_latency_hide_cy
             .get(ins.opcode.as_str())
@@ -2261,6 +2414,45 @@ impl Tier2CostHints {
             .get(ins.opcode.as_str())
             .map(String::as_str)
             .unwrap_or("OTHER")
+    }
+
+    /// Pairwise SMSP execution-pipe overlap score for adjacent `(pa, pb)` issue
+    /// (`SM120`: `CLASS_A|CLASS_S = 0.94 > CLASS_A|PORT_B = 0.66 > CLASS_A|CLASS_A = 0.50 == PORT_B|CLASS_S = 0.50`;
+    /// distinct unmapped pipes default to `1.0`, identical pipes to `0.5`).
+    pub fn pipe_pair_overlap(&self, pa: &str, pb: &str) -> f64 {
+        if let Some(&ov) = self.pipe_overlap.get(&(pa.to_string(), pb.to_string())) {
+            ov
+        } else if pa != pb {
+            1.0
+        } else {
+            0.5
+        }
+    }
+
+    /// Estimated URF read-port occupancy in cycles for a UDP ALU/MOV instruction under
+    /// Blackwell's single 64-bit-pair URF read port law (`max(II_ALU, r_64)`).
+    /// Returns `1.0` for non-UDP instructions or when the port model is disabled.
+    pub fn urf_port_cy(&self, ins: &Instruction) -> f64 {
+        if !self
+            .urf_64b_pair_read_port
+            .as_ref()
+            .is_some_and(|p| p.enabled)
+            || !is_udp_alu_or_mov(ins.opcode.as_str())
+        {
+            return 1.0;
+        }
+        let base = self
+            .credits
+            .get(&ins.opcode_full)
+            .or_else(|| {
+                ins.modifiers
+                    .iter()
+                    .find_map(|m| self.credits.get(&format!("{}{}", ins.opcode, m)))
+            })
+            .or_else(|| self.credits.get(&ins.opcode))
+            .copied()
+            .unwrap_or(1.0);
+        base.max(urf_distinct_64b_source_pairs(ins) as f64)
     }
 }
 
@@ -3427,12 +3619,14 @@ fn tier2_load_tier(ins: &Instruction) -> u8 {
     }
 }
 
-/// Simulate `order` under SM120 latency + resource spacing and return `(span, issue_times)`.
+/// Simulate `order` under target latency + resource spacing + `anti_pairing` serialization
+/// and return `(span, issue_times)`.
 fn simulate_tier2_times(
     order: &[usize],
     block: &[Instruction],
     dag: &Tier2BlockDag,
     dep_table: &crate::dep_stall::DepLatTable,
+    hints: &Tier2CostHints,
 ) -> (u64, Vec<u64>) {
     let m = dag.m;
     if m == 0 {
@@ -3441,8 +3635,12 @@ fn simulate_tier2_times(
     let mut issue_t = vec![0u64; m];
     let mut res_holder: HashMap<usize, (usize, u64)> = HashMap::new();
     let mut cur_t: u64 = 0;
+    let mut prev_v: Option<usize> = None;
     for (pos, &v) in order.iter().enumerate() {
-        let mut t = if pos == 0 { 0 } else { cur_t + 1 };
+        let anti_pen = prev_v
+            .map(|pv| hints.anti_pair_penalty_cy(&block[pv], &block[v]))
+            .unwrap_or(0);
+        let mut t = if pos == 0 { 0 } else { cur_t + 1 + anti_pen };
         for &p in &dag.pred[v] {
             let lat = dag.stall_lat.get(&(p, v)).copied().unwrap_or(1) as u64;
             t = t.max(issue_t[p] + lat);
@@ -3455,6 +3653,7 @@ fn simulate_tier2_times(
         }
         issue_t[v] = t;
         cur_t = t;
+        prev_v = Some(v);
         for &ri in &dag.res_defs[v] {
             res_holder.insert(ri, (v, t));
         }
@@ -3619,7 +3818,10 @@ fn schedule_tier2_block(
     let mut order = Vec::with_capacity(m);
     let mut cur_t: u64 = 0;
     let mut prev_pipe: Option<&str> = None;
+    let mut prev_ins: Option<usize> = None;
     let mut last_mma_step: Option<usize> = None;
+    let is_sm103a = dep_table.arch == "sm_103a";
+    let has_anti = !hints.anti_pairing.is_empty();
 
     for step in 0..m {
         let base_t = if step == 0 { 0 } else { cur_t + 1 };
@@ -3719,11 +3921,17 @@ fn schedule_tier2_block(
                 let unhid_b = base_t + bb < var_hide_ready[b];
                 let rem_a = var_hide_ready[a].saturating_sub(base_t + ba);
                 let rem_b = var_hide_ready[b].saturating_sub(base_t + bb);
+                let anti_a = has_anti && prev_ins.is_some_and(|pi| hints.is_anti_paired(&block[pi], &block[a]));
+                let anti_b = has_anti && prev_ins.is_some_and(|pi| hints.is_anti_paired(&block[pi], &block[b]));
+                let mufu_a = is_sm103a && prev_ins.is_some_and(|pi| block[pi].opcode == "MUFU") && block[a].opcode == "MUFU";
+                let mufu_b = is_sm103a && prev_ins.is_some_and(|pi| block[pi].opcode == "MUFU") && block[b].opcode == "MUFU";
                 let bda = prio_band(a, ba, da);
                 let bdb = prio_band(b, bb, db);
                 pa.cmp(&pb)
                     .then_with(|| unhid_a.cmp(&unhid_b))
                     .then_with(|| rem_a.cmp(&rem_b))
+                    .then_with(|| anti_a.cmp(&anti_b))
+                    .then_with(|| mufu_a.cmp(&mufu_b))
                     .then_with(|| bda.cmp(&bdb))
                     .then_with(|| ba.cmp(&bb))
                     .then_with(|| {
@@ -3734,9 +3942,13 @@ fn schedule_tier2_block(
                     .then_with(|| tier2_load_tier(&block[b]).cmp(&tier2_load_tier(&block[a])))
                     .then_with(|| dag.is_var_prod[b].cmp(&dag.is_var_prod[a]))
                     .then_with(|| {
-                        let swa = prev_pipe.is_some_and(|p| p != hints.pipe_of(&block[a]));
-                        let swb = prev_pipe.is_some_and(|p| p != hints.pipe_of(&block[b]));
-                        swb.cmp(&swa)
+                        let ova = prev_pipe
+                            .map(|p| hints.pipe_pair_overlap(p, hints.pipe_of(&block[a])))
+                            .unwrap_or(0.0);
+                        let ovb = prev_pipe
+                            .map(|p| hints.pipe_pair_overlap(p, hints.pipe_of(&block[b])))
+                            .unwrap_or(0.0);
+                        ovb.partial_cmp(&ova).unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .then_with(|| da.cmp(&db))
                     .then_with(|| a.cmp(&b))
@@ -3770,6 +3982,7 @@ fn schedule_tier2_block(
         }
         cur_t = t;
         prev_pipe = Some(hints.pipe_of(&block[chosen]));
+        prev_ins = Some(chosen);
         order.push(chosen);
 
         // Update resource holders.
@@ -3856,6 +4069,90 @@ fn count_tier2_pad_hazards(order: &[usize], block: &[Instruction], dag: &Tier2Bl
         }
     }
     hazards
+}
+
+/// `CR16-A1..A4` (`sm_103a`-only) per-block acceptance guards for Tier-2 intra-block
+/// reordering (`A112`): returns `(accepted, strictly_reduced_anti_pairing)`.
+/// Never invoked on `sm_120`, preserving 100% SM120 byte-identity.
+fn sm103a_tier2_guards_ok(
+    insns: &[Instruction],
+    s: usize,
+    e: usize,
+    block: &[Instruction],
+    new_order: &[usize],
+    hints: &Tier2CostHints,
+) -> (bool, bool) {
+    let m = block.len();
+    let count_anti = |ord: Option<&[usize]>| -> usize {
+        let mut cnt = 0usize;
+        let get = |idx: usize| -> &Instruction {
+            match ord {
+                Some(o) => &block[o[idx]],
+                None => &block[idx],
+            }
+        };
+        if s > 0 && m > 0 && hints.is_anti_paired(&insns[s - 1], get(0)) {
+            cnt += 1;
+        }
+        for k in 0..m.saturating_sub(1) {
+            if hints.is_anti_paired(get(k), get(k + 1)) {
+                cnt += 1;
+            }
+        }
+        if e < insns.len() && m > 0 && hints.is_anti_paired(get(m - 1), &insns[e]) {
+            cnt += 1;
+        }
+        cnt
+    };
+    let anti_before = count_anti(None);
+    let anti_after = count_anti(Some(new_order));
+    // CR16-A1: zero new d=1 anti-pairing collisions (including both block boundaries).
+    if anti_after > anti_before {
+        return (false, false);
+    }
+
+    // CR16-A2: MUFU XU-pipe anti-clumping (`mufu_adj_after <= mufu_adj_before + 1`).
+    let mufu_adj_before = (0..m.saturating_sub(1))
+        .filter(|&k| block[k].opcode == "MUFU" && block[k + 1].opcode == "MUFU")
+        .count();
+    let mufu_adj_after = (0..m.saturating_sub(1))
+        .filter(|&k| block[new_order[k]].opcode == "MUFU" && block[new_order[k + 1]].opcode == "MUFU")
+        .count();
+    if mufu_adj_after > mufu_adj_before + 1 {
+        return (false, false);
+    }
+
+    // CR16-A3: LDL spill-burst load-hoist protection (`ldl_cnt >= 8 && !has_prmt`).
+    let ldl_cnt = block.iter().filter(|x| x.opcode == "LDL").count();
+    let has_prmt = block.iter().any(|x| x.opcode == "PRMT");
+    if ldl_cnt >= 8 && !has_prmt {
+        let ldl_pos_before: usize = block
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.opcode == "LDL")
+            .map(|(p, _)| p)
+            .sum();
+        let ldl_pos_after: usize = new_order
+            .iter()
+            .enumerate()
+            .filter(|(_, &old)| block[old].opcode == "LDL")
+            .map(|(p, _)| p)
+            .sum();
+        if ldl_pos_after > ldl_pos_before {
+            return (false, false);
+        }
+    }
+
+    // CR16-A4: 0.5-IPC FP2 stream & `.reuse` protection — skip blocks containing
+    // FADD2/FMUL2/FFMA2 unless an existing d=1 anti-pairing collision is strictly reduced.
+    let has_fp2 = block
+        .iter()
+        .any(|x| matches!(x.opcode.as_str(), "FADD2" | "FMUL2" | "FFMA2"));
+    if has_fp2 && anti_after >= anti_before {
+        return (false, false);
+    }
+
+    (true, anti_after < anti_before)
 }
 
 /// Opt-in SM120 Tier-2 intra-block list scheduling pass for `cubit asm`
@@ -3975,7 +4272,7 @@ pub fn reorder_unfrozen_blocks(
 
         let dag = build_tier2_block_dag(block, b_xfers, dep_table, hints);
         let orig_order: Vec<usize> = (0..m).collect();
-        let (orig_span, orig_t) = simulate_tier2_times(&orig_order, block, &dag, dep_table);
+        let (orig_span, orig_t) = simulate_tier2_times(&orig_order, block, &dag, dep_table, hints);
         let (orig_pr, orig_pur) = block_pressure(&orig_order, b_xfers, lo_r, lo_ur);
 
         summary.span_before += orig_span;
@@ -3992,7 +4289,7 @@ pub fn reorder_unfrozen_blocks(
         };
         let new_order = schedule_tier2_block(block, b_xfers, &dag, dep_table, hints, &cap);
         verify_tier2_perm(&dag, &new_order)?;
-        let (new_span, new_t) = simulate_tier2_times(&new_order, block, &dag, dep_table);
+        let (new_span, new_t) = simulate_tier2_times(&new_order, block, &dag, dep_table, hints);
         let (new_pr, new_pur) = block_pressure(&new_order, b_xfers, lo_r, lo_ur);
 
         let orig_pads = count_tier2_pad_hazards(&orig_order, block, &dag);
@@ -4010,8 +4307,68 @@ pub fn reorder_unfrozen_blocks(
             _ => true,
         };
 
-        // Strict improvement, zero new pad hazards, load-hoisting invariant, and 0-spill pressure ceiling required.
-        if new_span < orig_span
+        // Strict improvement (or strictly reduced sm_103a d=1 anti-pairing collision at non-worse span),
+        // zero new pad hazards, load-hoisting invariant, sm_103a CR16-A1..A4 guards, and 0-spill ceiling.
+        // On sm_103a, also price cross-boundary fixed-latency edges into `insns[e]` (e.g. `ULEA -> SYNCS`
+        // L=9 on live-out `UR30` at block exit) so intra-block reordering never demotes a live-out
+        // producer into a net-worse stall at the block boundary.
+        let mut exit_edges: Vec<(usize, u64)> = Vec::new();
+        if dep_table.arch == "sm_103a" && e < insns.len() {
+            let ex = &xfers[e];
+            let mut collect_dom = |get_defs: fn(&Tier2Xfer) -> &BTreeSet<u8>,
+                                   uses_e: &BTreeSet<u8>,
+                                   key_base: u16| {
+                if uses_e.is_empty() {
+                    return;
+                }
+                let mut last_defs: HashMap<u8, Vec<usize>> = HashMap::new();
+                for (i, bx) in b_xfers.iter().enumerate() {
+                    for &r in get_defs(bx) {
+                        if bx.guarded {
+                            last_defs.entry(r).or_default().push(i);
+                        } else {
+                            last_defs.insert(r, vec![i]);
+                        }
+                    }
+                }
+                for &r in uses_e {
+                    if let Some(ds) = last_defs.get(&r) {
+                        let dk = key_base + r as u16;
+                        for &d in ds {
+                            if !dag.is_var_prod[d] {
+                                let (l, _) = dep_table.latency_at(&block[d], &insns[e], dk, None);
+                                if l > 1 {
+                                    exit_edges.push((d, l as u64));
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            collect_dom(|x| &x.rdefs, &ex.ruses, 0);
+            collect_dom(|x| &x.udefs, &ex.uuses, crate::dep_stall::KEY_UNI);
+            collect_dom(|x| &x.pdefs, &ex.puses, crate::dep_stall::KEY_PRED);
+            collect_dom(|x| &x.updefs, &ex.upuses, crate::dep_stall::KEY_UPRED);
+        }
+        let exit_span = |span: u64, times: &[u64]| -> u64 {
+            let mut out = span;
+            for &(d, lat) in &exit_edges {
+                out = out.max(times[d] + lat);
+            }
+            out
+        };
+        let orig_exit_span = exit_span(orig_span, &orig_t);
+        let new_exit_span = exit_span(new_span, &new_t);
+
+        let (sm103_ok, anti_improved) = if dep_table.arch == "sm_103a" {
+            sm103a_tier2_guards_ok(insns, s, e, block, &new_order, hints)
+        } else {
+            (true, false)
+        };
+        let span_ok = (new_span < orig_span && new_exit_span <= orig_exit_span)
+            || (anti_improved && new_span <= orig_span && new_exit_span <= orig_exit_span);
+        if span_ok
+            && sm103_ok
             && new_pr <= block_cap_r
             && new_pur <= block_cap_ur
             && new_pads <= orig_pads
@@ -4031,14 +4388,9 @@ pub fn reorder_unfrozen_blocks(
                     .map(|(k, &old)| {
                         let mut ins = block[old].clone();
                         ins.addr = orig_addrs[k];
-                        // Clear stale `.reuse` flags on instructions inside a reordered block.
-                        for o in &mut ins.operands {
-                            if let crate::ir::Operand::Reg { reuse, .. }
-                            | crate::ir::Operand::UReg { reuse, .. } = o
-                            {
-                                *reuse = false;
-                            }
-                        }
+                        // Clear stale `.reuse` flags (and covert `!rsd[122..=124]` reuse residue)
+                        // on instructions inside a reordered block.
+                        crate::sync_class::drop_reuse(&mut ins);
                         ins
                     })
                     .collect();
@@ -4265,7 +4617,7 @@ pub fn run_file_list2(
                 total_edges += dag.edges.len();
 
                 let orig_order: Vec<usize> = (0..m).collect();
-                let (orig_span, orig_t) = simulate_tier2_times(&orig_order, block, &dag, dep_table);
+                let (orig_span, orig_t) = simulate_tier2_times(&orig_order, block, &dag, dep_table, hints);
                 let (orig_pr, orig_pur) = block_pressure(&orig_order, b_xfers, lo_r, lo_ur);
 
                 let block_cap_r = (orig_pr + 4).min(win_peak_r.max(orig_pr));
@@ -4279,7 +4631,7 @@ pub fn run_file_list2(
                 let new_order =
                     schedule_tier2_block(block, b_xfers, &dag, dep_table, hints, &cap);
                 verify_tier2_perm(&dag, &new_order)?;
-                let (new_span, new_t) = simulate_tier2_times(&new_order, block, &dag, dep_table);
+                let (new_span, new_t) = simulate_tier2_times(&new_order, block, &dag, dep_table, hints);
                 let (new_pr, new_pur) = block_pressure(&new_order, b_xfers, lo_r, lo_ur);
 
                 let orig_pads = count_tier2_pad_hazards(&orig_order, block, &dag);
@@ -4295,8 +4647,15 @@ pub fn run_file_list2(
                     _ => true,
                 };
 
+                let (sm103_ok, anti_improved) = if dep_table.arch == "sm_103a" {
+                    sm103a_tier2_guards_ok(&k.instructions, s, e, block, &new_order, hints)
+                } else {
+                    (true, false)
+                };
+                let span_ok = new_span < orig_span || (anti_improved && new_span <= orig_span);
                 win_before += orig_span as f64;
-                if new_span < orig_span
+                if span_ok
+                    && sm103_ok
                     && new_pr <= block_cap_r
                     && new_pur <= block_cap_ur
                     && new_pads <= orig_pads

@@ -231,6 +231,92 @@ impl Walker<'_> {
         Some(hits)
     }
 
+    /// From scoreboarded producer `p` carrying NO write barrier (`W-`), register `reg`: any
+    /// reader reached on a path with no wait on a younger same-pipe in-order covering producer's
+    /// write barrier (`CUBIT_LOAD_COVER` / ptxas SMEM FIFO or `same_completion_class`).
+    fn readers_bare(&self, p: usize, reg: (bool, u16), mode: Correlate) -> Option<Hits> {
+        let nb = sp::NUM_BARRIERS as u8;
+        let insns = self.insns;
+        let older = &insns[p];
+        let start = match mode {
+            Correlate::All => self.flow.entry_facts_for(p),
+            Correlate::PredOnly => self.flow.entry_facts_for(p).pred_only(),
+            Correlate::None => Facts::default(),
+        };
+        let covers_in_order = |younger: &Instruction, f: Facts| -> bool {
+            if younger.ctrl.write_bar >= nb {
+                return false;
+            }
+            let must_run = match &younger.guard {
+                None => true,
+                Some(g) if !g.uniform && g.pred >= 7 => !g.negated,
+                Some(g) if !g.uniform => {
+                    f.get(g.pred) == Some(!g.negated) || younger.guard == older.guard
+                }
+                Some(_) => younger.guard == older.guard,
+            };
+            if !must_run {
+                return false;
+            }
+            (matches!(older.opcode.as_str(), "LDS" | "LDSM") && younger.opcode == "LDS")
+                || (older.opcode == "LDSM" && younger.opcode == "LDSM")
+                || sp::same_completion_class(older, younger)
+        };
+        let mut hits = Hits { found: BTreeMap::new(), ended: false };
+        let mut seen: HashSet<(usize, Facts, u8)> = HashSet::new();
+        let mut heap: BinaryHeap<Reverse<(u32, usize, Facts, u8)>> = BinaryHeap::new();
+        let d0 = older.ctrl.stall as u32;
+        for (j, f) in self.flow.succ_mode(p, start, mode) {
+            heap.push(Reverse((d0, j, f, 0u8)));
+        }
+        while let Some(Reverse((d, i, f, cover))) = heap.pop() {
+            if !seen.insert((i, f, cover)) {
+                continue;
+            }
+            if mode != Correlate::None && seen.len() > FACT_STATE_BUDGET {
+                return None;
+            }
+            let ins = &insns[i];
+            if cover != 0 && (waits(ins) & cover) != 0 {
+                continue;
+            }
+            let runs = executes(ins, f) && !crate::sync_class::never_executes(ins);
+            let reads_guard = ins.guard.as_ref().is_some_and(|g| {
+                g.pred < 7
+                    && reg
+                        == (
+                            g.uniform,
+                            if g.uniform {
+                                sp::UPRED_KEY + g.pred as u16
+                            } else {
+                                sp::PRED_KEY + g.pred as u16
+                            },
+                        )
+            });
+            if (runs || reads_guard) && sp::src_regs(ins).contains(&reg) {
+                let e = hits.found.entry((i, 0)).or_insert(d);
+                *e = (*e).min(d);
+            }
+            if runs && sp::dest_regs(ins).contains(&reg) {
+                continue;
+            }
+            let mut cover2 = cover;
+            if runs && covers_in_order(ins, f) {
+                cover2 |= 1 << ins.ctrl.write_bar;
+            }
+            if leaves_the_text(ins) {
+                hits.ended = true;
+            }
+            let d2 = d + ins.ctrl.stall as u32;
+            for (j, g) in self.flow.succ_mode(i, f, mode) {
+                if !seen.contains(&(j, g, cover2)) {
+                    heap.push(Reverse((d2, j, g, cover2)));
+                }
+            }
+        }
+        Some(hits)
+    }
+
     /// Check whether `wb` (still in flight when passing CTA barrier `(bar_i, bar_f)` from
     /// direct-wb `LDGSTS` `p`) leaves the text, is recycled by a non-`LDGSTS` instruction, or
     /// loops back to `p` without ever being waited by this warp. Returns `Some(false)` when every
@@ -424,6 +510,8 @@ fn late_operands(ins: &Instruction, table: Option<&IsaTable>) -> (Vec<u8>, bool)
             }
         }
         (v, matches!(op, "LDS" | "LDSM" | "LDL"))
+    } else if !sp::bar_sync_gpr_operands(ins).is_empty() {
+        (sp::bar_sync_gpr_operands(ins), true)
     } else {
         (Vec::new(), false)
     }
@@ -447,48 +535,71 @@ pub fn walk(insns: &[Instruction], table: Option<&IsaTable>, rb_probe: bool) -> 
         if crate::sync_class::never_executes(ins) {
             continue;
         }
-        // a result in flight: a scoreboarded producer that carries a write barrier
+        // a result in flight: a scoreboarded producer that carries a write barrier — OR a
+        // scoreboarded producer left with `W-` (`write_bar >= nb`) whose result is read on a path
+        // without a covering younger same-pipe barrier wait (`sb_flow.rs:454` closure).
         let wb = ins.ctrl.write_bar;
-        if wb < nb && sp::insn_needs_write_bar(ins, table, true) && !sp::is_warp_mma(ins.opcode.as_str()) {
+        let needs_wb =
+            sp::insn_needs_write_bar(ins, table, true) && !sp::is_warp_mma(ins.opcode.as_str());
+        if needs_wb {
             // (an atomic: the scheduler's own convention — the certified sets take the data
             // register of a form that returns nothing for its destination, `store_paths::unwaited_rewrites`)
             let mut regs = if matches!(ins.opcode.as_str(), "ATOM" | "ATOMG" | "ATOMS") { sp::dest_regs_plain(ins) } else { sp::dest_regs(ins) };
             regs.retain(|r| !zero(r));
             regs.sort_unstable();
             regs.dedup();
-            for reg in regs {
-                let hits = match w
-                    .readers(i, reg, wb, Correlate::All)
-                    .or_else(|| w.readers(i, reg, wb, Correlate::PredOnly))
-                {
-                    Some(h) => h,
-                    None => {
-                        rep.uncorrelated += 1;
-                        w.readers(i, reg, wb, Correlate::None).expect("the walk without correlation has one state per word")
+            if wb < nb {
+                for reg in regs {
+                    let hits = match w
+                        .readers(i, reg, wb, Correlate::All)
+                        .or_else(|| w.readers(i, reg, wb, Correlate::PredOnly))
+                    {
+                        Some(h) => h,
+                        None => {
+                            rep.uncorrelated += 1;
+                            w.readers(i, reg, wb, Correlate::None).expect("the walk without correlation has one state per word")
+                        }
+                    };
+                    rep.ends += hits.ended as usize;
+                    for ((at, kind), d) in hits.found {
+                        rep.findings.push(FlowFinding { kind: kind_name(kind), at, other: i, reg, barrier: Some(wb), distance: d });
                     }
-                };
-                rep.ends += hits.ended as usize;
-                for ((at, kind), d) in hits.found {
-                    rep.findings.push(FlowFinding { kind: kind_name(kind), at, other: i, reg, barrier: Some(wb), distance: d });
                 }
-            }
-            // direct-write-barrier `LDGSTS`: writes shared memory (no GPR destination); must be
-            // waited before any CTA barrier (`BAR.SYNC` / `BAR.SYNC.DEFER_BLOCKING`) unless waited
-            // by this warp on every forward path past the barrier.
-            if ins.opcode == "LDGSTS" {
-                let hits = match w
-                    .ldgsts_barriers(i, wb, Correlate::All)
-                    .or_else(|| w.ldgsts_barriers(i, wb, Correlate::PredOnly))
-                {
-                    Some(h) => h,
-                    None => {
-                        rep.uncorrelated += 1;
-                        w.ldgsts_barriers(i, wb, Correlate::None).expect("the walk without correlation has one state per word")
+                // direct-write-barrier `LDGSTS`: writes shared memory (no GPR destination); must be
+                // waited before any CTA barrier (`BAR.SYNC` / `BAR.SYNC.DEFER_BLOCKING`) unless waited
+                // by this warp on every forward path past the barrier.
+                if ins.opcode == "LDGSTS" {
+                    let hits = match w
+                        .ldgsts_barriers(i, wb, Correlate::All)
+                        .or_else(|| w.ldgsts_barriers(i, wb, Correlate::PredOnly))
+                    {
+                        Some(h) => h,
+                        None => {
+                            rep.uncorrelated += 1;
+                            w.ldgsts_barriers(i, wb, Correlate::None).expect("the walk without correlation has one state per word")
+                        }
+                    };
+                    rep.ends += hits.ended as usize;
+                    for ((at, kind), d) in hits.found {
+                        rep.findings.push(FlowFinding { kind: kind_name(kind), at, other: i, reg: SMEM_REG_KEY, barrier: Some(wb), distance: d });
                     }
-                };
-                rep.ends += hits.ended as usize;
-                for ((at, kind), d) in hits.found {
-                    rep.findings.push(FlowFinding { kind: kind_name(kind), at, other: i, reg: SMEM_REG_KEY, barrier: Some(wb), distance: d });
+                }
+            } else {
+                for reg in regs {
+                    let hits = match w
+                        .readers_bare(i, reg, Correlate::All)
+                        .or_else(|| w.readers_bare(i, reg, Correlate::PredOnly))
+                    {
+                        Some(h) => h,
+                        None => {
+                            rep.uncorrelated += 1;
+                            w.readers_bare(i, reg, Correlate::None).expect("the walk without correlation has one state per word")
+                        }
+                    };
+                    rep.ends += hits.ended as usize;
+                    for ((at, kind), d) in hits.found {
+                        rep.findings.push(FlowFinding { kind: kind_name(kind), at, other: i, reg, barrier: None, distance: d });
+                    }
                 }
             }
         }
@@ -620,14 +731,22 @@ pub fn describe_apart(rep: &FlowReport) -> Vec<String> {
 pub fn describe(insns: &[Instruction], f: &FlowFinding) -> String {
     let (at, other) = (&insns[f.at].opcode_full, &insns[f.other].opcode_full);
     match f.kind {
-        "raw" => format!(
-            "  FLOW RAW: insn[{}] {at} reads {} <- var-producer insn[{}] {other} {} issue cycles earlier on a path with no wait on barrier {}",
-            f.at,
-            reg_name(f.reg),
-            f.other,
-            f.distance,
-            f.barrier.unwrap_or(7)
-        ),
+        "raw" => match f.barrier {
+            Some(b) => format!(
+                "  FLOW RAW: insn[{}] {at} reads {} <- var-producer insn[{}] {other} {} issue cycles earlier on a path with no wait on barrier {b}",
+                f.at,
+                reg_name(f.reg),
+                f.other,
+                f.distance,
+            ),
+            None => format!(
+                "  FLOW RAW: insn[{}] {at} reads {} <- var-producer insn[{}] {other} {} issue cycles earlier with no write barrier (W-)",
+                f.at,
+                reg_name(f.reg),
+                f.other,
+                f.distance,
+            ),
+        },
         "recycle-stale" => format!(
             "  FLOW RECYCLE-STALE: insn[{}] {at} reads {} <- var-producer insn[{}] {other} {} issue cycles earlier on a path where barrier {} was set again before it was waited",
             f.at,

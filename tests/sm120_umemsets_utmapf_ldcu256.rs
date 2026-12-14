@@ -112,24 +112,44 @@ fn utmapf_all_dims_gather4_desc_roundtrip_and_fail_closed_all_four_arches() {
 fn ldcu256_sm120_sm121a_roundtrip_and_sm10x_fail_closed() {
     let base = CTRL | 0xdac | (7 << 12) | (2 << 16) | (4 << 24) | (6 << 32) | (8 << 72) | (1 << 91);
 
-    for arch in ["sm120", "sm121a"] {
-        let (t, idx) = load(arch);
-        // Plain, bank + positive offset, negative offset + high imm nibble, URZ dest/base, guarded
-        roundtrip(&t, &idx, base, "LDCU.256 UR8, UR2, c[0x0][UR4], 0x6", arch);
-        let w_bank_off = base | (0x10u128 << 37) | (3u128 << 54) | (0xfu128 << 80);
-        roundtrip(&t, &idx, w_bank_off, "LDCU.256 UR8, UR2, c[0x3][UR4+0x10], 0xf6", arch);
-        let w_neg = (base & !(0xfu128 << 32)) | (5 << 32) | (0x1ffe0u128 << 37) | (0xfu128 << 80);
-        roundtrip(&t, &idx, w_neg, "LDCU.256 UR8, UR2, c[0x0][UR4+-0x20], 0xf5", arch);
-        let w_urz_base = (base & !(0xffu128 << 24)) | (0xffu128 << 24);
-        roundtrip(&t, &idx, w_urz_base, "LDCU.256 UR8, UR2, c[0x0][URZ], 0x6", arch);
-        let w_urz_off = w_urz_base | (0x10u128 << 37);
-        roundtrip(&t, &idx, w_urz_off, "LDCU.256 UR8, UR2, c[0x0][0x10], 0x6", arch);
-        let w_guard = (base & !(0xfu128 << 12)) | (11u128 << 12);
-        roundtrip(&t, &idx, w_guard, "@!UP3 LDCU.256 UR8, UR2, c[0x0][UR4], 0x6", arch);
+    let cases = [
+        (base, "LDCU.256 UR8, UR2, c[0x0][UR4], 0x6"),
+        (base | (0x10u128 << 37) | (3u128 << 54) | (0xfu128 << 80), "LDCU.256 UR8, UR2, c[0x3][UR4+0x10], 0xf6"),
+        ((base & !(0xfu128 << 32)) | (5 << 32) | (0x1ffe0u128 << 37) | (0xfu128 << 80), "LDCU.256 UR8, UR2, c[0x0][UR4+-0x20], 0xf5"),
+        ((base & !(0xffu128 << 24)) | (0xffu128 << 24), "LDCU.256 UR8, UR2, c[0x0][URZ], 0x6"),
+        (((base & !(0xffu128 << 24)) | (0xffu128 << 24)) | (0x10u128 << 37), "LDCU.256 UR8, UR2, c[0x0][0x10], 0x6"),
+        ((base & !(0xfu128 << 12)) | (11u128 << 12), "@!UP3 LDCU.256 UR8, UR2, c[0x0][UR4], 0x6"),
+    ];
 
-        // Fail closed on b91=0 and text-inert bits [36, 59..71, 84..90, 92..95]
+    // SM120 (A111): decode & lossless print stay 100% intact for RE, while encode fails closed
+    // because GB202GL traps CUDA_ERROR_ILLEGAL_INSTRUCTION (715) / Xid 13 on LDCU.256.
+    {
+        let (t, idx) = load("sm120");
+        for (word, want) in cases {
+            let d = idx.decode(word, 0, &t)
+                .unwrap_or_else(|e| panic!("sm120 0x{word:032x} ({want}): decode failed: {e}"));
+            assert_eq!(cubit::printer::to_sass_lossless(&d), want, "sm120 0x{word:032x}: render drift");
+            let ctrl = cubit::scheduling::format_control_code(
+                &cubit::scheduling::decode_sched_upper32((word >> 96) as u32),
+            );
+            let parsed = cubit::parse_cuasm_line(&format!("[{ctrl}] {want} ;"), 0).unwrap();
+            let err = encode_instruction(&parsed, &t)
+                .expect_err("sm120 LDCU.256 encode must fail closed (GB202GL trap 715 / Xid 13)");
+            assert!(err.to_string().contains("715") && err.to_string().contains("Xid 13"), "{err}");
+        }
         for bit in [36u32, 59, 64, 71, 84, 90, 91, 92] {
-            assert!(idx.decode(base ^ (1u128 << bit), 0, &t).is_err(), "{arch} LDCU.256 bit {bit}");
+            assert!(idx.decode(base ^ (1u128 << bit), 0, &t).is_err(), "sm120 LDCU.256 bit {bit}");
+        }
+    }
+
+    // SM121a: full decode + encode roundtrip stays intact.
+    {
+        let (t, idx) = load("sm121a");
+        for (word, want) in cases {
+            roundtrip(&t, &idx, word, want, "sm121a");
+        }
+        for bit in [36u32, 59, 64, 71, 84, 90, 91, 92] {
+            assert!(idx.decode(base ^ (1u128 << bit), 0, &t).is_err(), "sm121a LDCU.256 bit {bit}");
         }
     }
 

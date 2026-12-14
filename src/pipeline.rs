@@ -371,6 +371,7 @@ pub fn disassemble_section_frozen_lines(
     struct Dec {
         addr: u32,
         text: String,
+        lossless: String,
         sched: u64,
         unknown: bool,
         code: u128,
@@ -387,15 +388,23 @@ pub fn disassemble_section_frozen_lines(
         let lo = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
         let hi = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
         let code = ((hi as u128) << 64) | lo as u128;
-        let (text, unknown) = match index.decode(code, addr, table) {
-            Ok(d) => (format!("{d}"), false),
-            Err(_) => (format!("/* ? 0x{code:032x} */"), true),
+        let (text, lossless, unknown) = match index.decode(code, addr, table) {
+            Ok(d) => {
+                let ll = crate::printer::to_sass_lossless(&d);
+                (format!("{d}"), ll, false)
+            }
+            Err(_) => {
+                let raw = format!("/* ? 0x{code:032x} */");
+                (raw.clone(), raw, true)
+            }
         };
         let sched = (hi >> 41) & 0x1FFFF;
         let text = text.trim_end_matches(" ;").trim_end_matches(';').to_string();
+        let lossless = lossless.trim_end_matches(" ;").trim_end_matches(';').to_string();
         decoded.push(Dec {
             addr,
             text,
+            lossless,
             sched,
             unknown,
             code,
@@ -523,14 +532,34 @@ pub fn disassemble_section_frozen_lines(
                 lines.push(format!("{label}[{cc_str}] {} {ann} ;", d.text));
             }
             Err(_) => {
-                if warn_stderr {
-                    eprintln!(
-                        "  WARN [{kernel_name}] 0x{:04x}: decode->encode failed, \
-                               emitting __raw__: {:?}",
-                        d.addr, d.text
-                    );
+                // Retry with lossless spelling (e.g. `MUFU.RSQ R4, 0xffc00000F` for `0x908 -QNAN`,
+                // KNOWN_ISSUES A8) before falling back to `__raw__`.
+                let reenc_ll = if d.lossless != d.text {
+                    crate::parse_sass(&d.lossless, d.addr)
+                        .and_then(|insn| crate::encoder::encode_instruction(&insn, table))
+                        .ok()
+                } else {
+                    None
+                };
+                match reenc_ll {
+                    Some(rc) if (rc & !SCHED_MASK) == (d.code & !SCHED_MASK) => {
+                        lines.push(format!("{label}[{cc_str}] {} ;", d.lossless));
+                    }
+                    Some(rc) => {
+                        let ann = rsd_annotation(d.code, rc).unwrap_or_default();
+                        lines.push(format!("{label}[{cc_str}] {} {ann} ;", d.lossless));
+                    }
+                    None => {
+                        if warn_stderr {
+                            eprintln!(
+                                "  WARN [{kernel_name}] 0x{:04x}: decode->encode failed, \
+                                       emitting __raw__: {:?}",
+                                d.addr, d.text
+                            );
+                        }
+                        lines.push(format!("{label}__raw__0x{:032x} ;", d.code));
+                    }
                 }
-                lines.push(format!("{label}__raw__0x{:032x} ;", d.code));
             }
         }
     }
@@ -636,7 +665,7 @@ struct ScheduledKernel {
     fully_frozen: bool,
     sync_classes: bool,
     dep_table: Option<DepLatTable>,
-    flag_rule: Option<crate::flag_rule::StripKinds>,
+    flag_rule: Option<crate::flag_rule::Request>,
     dump_stall: Option<(Vec<crate::stall_lower::Before>, Vec<crate::stall_lower::Before>)>,
 }
 
@@ -666,7 +695,11 @@ fn schedule_directive_kernel_pre(
             None if table.target_sm() == 103 => DepLatTable::from_json(crate::dep_stall::SM103A_TABLE)?,
             None => DepLatTable::from_json(crate::dep_stall::SM120_TABLE)?,
         };
-        let hints = crate::sched::Tier2CostHints::sm120();
+        let hints = if table.target_sm() == 103 {
+            crate::sched::Tier2CostHints::sm103a()
+        } else {
+            crate::sched::Tier2CostHints::sm120()
+        };
         let pinned_addrs = ref_bytes
             .map(|bytes| positional_eiattr_offsets(bytes, &def.name))
             .unwrap_or_default();
@@ -778,8 +811,33 @@ fn schedule_directive_kernel_pre(
     if let Err(e) = crate::sb_dealias::preset_request() {
         bail!(e);
     }
+    if let Err(e) = crate::sb_dealias::dram_wave_coalesce_request() {
+        bail!(e);
+    }
+    if let Err(e) = crate::sb_dealias::ldg_samebase_rb_request() {
+        bail!(e);
+    }
+    if let Err(e) = crate::sb_dealias::shfl_sts_rb_elide_request() {
+        bail!(e);
+    }
+    if let Err(e) = crate::sb_dealias::lds_debatch_request() {
+        bail!(e);
+    }
+    if let Err(e) = scheduling_pass::settle_shfl_mufu_request() {
+        bail!(e);
+    }
+    let shfl_ffma_y0 = match scheduling_pass::sm120_shfl_ffma_y0_request() {
+        Err(e) => bail!(e),
+        Ok(v) => v,
+    };
+    if shfl_ffma_y0.is_some() && table.target_sm() != 120 {
+        bail!(
+            "CUBIT_SM120_SHFL_FFMA_Y0 is strictly SM120-only (target_sm={}): never apply on sm_103a where FFMA2 auto-yields and Y=0 breaks .reuse (+41.2% RF-port cycles)",
+            table.target_sm()
+        );
+    }
 
-    let flag_rule = match crate::flag_rule::request() {
+    let flag_rule = match crate::flag_rule::request_opts() {
         Err(e) => bail!(e),
         Ok(v) => v,
     };
@@ -797,6 +855,11 @@ fn schedule_directive_kernel_pre(
         if env_var("CUBIT_TENSOR_YIELD").is_some_and(|v| !v.is_empty() && v != "0") {
             bail!(
                 "CUBIT_FLAG_RULE cannot be combined with CUBIT_TENSOR_YIELD: the flag rule writes the flag of every word and would overwrite CUBIT_TENSOR_YIELD"
+            );
+        }
+        if shfl_ffma_y0.is_some() {
+            bail!(
+                "CUBIT_FLAG_RULE cannot be combined with CUBIT_SM120_SHFL_FFMA_Y0: the flag rule writes the flag of every word and would overwrite CUBIT_SM120_SHFL_FFMA_Y0"
             );
         }
     }
@@ -1381,7 +1444,9 @@ fn schedule_directive_kernel_pre(
                 .and_then(|cubin| crate::wait_drained::constants_of(&cubin, &def.name));
             crate::wait_drained::put_constants(constants);
         }
-        scheduling_pass::reallocate_barriers(&mut insns_with_ctrl, Some(table));
+        scheduling_pass::with_kernel_regcount(def.resources.regcount, || {
+            scheduling_pass::reallocate_barriers(&mut insns_with_ctrl, Some(table));
+        });
         if let Some((mode, r)) = scheduling_pass::take_kind_report() {
             if verbose {
                 let names = |v: &[(bool, usize)]| -> String {
@@ -1436,8 +1501,12 @@ fn schedule_directive_kernel_pre(
             }
         }
         if scheduling_pass::mem_stall_from_table() {
-            let (lowered, kept, alone) =
-                scheduling_pass::settle_recycle_drains(&mut insns_with_ctrl);
+            let settle_sm = table.target_sm() == 120
+                && scheduling_pass::settle_shfl_mufu_request().unwrap_or(false);
+            let (lowered, kept, alone) = scheduling_pass::settle_recycle_drains_with_opts(
+                &mut insns_with_ctrl,
+                settle_sm,
+            );
             if verbose && lowered + kept + alone > 0 {
                 println!(
                     "  {}: recycle drain: {} word(s) keep the retirement stall (producers in flight on the barrier that are not a measured set), {} take the table's value, {} left as a later pass set them",
@@ -1653,11 +1722,35 @@ fn schedule_directive_kernel_post(
                 );
             }
         }
+    } else if env_var("CUBIT_YIELD_HOLD").is_none()
+        && sk.flag_rule.is_none()
+        && scheduling_pass::sm120_preset_active(Some(table))
+        && !sk.fully_frozen
+    {
+        // CR15-R1: under `CUBIT_SM120_PRESET=1`, warp-specialized persistent GEMMs
+        // (`max_regs >= 148`, carrying both tensor loops and non-tensor natural loops)
+        // automatically apply disjoint `2n:nodiv` on non-tensor loops alongside `auto->holds`.
+        let max_regs = crate::tensor_yield::max_gpr_count(&sk.insns);
+        let has_tloop = scheduling_pass::tensor_loop_words(&sk.insns)
+            .iter()
+            .any(|&x| x);
+        if max_regs >= 148 && has_tloop {
+            let cleared =
+                scheduling_pass::apply_yield_hold_opts(&mut sk.insns, 2, true, true, false);
+            if verbose && cleared > 0 {
+                println!(
+                    "  {}: yield hold (preset 2n:nodiv): {} word(s) give up the yield flag (stall 1 ..= 2, in the nests alone, skipping BRA.DIV loops)",
+                    def.name, cleared
+                );
+            }
+        }
     }
 
+    // CR15-R1: `yield_hold_nests()` (`<n>n` / `<n>n:nodiv`) touches only non-tensor loops while
+    // `tensor_yield` touches only tensor loops — 100 % disjoint, so `preset_auto_ty` composes.
     let preset_auto_ty = env_var("CUBIT_TENSOR_YIELD").is_none()
         && sk.flag_rule.is_none()
-        && scheduling_pass::yield_hold().is_none()
+        && (scheduling_pass::yield_hold().is_none() || scheduling_pass::yield_hold_nests())
         && scheduling_pass::sm120_preset_active(Some(table));
     let eff_ty_mode = match crate::tensor_yield::mode().map_err(anyhow::Error::msg)? {
         Some(m) => Some(m),
@@ -1710,6 +1803,21 @@ fn schedule_directive_kernel_post(
         }
     }
 
+    if table.target_sm() == 120 && !sk.fully_frozen {
+        if let Some(y0_mode) =
+            scheduling_pass::sm120_shfl_ffma_y0_request().map_err(anyhow::Error::msg)?
+        {
+            let (flipped, rdrop) =
+                scheduling_pass::apply_sm120_shfl_ffma_y0(&mut sk.insns, y0_mode);
+            if verbose && flipped > 0 {
+                println!(
+                    "  {}: sm120 shfl||ffma yield=0 ({:?}): {} FFMA(s) cleared hi[45] (1->0), {} .reuse dropped",
+                    def.name, y0_mode, flipped, rdrop
+                );
+            }
+        }
+    }
+
     if table.target_sm() == 120 {
         scheduling_pass::legalize_generated_sm120_controls(&mut sk.insns);
     } else {
@@ -1731,31 +1839,42 @@ fn schedule_directive_kernel_post(
         }
     }
 
-    if let Some(kinds) = sk.flag_rule {
+    if let Some(fr) = sk.flag_rule {
         if !sk.fully_frozen {
-            let labels =
-                crate::flag_rule::label_set(&def.labels, &sk.insns, def.instructions.len());
-            let rep = crate::flag_rule::apply(&mut sk.insns, &labels, kinds);
-            if table.target_sm() != 120 {
-                for insn in sk.insns.iter_mut().filter(|x| !x.hand_sched) {
-                    scheduling_pass::opex1_lop3_legalize(&insn.opcode, &mut insn.ctrl);
+            let eff_regs = def
+                .resources
+                .regcount
+                .map(|n| n as usize)
+                .unwrap_or_else(|| crate::tensor_yield::max_gpr_count(&sk.insns));
+            if eff_regs >= fr.min_regcount {
+                let labels =
+                    crate::flag_rule::label_set(&def.labels, &sk.insns, def.instructions.len());
+                let opts = crate::flag_rule::Options::new(fr.kinds)
+                    .with_preserve_reuse(fr.preserve_reuse)
+                    .with_iadd64_lookahead(fr.iadd64_lookahead)
+                    .with_hold_min_stall(fr.hold_min_stall);
+                let rep = crate::flag_rule::apply_with_options(&mut sk.insns, &labels, opts);
+                if table.target_sm() != 120 {
+                    for insn in sk.insns.iter_mut().filter(|x| !x.hand_sched) {
+                        scheduling_pass::opex1_lop3_legalize(&insn.opcode, &mut insn.ctrl);
+                    }
                 }
-            }
-            if verbose {
-                println!(
-                    "  {}: flag rule ({}): {} flag(s) changed (off {} | on {}), {} reuse flag(s) dropped; flagless {} (c1 {} | c2 {} | c2n {} | c3 {})",
-                    def.name,
-                    kinds,
-                    rep.changed(),
-                    rep.cleared,
-                    rep.set,
-                    rep.reuse_dropped,
-                    rep.flagless(),
-                    rep.c1,
-                    rep.c2,
-                    rep.c2n,
-                    rep.c3
-                );
+                if verbose {
+                    println!(
+                        "  {}: flag rule ({}): {} flag(s) changed (off {} | on {}), {} reuse flag(s) dropped; flagless {} (c1 {} | c2 {} | c2n {} | c3 {})",
+                        def.name,
+                        fr,
+                        rep.changed(),
+                        rep.cleared,
+                        rep.set,
+                        rep.reuse_dropped,
+                        rep.flagless(),
+                        rep.c1,
+                        rep.c2,
+                        rep.c2n,
+                        rep.c3
+                    );
+                }
             }
         }
     }
@@ -1767,6 +1886,14 @@ fn schedule_directive_kernel_post(
                 "  {}: sm_103a carry/guard yield guard: cleared Y on {} fixed-latency hold(s) (stall >= 3), {} reuse flag(s) dropped",
                 def.name, cy.cleared, cy.reuse_dropped
             );
+        }
+    }
+
+    if sk.sync_classes && !sk.fully_frozen {
+        for ins in sk.insns.iter_mut().filter(|x| !x.hand_sched) {
+            if !(1..=2).contains(&ins.ctrl.stall) || !ins.ctrl.yield_flag {
+                crate::sync_class::drop_reuse(ins);
+            }
         }
     }
 

@@ -142,6 +142,18 @@ pub struct Options {
     pub nop_after_15: bool,
     pub barrier_keeps_flag: bool,
     pub clause_one: bool,
+    /// When `true` (`CUBIT_FLAG_RULE=auto` / `:keep_reuse`, `CR15-R4`), Clause (3)
+    /// (`PlainTwoAtTen`) preserves `Y=1` and `.reuse` on `S02` instructions carrying an
+    /// active `.reuse` operand mark.
+    pub preserve_reuse: bool,
+    /// When `true` (`CUBIT_FLAG_RULE=auto` / `:keep_reuse`, `CR16-R1`), when Clause (3)
+    /// (`PlainTwoAtTen`) would fire on `insns[i]` and `insns[i + 1]` is an unlabeled
+    /// non-barrier-arming `IADD.64` at `S02`, defer Clause (3) by 1 instruction so
+    /// `insns[i + 1]` takes the single `Y=0` reset (never forcing unrelated `IADD.64`s).
+    pub iadd64_lookahead: bool,
+    /// Minimum stall count for Clause (2) (`PlainHold`, `CR17-R6`): default `3`, opt-in `4`
+    /// via `:hold4` (e.g. `auto:hold4`, `1:keep_reuse:hold4`).
+    pub hold_min_stall: u8,
 }
 
 impl Options {
@@ -156,7 +168,58 @@ impl Options {
             nop_after_15: true,
             barrier_keeps_flag: true,
             clause_one: true,
+            preserve_reuse: false,
+            iadd64_lookahead: false,
+            hold_min_stall: 3,
         }
+    }
+
+    /// Return a copy with `preserve_reuse` set to `v`.
+    pub const fn with_preserve_reuse(mut self, v: bool) -> Self {
+        self.preserve_reuse = v;
+        self
+    }
+
+    /// Return a copy with `iadd64_lookahead` set to `v`.
+    pub const fn with_iadd64_lookahead(mut self, v: bool) -> Self {
+        self.iadd64_lookahead = v;
+        self
+    }
+
+    /// Return a copy with `hold_min_stall` set to `v` (default `3`, opt-in `4` via `:hold4`).
+    pub const fn with_hold_min_stall(mut self, v: u8) -> Self {
+        self.hold_min_stall = v;
+        self
+    }
+}
+
+/// Parsed `CUBIT_FLAG_RULE` request including optional `CR15-R4`/`CR16-R1`/`CR17-R6` occupancy gate,
+/// `.reuse` preservation, 1-instruction `IADD.64` lookahead for Clause (3), and `:hold4` threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    pub kinds: StripKinds,
+    pub preserve_reuse: bool,
+    pub iadd64_lookahead: bool,
+    /// Minimum effective register count required before applying the rule (`0` = always apply;
+    /// `64` under `CUBIT_FLAG_RULE=auto`, protecting high-occupancy `regcount <= 63` kernels).
+    pub min_regcount: usize,
+    /// Minimum stall count for Clause (2) (`PlainHold`, default `3`; `:hold4` sets `4`).
+    pub hold_min_stall: u8,
+}
+
+impl fmt::Display for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.min_regcount >= 64 && self.preserve_reuse && self.kinds == StripKinds::ALL {
+            f.write_str("auto")?;
+        } else if self.preserve_reuse {
+            write!(f, "{}:keep_reuse", self.kinds)?;
+        } else {
+            write!(f, "{}", self.kinds)?;
+        }
+        if self.hold_min_stall >= 4 {
+            write!(f, ":hold{}", self.hold_min_stall)?;
+        }
+        Ok(())
     }
 }
 
@@ -257,6 +320,79 @@ pub fn request() -> Result<Option<StripKinds>, String> {
     }
 }
 
+/// Parse a `CUBIT_FLAG_RULE` value including `auto` (`regcount >= 64` + Clause (3) `.reuse`
+/// preservation, `CR15-R4`), `<kinds>:keep_reuse` (explicit Clause (3) `.reuse` preservation),
+/// and `:hold4` (`PlainHold` threshold `st >= 4`, `CR17-R6`), delegating classic values
+/// (`1`, `none`, `alu,mma,nop`) verbatim to [`parse_value`].
+pub fn parse_request(raw: &str) -> Result<Option<Request>, String> {
+    let v = raw.trim();
+    if v.is_empty() || v == "0" {
+        return Ok(None);
+    }
+    let mut parts = v.split(':');
+    let base = parts.next().unwrap_or("").trim();
+    let mut keep_reuse_suffix = false;
+    let mut hold_min_stall: u8 = 3;
+    for suf in parts {
+        match suf.trim() {
+            "keep_reuse" => {
+                if keep_reuse_suffix {
+                    return Err(format!("CUBIT_FLAG_RULE={raw:?}: duplicate `:keep_reuse` suffix"));
+                }
+                keep_reuse_suffix = true;
+            }
+            "hold4" => {
+                if hold_min_stall == 4 {
+                    return Err(format!("CUBIT_FLAG_RULE={raw:?}: duplicate `:hold4` suffix"));
+                }
+                hold_min_stall = 4;
+            }
+            other => {
+                return Err(format!(
+                    "CUBIT_FLAG_RULE={raw:?}: unknown modifier `:{other}` (expected `:keep_reuse` and/or `:hold4`)"
+                ));
+            }
+        }
+    }
+    if base == "auto" {
+        return Ok(Some(Request {
+            kinds: StripKinds::ALL,
+            preserve_reuse: true,
+            iadd64_lookahead: true,
+            min_regcount: 64,
+            hold_min_stall,
+        }));
+    }
+    let Some(kinds) = parse_value(base)? else {
+        return Err(format!(
+            "CUBIT_FLAG_RULE={raw:?}: empty or disabled base `{base}` before modifier suffix"
+        ));
+    };
+    Ok(Some(Request {
+        kinds,
+        preserve_reuse: keep_reuse_suffix,
+        iadd64_lookahead: keep_reuse_suffix,
+        min_regcount: 0,
+        hold_min_stall,
+    }))
+}
+
+/// Extended `CUBIT_FLAG_RULE` request as read from the environment (`auto`, `:keep_reuse`, or
+/// classic `1` / `none` / `<kinds>`).
+pub fn request_opts() -> Result<Option<Request>, String> {
+    match crate::sched_config::env_var("CUBIT_FLAG_RULE") {
+        None => Ok(None),
+        Some(v) => parse_request(&v),
+    }
+}
+
+/// True when any GPR or uniform-register operand of `insn` carries an active `.reuse` mark.
+pub fn has_reuse(insn: &Instruction) -> bool {
+    insn.operands
+        .iter()
+        .any(|op| matches!(op, Operand::Reg { reuse: true, .. } | Operand::UReg { reuse: true, .. }))
+}
+
 /// Classify an instruction's base opcode for the flag rule.
 ///
 /// Note: `CS2R`, `CS2UR`, `VOTEU`, and `DEPBAR` are `Alu` (plain when they arm no barrier); `BSSY`, `BSYNC`,
@@ -328,6 +464,35 @@ pub fn evaluate(insns: &[Instruction], labels: &HashSet<u32>, kinds: StripKinds)
     evaluate_with_options(insns, labels, Options::new(kinds))
 }
 
+/// True when `insn` is `IADD.64` (the 64-bit integer add targeted by `CR16-R1` 1-insn lookahead).
+fn is_iadd64(insn: &Instruction) -> bool {
+    insn.opcode == "IADD"
+        && (insn.modifiers.iter().any(|m| m == ".64" || m == "64")
+            || insn.opcode_full == "IADD.64"
+            || insn.opcode_full.starts_with("IADD.64."))
+}
+
+/// True when `CR16-R1` should defer `PlainTwoAtTen` from `insns[i]` by 1 instruction so
+/// `insns[i + 1]` (an unlabeled non-barrier-arming `IADD.64 S02`) takes the single `Y=0` reset.
+fn defer_to_next_iadd64(
+    insns: &[Instruction],
+    i: usize,
+    labels: &HashSet<u32>,
+    opts: Options,
+) -> bool {
+    if !opts.iadd64_lookahead || is_iadd64(&insns[i]) || i + 1 >= insns.len() {
+        return false;
+    }
+    let next = &insns[i + 1];
+    is_iadd64(next)
+        && !next.hand_sched
+        && next.ctrl.stall == 2
+        && opts.kinds.contains(kind(next))
+        && (!opts.barrier_keeps_flag || !arms_barrier(next))
+        && (!opts.reset_at_label || !labels.contains(&next.addr))
+        && (!opts.preserve_reuse || !has_reuse(next))
+}
+
 /// Evaluate the flag rule read-only on `insns` with explicit [`Options`].
 pub fn evaluate_with_options(
     insns: &[Instruction],
@@ -350,7 +515,10 @@ pub fn evaluate_with_options(
         let st = insn.ctrl.stall;
         let clause = if opts.clause_one && (st == 0 || st >= 12) {
             Clause::Range
-        } else if plain_eligible && st >= 3 {
+        } else if plain_eligible
+            && st >= opts.hold_min_stall
+            && (!opts.preserve_reuse || st >= 4 || !has_reuse(insn))
+        {
             Clause::PlainHold
         } else if opts.nop_after_15
             && opts.kinds.nop
@@ -361,15 +529,26 @@ pub fn evaluate_with_options(
             && !prev_yield
         {
             Clause::NopAfter15
-        } else if plain_eligible && st == 2 && c >= opts.cycle_threshold {
+        } else if plain_eligible
+            && st == 2
+            && c >= opts.cycle_threshold
+            && (!opts.preserve_reuse || !has_reuse(insn))
+            && !defer_to_next_iadd64(insns, i, labels, opts)
+        {
             Clause::PlainTwoAtTen
         } else {
             Clause::Keep
         };
+        let reuse_suppressed_c3 = clause == Clause::Keep
+            && plain_eligible
+            && st == 2
+            && c >= opts.cycle_threshold
+            && opts.preserve_reuse
+            && has_reuse(insn);
         let y = clause.yield_flag();
         out.push(Decision { yield_flag: y, clause, c_before });
         prev_yield = y;
-        if !y {
+        if !y || reuse_suppressed_c3 {
             c = 0;
         } else if !(opts.skip_never_executed && is_never_executed(insn)) {
             c = c.saturating_add(st as u32);
@@ -378,18 +557,10 @@ pub fn evaluate_with_options(
     out
 }
 
-/// Drop `.reuse` flags on every register operand of `insn`; returns `true` if at least one mark was dropped.
+/// Drop `.reuse` flags (and covert `!rsd[122..=124]` reuse residue bits) on `insn`;
+/// returns `true` if at least one mark or residue bit was dropped.
 fn drop_reuse(insn: &mut Instruction) -> bool {
-    let mut dropped = false;
-    for op in &mut insn.operands {
-        if let Operand::Reg { reuse, .. } | Operand::UReg { reuse, .. } = op {
-            if *reuse {
-                *reuse = false;
-                dropped = true;
-            }
-        }
-    }
-    dropped
+    crate::sync_class::drop_reuse(insn)
 }
 
 /// Apply the flag rule in place to every non-frozen (`!hand_sched`) instruction in `insns`.
@@ -397,41 +568,68 @@ fn drop_reuse(insn: &mut Instruction) -> bool {
 /// Only `ctrl.yield_flag` and `.reuse` operand marks on newly/remaining flagless non-frozen words are written.
 /// Stalls, wait masks, read barriers, write barriers, and `hand_sched` words are never modified.
 pub fn apply(insns: &mut [Instruction], labels: &HashSet<u32>, kinds: StripKinds) -> Report {
+    apply_with_options(insns, labels, Options::new(kinds))
+}
+
+/// Apply the flag rule in place with explicit [`Options`] (supporting `CR15-R4` `preserve_reuse`
+/// on Clause (3) while leaving classic [`apply`] 100 % identical).
+pub fn apply_with_options(
+    insns: &mut [Instruction],
+    labels: &HashSet<u32>,
+    opts: Options,
+) -> Report {
     let mut rep = Report::default();
     let mut c: u32 = 0;
     let mut prev_stall: u8 = 0;
     let mut prev_yield = true;
     let mut prev_is_branch = false;
-    for (i, insn) in insns.iter_mut().enumerate() {
-        if labels.contains(&insn.addr) {
+    for i in 0..insns.len() {
+        let defer = defer_to_next_iadd64(insns, i, labels, opts);
+        let insn = &mut insns[i];
+        if opts.reset_at_label && labels.contains(&insn.addr) {
             c = 0;
         }
-        if i > 0 && prev_is_branch {
+        if opts.reset_after_branch && i > 0 && prev_is_branch {
             c = 0;
         }
         let k = kind(insn);
         let st = insn.ctrl.stall;
-        let final_yield = if insn.hand_sched {
-            insn.ctrl.yield_flag
+        let (final_yield, reuse_suppressed_c3) = if insn.hand_sched {
+            (insn.ctrl.yield_flag, false)
         } else {
-            let plain_eligible = kinds.contains(k) && !arms_barrier(insn);
-            let clause = if st == 0 || st >= 12 {
+            let plain_eligible = opts.kinds.contains(k) && (!opts.barrier_keeps_flag || !arms_barrier(insn));
+            let clause = if opts.clause_one && (st == 0 || st >= 12) {
                 Clause::Range
-            } else if plain_eligible && st >= 3 {
+            } else if plain_eligible
+                && st >= opts.hold_min_stall
+                && (!opts.preserve_reuse || st >= 4 || !has_reuse(insn))
+            {
                 Clause::PlainHold
-            } else if kinds.nop
+            } else if opts.nop_after_15
+                && opts.kinds.nop
                 && k == Kind::Nop
-                && !arms_barrier(insn)
+                && (!opts.barrier_keeps_flag || !arms_barrier(insn))
                 && i > 0
                 && prev_stall == 15
                 && !prev_yield
             {
                 Clause::NopAfter15
-            } else if plain_eligible && st == 2 && c >= CLAUSE3_CYCLES {
+            } else if plain_eligible
+                && st == 2
+                && c >= opts.cycle_threshold
+                && (!opts.preserve_reuse || !has_reuse(insn))
+                && !defer
+            {
                 Clause::PlainTwoAtTen
             } else {
                 Clause::Keep
             };
+            let suppressed = clause == Clause::Keep
+                && plain_eligible
+                && st == 2
+                && c >= opts.cycle_threshold
+                && opts.preserve_reuse
+                && has_reuse(insn);
             match clause {
                 Clause::Range => rep.c1 += 1,
                 Clause::PlainHold => rep.c2 += 1,
@@ -451,14 +649,14 @@ pub fn apply(insns: &mut [Instruction], labels: &HashSet<u32>, kinds: StripKinds
             if !want && drop_reuse(insn) {
                 rep.reuse_dropped += 1;
             }
-            want
+            (want, suppressed)
         };
         prev_stall = st;
         prev_yield = final_yield;
         prev_is_branch = k == Kind::Branch;
-        if !final_yield {
+        if !final_yield || reuse_suppressed_c3 {
             c = 0;
-        } else if !is_never_executed(insn) {
+        } else if !(opts.skip_never_executed && is_never_executed(insn)) {
             c = c.saturating_add(st as u32);
         }
     }

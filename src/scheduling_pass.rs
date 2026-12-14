@@ -217,6 +217,41 @@ fn same_word(a: &Instruction, b: &Instruction) -> bool {
     a.opcode_full == b.opcode_full && a.operands == b.operands && format!("{:?}", a.guard) == format!("{:?}", b.guard)
 }
 
+/// Thread-local declared `.regcount` of the kernel currently being scheduled (panic-safe RAII
+/// scope), used by `CR17-R3` (`CUBIT_LDS_DEBATCH=1`) to enforce the `regcount >= 64` occupancy
+/// gate cleanly without changing public function signatures.
+pub(crate) fn with_kernel_regcount<R>(rc: Option<u32>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            KERNEL_REGCOUNT.with(|c| c.set(prev));
+        }
+    }
+    let prev = KERNEL_REGCOUNT.with(|c| c.replace(rc));
+    let _guard = Restore(prev);
+    f()
+}
+
+thread_local! {
+    static KERNEL_REGCOUNT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Validate `CUBIT_SETTLE_SHFL_MUFU` (opt-in `CR17-R5`, default off): unset / `""` / `"0"` ->
+/// `false`, `"1"` -> `true` (on `sm_120`, settles non-recycling same-pipe `SHFL`/`MUFU`
+/// `CUBIT_RECYCLE_DRAIN=8` stalls back to `dep_latency_sm120.json` table latency), anything
+/// else -> refusal by name.
+pub fn settle_shfl_mufu_request() -> Result<bool, String> {
+    match crate::sched_config::env_var("CUBIT_SETTLE_SHFL_MUFU") {
+        None => Ok(false),
+        Some(v) if v.is_empty() || v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(v) => Err(format!(
+            "CUBIT_SETTLE_SHFL_MUFU={v}: expected `1` or `0` (`1`: settle non-recycling same-pipe SHFL/MUFU recycle drains on sm_120 under CUBIT_SCHED2_MEMSTALL=table); unset = off"
+        )),
+    }
+}
+
 /// `CUBIT_SCHED2_MEMSTALL=table`, behind the barrier allocator: the retirement stall of the first
 /// pass's recycle drain (`CUBIT_RECYCLE_DRAIN`, default 8) is kept only where the FINAL
 /// allocation needs it. The first pass writes it on a load for which its own text-order
@@ -243,6 +278,15 @@ fn same_word(a: &Instruction, b: &Instruction) -> bool {
 /// value, words that keep the stall because of what stands on their barrier, words left alone:
 /// a stall some pass in between has changed, a word that is not on the final list).
 pub fn settle_recycle_drains(insns: &mut [Instruction]) -> (usize, usize, usize) {
+    settle_recycle_drains_with_opts(insns, false)
+}
+
+/// Same as [`settle_recycle_drains`], with optional `CR17-R5` (`settle_shfl_mufu`) settling
+/// non-recycling same-pipe `SHFL`/`MUFU` shared-scoreboard words back to table latency.
+pub(crate) fn settle_recycle_drains_with_opts(
+    insns: &mut [Instruction],
+    settle_shfl_mufu: bool,
+) -> (usize, usize, usize) {
     let recorded = DRAIN_WORDS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     if recorded.is_empty() {
         return (0, 0, 0);
@@ -271,7 +315,10 @@ pub fn settle_recycle_drains(insns: &mut [Instruction]) -> (usize, usize, usize)
                     set.sort_unstable();
                     set.dedup();
                     let forms: Vec<&str> = set.iter().map(|&k| form(k)).collect();
-                    MEASURED_SHARED_SETS.contains(&forms.as_slice())
+                    let same_pipe_shfl_mufu = settle_shfl_mufu
+                        && matches!(insns[*i].opcode.as_str(), "SHFL" | "MUFU")
+                        && set.iter().all(|&k| insns[k].opcode == insns[*i].opcode);
+                    MEASURED_SHARED_SETS.contains(&forms.as_slice()) || same_pipe_shfl_mufu
                 }
             }
         };
@@ -1021,12 +1068,25 @@ pub fn effective_wait_drained_mode(table: Option<&IsaTable>) -> Option<crate::wa
 }
 
 /// `P0-4e` (`no_early_wait_alias`): default ON on `sm_10x` Mode A (disable with
-/// `CUBIT_SB_NO_EARLY_ALIAS=0`), strictly opt-in (`CUBIT_SB_NO_EARLY_ALIAS=1`) on SM120.
-fn sb_no_early_alias(table: Option<&IsaTable>) -> bool {
+/// `CUBIT_SB_NO_EARLY_ALIAS=0`), strictly explicit opt-in (`CUBIT_SB_NO_EARLY_ALIAS=1`) on
+/// `sm_120` (default OFF under `CUBIT_SM120_PRESET=1` to protect dense GEMM & fused kernels).
+/// `CR16-R4`: on `sm_120`, automatically gated OFF when `LDGDEPBAR` (`SB0`-pinned async-copy
+/// group barrier) is present unless explicitly overridden with `CUBIT_SB_NO_EARLY_ALIAS=force`.
+fn sb_no_early_alias(table: Option<&IsaTable>, has_ldgdepbar: bool) -> bool {
     match crate::sched_config::env_var("CUBIT_SB_NO_EARLY_ALIAS").as_deref() {
-        Some("1") => !unswitched(),
+        Some("force") => !unswitched(),
+        Some("1") => !unswitched() && (sm10x_mode_a_default(table) || !has_ldgdepbar),
         Some("0") => false,
         _ => sm10x_mode_a_default(table),
+    }
+}
+
+/// Effective `CUBIT_LDG_SAMEBASE_RB` (`CR15-R5`): explicit `1`/`0`, or default ON under
+/// `CUBIT_SM120_PRESET=1` on `sm_120` (default OFF on all existing SM120 baselines).
+fn effective_ldg_samebase_rb(table: Option<&IsaTable>) -> bool {
+    match crate::sb_dealias::ldg_samebase_rb_request().ok().flatten() {
+        Some(v) => v,
+        None => sm120_preset_active(table),
     }
 }
 
@@ -1326,6 +1386,15 @@ pub(crate) fn is_control_flow(op: &str) -> bool {
                  "BSSY" | "BSYNC" | "BBREAK" | "BMOV")
 }
 
+/// Control-flow / indirect-transfer opcodes that break straight-line CFG assumptions even when
+/// `Cfg::build` emits a fall-through edge `succ[k] == [k + 1]` (e.g. unresolved `CALL`/`BRX`/`JMP`).
+fn is_cfg_break_op(op: &str) -> bool {
+    matches!(
+        op,
+        "CALL" | "JCAL" | "JMP" | "BRX" | "JMX" | "BRXU" | "JMXU" | "RET" | "EXIT" | "BRA"
+    )
+}
+
 /// CUBIT_SCHED2 (RULE 3): opcodes whose scheduling the encoder treats as "fully
 /// static" (it keeps the ISA-table default and drops the scheduler's stall/yield).
 /// main.rs re-injects the scheduler's `[stall|yield]` for these under sched2 so the
@@ -1530,6 +1599,25 @@ fn insn_can_set_wait_mask(insn: &Instruction, table: Option<&IsaTable>) -> bool 
     !(matches!(op, "IADD3" | "UIADD3") && iadd3_rc2_is_rz(insn))
 }
 
+/// GPR operand numbers (`< 255`, excluding `RZ`) of `BAR.SYNC*` instructions
+/// (e.g., `BAR.SYNC.DEFER_BLOCKING R32, 0x80`, `BAR.SYNC.DEFER_BLOCKING R4`,
+/// `BAR.SYNC.DEFER_BLOCKING 0x1, R5`, `BAR.SYNC.DEFER_BLOCKING R32, R32`).
+/// Returns empty for immediate-only forms (`BAR.SYNC.DEFER_BLOCKING 0x0`).
+pub(crate) fn bar_sync_gpr_operands(insn: &Instruction) -> Vec<u8> {
+    if insn.opcode != "BAR" || !insn.opcode_full.starts_with("BAR.SYNC") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for o in &insn.operands {
+        if let Operand::Reg { num, .. } = o {
+            if *num < 255 && !out.contains(num) {
+                out.push(*num);
+            }
+        }
+    }
+    out
+}
+
 /// Returns true when the scheduler may assign write_bar for this instruction.
 ///
 /// Hardware-verified: IADD3+RZ cannot set write_bar (hi[7:0]=0xFF forced).
@@ -1537,6 +1625,12 @@ fn insn_can_set_write_bar(insn: &Instruction, table: Option<&IsaTable>) -> bool 
     // CUBIT_SYNC_CLASSES: a synchronisation word carries its write / read barrier whatever
     // its table class says (`SYNCS.*` rows are `none`, `FENCE` has no class).
     if crate::sync_class::enabled() && crate::sync_class::classify(insn).is_some() {
+        return true;
+    }
+    // `BAR.SYNC*` with GPR barrier-ID / thread-count operands (`0x51d`/`0x91d`/`0x31d`)
+    // carries a `:R` read barrier protecting its late GPR read (matching vendor `12/12`);
+    // `insn_needs_write_bar` stays false so it never gets a `:W` write barrier.
+    if !bar_sync_gpr_operands(insn).is_empty() {
         return true;
     }
     if let Some(cc) = table.and_then(|t| t.ctrl_class(&insn.key)) {
@@ -2596,6 +2690,30 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
             }
         }
     }
+    // `IMNMX[.U64|.S64] P0, P1, Rd, Ra, Rb, Pin0, Pin1` / `UIMNMX[.U64|.S64] UP0, UP1, URd, ...`:
+    // operand 2 is the register destination (`Rd:Rd+1` for 64-bit forms).
+    if matches!(op, "IMNMX" | "UIMNMX") {
+        let is64 = insn.opcode_full.split('.').any(|m| matches!(m, "64" | "U64" | "S64"));
+        match insn.operands.get(2) {
+            Some(Operand::Reg { num, .. }) if *num < 255 => {
+                let k0 = (false, *num as u16);
+                if !out.contains(&k0) { out.push(k0); }
+                if is64 && *num < 254 {
+                    let k1 = (false, *num as u16 + 1);
+                    if !out.contains(&k1) { out.push(k1); }
+                }
+            }
+            Some(Operand::UReg { num, is_zero, .. }) if !*is_zero && *num < 255 => {
+                let k0 = (true, *num as u16);
+                if !out.contains(&k0) { out.push(k0); }
+                if is64 && *num < 254 {
+                    let k1 = (true, *num as u16 + 1);
+                    if !out.contains(&k1) { out.push(k1); }
+                }
+            }
+            _ => {}
+        }
+    }
     // Pred outputs for ISETP, LEA, IADD3, UISETP, UPLOP3, UIADD3, ULEA, VOTE, VOTEU, ULOP3, etc.
     // ISETP: operand 0 = P0 (primary result), operand 1 = PT (secondary)
     // IADD3: operand 1 = carry pred, operand 2 = overflow pred
@@ -2713,8 +2831,13 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     let ldtm_2dest = op == "LDTM"
         && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
         && matches!(insn.operands.get(1), Some(Operand::Reg { .. }));
-    let start = if is_store(op) || is_reduction(op) { 0 }
+    let imnmx_2p_rd = matches!(op, "IMNMX" | "UIMNMX")
+        && matches!(insn.operands.first(), Some(Operand::Pred { .. } | Operand::UPred { .. }))
+        && matches!(insn.operands.get(1), Some(Operand::Pred { .. } | Operand::UPred { .. }))
+        && matches!(insn.operands.get(2), Some(Operand::Reg { .. } | Operand::UReg { .. }));
+    let start = if is_store(op) || is_reduction(op) || op == "BAR" { 0 }
         else if let Some(rd) = atom_rd_index(insn) { rd + 1 }
+        else if imnmx_2p_rd { 3 }
         else if shfl_pd_rd || r2ur_pd_urd || ufsetp_2up || ldtm_2dest
             || (insn.opcode_full.contains(".256")
                 && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
@@ -2723,7 +2846,9 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     for (op_idx, operand) in insn.operands.iter().enumerate().skip(start) {
         match operand {
             Operand::Reg { num, .. } if *num < 255 => {
-                out.push((false, *num as u16));
+                if op != "BAR" || !out.contains(&(false, *num as u16)) {
+                    out.push((false, *num as u16));
+                }
                 // MMA instructions read multi-register operands:
                 // operand 1 (A): 4 regs, operand 2 (B): 2 regs, operand 3 (C/acc): 4 regs
                 if is_mma {
@@ -3447,7 +3572,11 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
         // non-memory S05). The floor is applied to every BAR form; the encoder re-injects
         // the scheduler's stall for barrier-class instructions (main.rs, static-ctrl
         // reinject), so this reaches the bytes in the default path as well.
-        if op == "BAR" {
+        if op == "BAR"
+            && !(dep_lat_active()
+                && insns[i].opcode_full == "BAR.SYNC.DEFER_BLOCKING"
+                && !bar_sync_gpr_operands(&insns[i]).is_empty())
+        {
             insns[i].ctrl.stall = insns[i].ctrl.stall.max(LATENCY_BAR_SYNC);
         }
 
@@ -3602,6 +3731,10 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // (corrupts pv_cache: O = half/zero). Tunable for experiments.
             let recycle_drain: u8 = crate::sched_config::env_var("CUBIT_RECYCLE_DRAIN")
                 .and_then(|s| s.parse().ok()).unwrap_or(8);
+            let record_shfl_mufu = st.mem_table
+                && !sm10x_mode_a_default(table)
+                && matches!(insns[i].opcode.as_str(), "SHFL" | "MUFU")
+                && settle_shfl_mufu_request().unwrap_or(false);
             let needs_new = st.current_load_barrier.is_none() || st.current_batch_count >= max_batch;
             let b = if needs_new {
                 let b = st.alloc_barrier();
@@ -3609,7 +3742,12 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
                     insns[i].ctrl.wait_mask |= st.pending_drain;
                     st.pending_drain = 0;
                     if !sm10x_mode_a_default(table) {
+                        let base = insns[i].ctrl.stall;
                         insns[i].ctrl.stall = insns[i].ctrl.stall.max(recycle_drain);
+                        if record_shfl_mufu && insns[i].ctrl.stall != base {
+                            let ordinal = insns[..i].iter().filter(|x| same_word(x, &insns[i])).count();
+                            DRAIN_WORDS.with(|d| d.borrow_mut().push((insns[i].clone(), ordinal, base, insns[i].ctrl.stall)));
+                        }
                     }
                 }
                 st.current_load_barrier = Some(b); st.current_batch_count = 1; b
@@ -3618,7 +3756,12 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
                     insns[i].ctrl.wait_mask |= st.pending_drain;
                     st.pending_drain = 0;
                     if !sm10x_mode_a_default(table) {
+                        let base = insns[i].ctrl.stall;
                         insns[i].ctrl.stall = insns[i].ctrl.stall.max(recycle_drain);
+                        if record_shfl_mufu && insns[i].ctrl.stall != base {
+                            let ordinal = insns[..i].iter().filter(|x| same_word(x, &insns[i])).count();
+                            DRAIN_WORDS.with(|d| d.borrow_mut().push((insns[i].clone(), ordinal, base, insns[i].ctrl.stall)));
+                        }
                     }
                 }
                 st.current_batch_count += 1; st.current_load_barrier.unwrap()
@@ -5638,6 +5781,102 @@ pub fn nest_words_nodiv(insns: &[Instruction]) -> Vec<bool> {
     nest
 }
 
+/// Opt-in `sm_120`-only 1-bit `yield=0` (`hi[45]: 1 -> 0`) mode for vector `FFMA`
+/// loops co-resident with `SHFL` warps (`CUBIT_SM120_SHFL_FFMA_Y0`, RD6 #023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sm120ShflFfmaY0Mode {
+    /// `"1"`: clear `yield_flag` (`hi[45]: 1 -> 0`) on qualifying `FFMA`s keeping `stall` (`S01`/`S02`).
+    KeepStall,
+    /// `"s2"`: clear `yield_flag` (`hi[45]: 1 -> 0`) and raise `S01 -> S02` on qualifying `FFMA`s.
+    MinStall2,
+}
+
+/// Parse `CUBIT_SM120_SHFL_FFMA_Y0` strictly through [`crate::sched_config::env_var`].
+/// Unset / `""` / `"0"` -> `Ok(None)`; `"1"` -> `KeepStall`; `"s2"` -> `MinStall2`;
+/// any other value fails closed.
+pub fn sm120_shfl_ffma_y0_request() -> Result<Option<Sm120ShflFfmaY0Mode>, String> {
+    match crate::sched_config::env_var("CUBIT_SM120_SHFL_FFMA_Y0").as_deref() {
+        None | Some("") | Some("0") => Ok(None),
+        Some("1") => Ok(Some(Sm120ShflFfmaY0Mode::KeepStall)),
+        Some("s2") => Ok(Some(Sm120ShflFfmaY0Mode::MinStall2)),
+        Some(other) => Err(format!(
+            "CUBIT_SM120_SHFL_FFMA_Y0: expected 1, s2, or 0, got `{other}`"
+        )),
+    }
+}
+
+/// Opt-in SM120 1-bit `yield=0` (`hi[45]: 1 -> 0`) pass for split-warp `SHFL || FFMA`
+/// kernels (RD6 #020 / #023):
+/// - Requires at least one `SHFL` instruction in the kernel.
+/// - Targets every non-`hand_sched` scalar vector `FFMA` inside any natural loop holding
+///   `>= 4` vector `FFMA`s and `0` warp-MMA (`HMMA`/`QMMA`/`IMMA`/`DMMA`/`OMMA`) instructions
+///   (and outside any enclosing warp-MMA natural loop), where `ctrl.yield_flag == true`,
+///   `ctrl.write_bar == 7 && ctrl.read_bar == 7`, and `(1..=2).contains(&ctrl.stall)`.
+/// - Clears `ctrl.yield_flag = false` (`hi[45]: 1 -> 0`), optionally raises `S01 -> S02`
+///   under `MinStall2`, and strips `.reuse` operand marks / residue via
+///   [`crate::sync_class::drop_reuse`].
+///
+/// Returns `(flipped_count, reuse_dropped_count)`.
+pub fn apply_sm120_shfl_ffma_y0(
+    insns: &mut [Instruction],
+    mode: Sm120ShflFfmaY0Mode,
+) -> (usize, usize) {
+    let n = insns.len();
+    if n == 0 || !insns.iter().any(|i| i.opcode == "SHFL") {
+        return (0, 0);
+    }
+    let is_any_warp_mma = |op: &str| is_warp_mma(op) || op == "OMMA";
+    let loops = natural_loops(insns);
+    let mut in_tensor_loop = vec![false; n];
+    let mut in_ffma_loop = vec![false; n];
+    for body in loops.values() {
+        let has_mma = (0..n).any(|i| body[i] && is_any_warp_mma(insns[i].opcode.as_str()));
+        if has_mma {
+            for (t, &b) in in_tensor_loop.iter_mut().zip(body) {
+                if b {
+                    *t = true;
+                }
+            }
+        } else {
+            let ffma_cnt = (0..n)
+                .filter(|&i| body[i] && insns[i].opcode == "FFMA")
+                .count();
+            if ffma_cnt >= 4 {
+                for (f, &b) in in_ffma_loop.iter_mut().zip(body) {
+                    if b {
+                        *f = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut flipped = 0usize;
+    let mut reuse_dropped = 0usize;
+    for (i, w) in insns.iter_mut().enumerate() {
+        if !in_ffma_loop[i] || in_tensor_loop[i] || w.hand_sched {
+            continue;
+        }
+        if w.opcode != "FFMA"
+            || !w.ctrl.yield_flag
+            || w.ctrl.write_bar != 7
+            || w.ctrl.read_bar != 7
+            || !(1..=2).contains(&w.ctrl.stall)
+        {
+            continue;
+        }
+        w.ctrl.yield_flag = false;
+        if mode == Sm120ShflFfmaY0Mode::MinStall2 && w.ctrl.stall == 1 {
+            w.ctrl.stall = 2;
+        }
+        if crate::sync_class::drop_reuse(w) {
+            reuse_dropped += 1;
+        }
+        flipped += 1;
+    }
+    (flipped, reuse_dropped)
+}
+
 /// The natural loops of a kernel's text on the flow graph [`nest_words`] describes, each by its
 /// header: the words it holds (the header among them).
 pub(crate) fn natural_loops(insns: &[Instruction]) -> std::collections::BTreeMap<usize, Vec<bool>> {
@@ -6351,6 +6590,17 @@ fn reallocate_barriers_in(
     // -- the load that leads its set (a load with readers of its own leads itself)
     let mut const_batch: Vec<Option<usize>> = vec![None; n];
     let mut const_lead: Vec<usize> = (0..n).collect();
+    // CR17-R3 (`CUBIT_LDS_DEBATCH=1`, gated `regcount >= 64`): twin of `const_batch` for
+    // staggered-consumer straight-line plain `LDS` batches (protects `regcount <= 63` byte-exact).
+    let eff_regcount: usize = KERNEL_REGCOUNT
+        .with(|c| c.get())
+        .map(|v| v as usize)
+        .unwrap_or_else(|| crate::tensor_yield::max_gpr_count(insns));
+    let lds_debatch_on: bool = !sm10x_mode_a
+        && eff_regcount >= 64
+        && crate::sb_dealias::lds_debatch_request().unwrap_or(false);
+    let mut lds_batch: Vec<Option<usize>> = vec![None; n];
+    let mut lds_lead: Vec<usize> = (0..n).collect();
     // (the first readers of the results of `set`, found as the batching below finds a group's)
     let first_readers = |set: &[usize]| -> Vec<usize> {
         let last = *set.last().unwrap();
@@ -6523,8 +6773,8 @@ fn reallocate_barriers_in(
         let w0 = width_of(insns[i].opcode_full.as_str());
         let key0 = load_addr_key(&insns[i]);
         let mut group = vec![i];
-        // (CUBIT_CONST_ALONE: a load of a batch that was taken apart stands alone)
-        if batchable && const_batch[i].is_none() {
+        // (CUBIT_CONST_ALONE / CR17-R3: a load of a batch that was taken apart stands alone)
+        if batchable && const_batch[i].is_none() && lds_batch[i].is_none() {
             let mut gd: Vec<u16> = writes[i].clone();
             let mut j = i + 1;
             while j < n {
@@ -6596,6 +6846,101 @@ fn reallocate_barriers_in(
                 let lead = (0..a).find(|&b| !readers[a].is_empty() && readers[b] == readers[a]).unwrap_or(a);
                 const_lead[g] = group[lead];
             }
+        }
+        // CR17-R3 (`CUBIT_LDS_DEBATCH=1`, gated `regcount >= 64`): inside a straight-line basic
+        // block, un-batch consecutive plain `LDS` loads whose earliest forward consumers are
+        // staggered by `>= 3` estimated cycles (twin of `const_alone`), grouping only loads
+        // whose earliest consumers sit `< 3` cycles apart.
+        if lds_debatch_on
+            && group.len() > 1
+            && plain_shared_load(&insns[i])
+            && lds_batch[i].is_none()
+            && const_batch[i].is_none()
+        {
+            let g_last = *group.last().unwrap();
+            let straight_group = cfg.as_ref().is_none_or(|c| {
+                (group[0]..g_last)
+                    .all(|k| c.succ[k].len() == 1 && c.succ[k][0] == k + 1 && c.pred[k + 1].len() == 1 && c.pred[k + 1][0] == k)
+            });
+            if straight_group {
+                let c_of: Vec<Option<usize>> = group
+                    .iter()
+                    .map(|&g| first_readers(&[g]).into_iter().filter(|&w| w > g).min())
+                    .collect();
+                // SM120 G1: `reallocate_barriers` runs before `SCHED2` stall lowering while
+                // stalls are still uniform `1`; estimate post-SCHED2 local cycle latency
+                // (fixed-latency RAW + memory-pipe spacing) so staggered consumers 2 insns
+                // apart (e.g. `FADD -> FADD` = 5 cy) debatch cleanly.
+                let est_stall = |k: usize| -> usize {
+                    let base = insns[k].ctrl.stall.max(1) as usize;
+                    if k + 1 >= n {
+                        return base;
+                    }
+                    let op_k = insns[k].opcode.as_str();
+                    let op_next = insns[k + 1].opcode.as_str();
+                    let mut est = base;
+                    if !insn_needs_write_bar(&insns[k], table, true)
+                        && !writes[k].is_empty()
+                        && reads[k + 1].iter().any(|r| writes[k].contains(r))
+                    {
+                        let writes_pred = writes[k]
+                            .iter()
+                            .any(|&w| (w & 0x7fff) >= PRED_KEY && reads[k + 1].contains(&w));
+                        let lat = if writes_pred {
+                            if is_control_flow(op_next) { 9 } else { 13 }
+                        } else {
+                            4
+                        };
+                        est = est.max(lat);
+                    }
+                    let is_mem = |op: &str| {
+                        matches!(
+                            op,
+                            "LDS" | "LDSM" | "STS" | "STSM" | "LDG" | "STG" | "LDL" | "STL" | "LD" | "ST" | "SHFL"
+                        )
+                    };
+                    if is_mem(op_k) && is_mem(op_next) {
+                        est = est.max(4);
+                    }
+                    est
+                };
+                let est_gap = |a: usize, b: usize| -> usize {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    (lo..hi).map(est_stall).sum()
+                };
+                if let (Some(c_min), Some(c_max)) = (
+                    c_of.iter().flatten().copied().min(),
+                    c_of.iter().flatten().copied().max(),
+                ) {
+                    if est_gap(c_min, c_max) >= 3 {
+                        for (a, &g) in group.iter().enumerate() {
+                            lds_batch[g] = Some(i);
+                            // SM120 B1: filter `b` strictly to leaders (`lds_lead[group[b]] == group[b]`)
+                            // so `lds_lead` is transitive and NEVER points to a non-leader (which
+                            // silently dropped `LDS R68` to `W-` on `sparse_mla_dec @2029..@2033`!).
+                            let lead = match c_of[a] {
+                                Some(ca) => (0..a)
+                                    .find(|&b| {
+                                        lds_lead[group[b]] == group[b]
+                                            && c_of[b].is_some_and(|cb| est_gap(ca, cb) < 3)
+                                    })
+                                    .unwrap_or(a),
+                                None => a,
+                            };
+                            lds_lead[g] = group[lead];
+                        }
+                    }
+                }
+            }
+        }
+        if lds_batch[i].is_some() {
+            if lds_lead[i] != i {
+                i += 1;
+                continue;
+            }
+            group = (i..n)
+                .filter(|&g| lds_batch[g] == lds_batch[i] && lds_lead[g] == i)
+                .collect();
         }
         if const_batch[i].is_some() {
             if const_lead[i] != i {
@@ -6678,9 +7023,9 @@ fn reallocate_barriers_in(
             });
             pin_of.push(None);
         }
-        // (CUBIT_CONST_ALONE: through a batch that was taken apart word by word -- a set's loads
+        // (CUBIT_CONST_ALONE / CR17-R3: through a batch that was taken apart word by word -- a set's loads
         // need not stand side by side)
-        i = if const_batch[i].is_some() { i + 1 } else { last + 1 };
+        i = if const_batch[i].is_some() || lds_batch[i].is_some() { i + 1 } else { last + 1 };
     }
 
     // sm_10x Mode A (`BUG-4` / `F3` / `REG-1` / `GAP-3` cold prologue & pre-inner-loop unpinning):
@@ -6717,12 +7062,24 @@ fn reallocate_barriers_in(
                             && !guarded[s]
                             && !insns[s].hand_sched
                     });
-                if !all_ldcu_or_s2ur && !all_ldg_or_ldc {
+                // CR15-3a: outer-loop-invariant unguarded `LDC` spanning an inner loop pre-drains
+                // in the straight-line pre-header before the inner loop (keeping `LDG` restricted
+                // to prologue `base_ltop == usize::MAX`).
+                let all_ldc_outer_to_inner = !all_ldcu_or_s2ur
+                    && base_ltop != usize::MAX
+                    && use_.setters.iter().all(|&s| {
+                        insns[s].opcode == "LDC"
+                            && !guarded[s]
+                            && !insns[s].hand_sched
+                    });
+                if !all_ldcu_or_s2ur && !all_ldg_or_ldc && !all_ldc_outer_to_inner {
                     continue;
                 }
                 let first_s = *use_.setters.iter().min().unwrap();
                 let last_s = *use_.setters.iter().max().unwrap();
-                if !(first_s..last_s).all(|m| c.succ[m].len() == 1 && c.succ[m][0] == m + 1) {
+                if !(first_s..last_s).all(|m| c.succ[m].len() == 1 && c.succ[m][0] == m + 1)
+                    || (first_s..=last_s).any(|m| is_cfg_break_op(&insns[m].opcode))
+                {
                     continue;
                 }
                 let mut spanned_loops: Vec<(usize, usize)> = Vec::new();
@@ -6790,6 +7147,9 @@ fn reallocate_barriers_in(
                     && c.pred[end_bb + 1].len() == 1
                     && ltop[end_bb + 1] == base_ltop
                     && !use_.waiters.contains(&(end_bb + 1))
+                    && !is_cfg_break_op(&insns[end_bb].opcode)
+                    && !(is_cfg_break_op(&insns[end_bb + 1].opcode)
+                        && insns[end_bb + 1].opcode != "BRA")
                 {
                     end_bb += 1;
                 }
@@ -6803,6 +7163,8 @@ fn reallocate_barriers_in(
                     && c.succ[last_s][0] == last_s + 1
                     && ltop[last_s + 1] == usize::MAX
                     && !use_.waiters.contains(&(last_s + 1))
+                    && !is_cfg_break_op(&insns[last_s].opcode)
+                    && !is_cfg_break_op(&insns[last_s + 1].opcode)
                 {
                     // Gap C: single-instruction pre-merge prologue block (e.g. `L_cold: LDC R69 ;`
                     // falling straight into unguarded prologue merge block `L_merge: ... ; @P BRA`).
@@ -6819,6 +7181,9 @@ fn reallocate_barriers_in(
                         && c.pred[end_m + 1].len() == 1
                         && ltop[end_m + 1] == usize::MAX
                         && !use_.waiters.contains(&(end_m + 1))
+                        && !is_cfg_break_op(&insns[end_m].opcode)
+                        && !(is_cfg_break_op(&insns[end_m + 1].opcode)
+                            && insns[end_m + 1].opcode != "BRA")
                     {
                         if writes[end_m + 1].iter().any(|w| dsts.contains(w)) {
                             clean = false;
@@ -6834,6 +7199,27 @@ fn reallocate_barriers_in(
                 } else {
                     continue;
                 };
+                // CR15-BUG-3: gate outer-loop `LDC` pre-drain so large pre-headers (> 4 `LDC`/`LDCU`
+                // loads, e.g. persistent TMA pre-headers) do not pile up and overflow a single SB.
+                if all_ldc_outer_to_inner {
+                    let mut bb_lo = first_s;
+                    while bb_lo > 0
+                        && c.pred[bb_lo].len() == 1
+                        && c.pred[bb_lo][0] == bb_lo - 1
+                        && c.succ[bb_lo - 1].len() == 1
+                        && c.succ[bb_lo - 1][0] == bb_lo
+                        && ltop[bb_lo - 1] == base_ltop
+                        && !is_cfg_break_op(&insns[bb_lo - 1].opcode)
+                    {
+                        bb_lo -= 1;
+                    }
+                    let pre_ldc_cnt = (bb_lo..=drain_hi)
+                        .filter(|&k| matches!(insns[k].opcode.as_str(), "LDC" | "LDCU"))
+                        .count();
+                    if pre_ldc_cnt > 4 {
+                        continue;
+                    }
+                }
                 if !use_.waiters.iter().all(|&w| w > drain_hi || w < first_s) {
                     continue;
                 }
@@ -6842,13 +7228,17 @@ fn reallocate_barriers_in(
                     .find(|&k| {
                         can_wait[k]
                             && !guarded[k]
+                            && !crate::sync_class::never_executes(&insns[k])
                             && !insns[k].hand_sched
                             && !matches!(insns[k].opcode.as_str(), "LDCU" | "LDG" | "LDC" | "S2UR")
                     })
                     .or_else(|| {
-                        (drain_lo..=drain_hi)
-                            .rev()
-                            .find(|&k| can_wait[k] && !guarded[k] && !insns[k].hand_sched)
+                        (drain_lo..=drain_hi).rev().find(|&k| {
+                            can_wait[k]
+                                && !guarded[k]
+                                && !crate::sync_class::never_executes(&insns[k])
+                                && !insns[k].hand_sched
+                        })
                     });
                 if let Some(we) = w_early {
                     use_.waiters = vec![we];
@@ -6947,6 +7337,12 @@ fn reallocate_barriers_in(
                 }
             }
             v
+        } else if !bar_sync_gpr_operands(&insns[idx]).is_empty() {
+            // `BAR.SYNC*` with GPR operand(s) (`BAR.SYNC.DEFER_BLOCKING R32, 0x80`,
+            // `BAR.SYNC.DEFER_BLOCKING R0`, etc.) latches its barrier-ID / count GPR late;
+            // allocate a `:R` read barrier protecting it against subsequent overwriters
+            // while leaving immediate-only `BAR.SYNC.DEFER_BLOCKING 0x0` untouched.
+            bar_sync_gpr_operands(&insns[idx])
         } else if sync_on
             && op != "LDTM"
             && insn_needs_write_bar(&insns[idx], table, true)
@@ -6972,7 +7368,12 @@ fn reallocate_barriers_in(
             continue;
         }
         let late: Vec<u8> = late_operands(idx);
-        if late.is_empty() { continue; }
+        let store_urs: Vec<(bool, u16)> = if sync_on && cfg.is_some() && insn_is_store(&insns[idx], table) {
+            crate::sync_class::store_uniform_operands(&insns[idx])
+        } else {
+            Vec::new()
+        };
+        if late.is_empty() && store_urs.is_empty() { continue; }
         if !insn_can_set_write_bar(&insns[idx], table) { continue; } // rb shares the same field encoding
         let opk: Vec<u16> = late.iter().map(|&r| rk(false, r as u16)).collect();
         // Protect BOTH the within-iteration (fall-through) and the loop-carried
@@ -6990,7 +7391,9 @@ fn reallocate_barriers_in(
                 vec![(idx, e)]
             }
             Some(c) => {
-                let (w, on) = if sm10x_mode_a && insn_is_store(&insns[idx], table) {
+                let (mut w, mut on) = if opk.is_empty() {
+                    (Vec::new(), Vec::new())
+                } else if sm10x_mode_a && insn_is_store(&insns[idx], table) {
                     c.first_overwriters_with_loop_stop(
                         &writes,
                         idx,
@@ -7007,19 +7410,192 @@ fn reallocate_barriers_in(
                 } else {
                     c.first_overwriters_ex(&writes, idx, &opk, &raw_stop[idx], rb_early, skip_immutable_rb)
                 };
+                // CR17-P1 (`A114`): protect store descriptor / uniform base registers
+                // (`STG.E.* desc[URn]`, `STS [R+URn]`) against non-straight-line CFG WAR
+                // overwriters (`< STORE_UNIFORM_OPERAND_HOLD` issue cycles across a loop
+                // back-edge or conditional branch, where straight-line `hold_operands` does
+                // not reach; e.g. `silu_and_mul.so` `STG.E.128 desc[UR8]` -> `R2UR UR8`).
+                if !store_urs.is_empty() {
+                    let opk_ur: Vec<u16> = store_urs.iter().map(|&(_, u)| rk(true, u)).collect();
+                    let (ur_w, ur_on) = c.first_overwriters_ex(&writes, idx, &opk_ur, &raw_stop[idx], None, true);
+                    let hold = crate::sync_class::STORE_UNIFORM_OPERAND_HOLD as u32;
+                    // CR17-P1: use post-`settle_recycle_drains` lower-bound stalls so Pass-1
+                    // recycle-drain `S08` words (`DRAIN_WORDS` / `SHFL`/`MUFU` settled back to
+                    // table stalls) never mask a `< 7 cy` store-UR WAR across a branch!
+                    let mem_tbl = mem_stall_from_table();
+                    let eff_stall = |k: usize| -> u32 {
+                        let mut st = insns[k].ctrl.stall;
+                        if mem_tbl && !insns[k].hand_sched {
+                            if matches!(insns[k].opcode.as_str(), "SHFL" | "MUFU") && st >= 8 {
+                                st = 1;
+                            }
+                            DRAIN_WORDS.with(|d| {
+                                let list = d.borrow();
+                                if !list.is_empty() {
+                                    for (word, ordinal, base, drained) in list.iter() {
+                                        if insns[k].ctrl.stall == *drained
+                                            && same_word(&insns[k], word)
+                                            && insns[..k]
+                                                .iter()
+                                                .filter(|x| same_word(x, word))
+                                                .count()
+                                                == *ordinal
+                                        {
+                                            st = st.min(*base);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        st as u32
+                    };
+                    let mut ur_need_w: Vec<usize> = Vec::new();
+                    for &ow in &ur_w {
+                        if w.contains(&ow) {
+                            continue;
+                        }
+                        let op_ow = insns[ow].opcode.as_str();
+                        let slow = is_long_latency(op_ow)
+                            || insns[ow].ctrl.write_bar != 7
+                            || crate::sync_class::classify(&insns[ow]).is_some();
+                        if slow {
+                            continue;
+                        }
+                        // Straight-line overwriters within `hold_operands`'s window are already
+                        // held at `>= STORE_UNIFORM_OPERAND_HOLD` cycles without a `:R` wait.
+                        let straight_window = ow > idx
+                            && ow - idx <= 12
+                            && (idx..ow).all(|k| {
+                                c.succ[k].len() == 1
+                                    && c.succ[k][0] == k + 1
+                                    && !is_cfg_break_op(insns[k].opcode.as_str())
+                            });
+                        if straight_window {
+                            continue;
+                        }
+                        // Bounded shortest-path check (< 7 issue cycles on an unwaited CFG path).
+                        let mut best_d: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+                        let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>> =
+                            std::collections::BinaryHeap::new();
+                        let d0 = eff_stall(idx);
+                        if d0 < hold {
+                            for &s in &c.succ[idx] {
+                                if best_d.get(&s).is_none_or(|&prev| d0 < prev) {
+                                    best_d.insert(s, d0);
+                                    heap.push(std::cmp::Reverse((d0, s)));
+                                }
+                            }
+                        }
+                        let mut short_path = false;
+                        while let Some(std::cmp::Reverse((d, u))) = heap.pop() {
+                            if d > best_d[&u] || d >= hold {
+                                continue;
+                            }
+                            if u == ow {
+                                short_path = true;
+                                break;
+                            }
+                            if w.contains(&u) && !guarded[u] {
+                                continue;
+                            }
+                            let d2 = d + eff_stall(u);
+                            if d2 < hold {
+                                for &s in &c.succ[u] {
+                                    if best_d.get(&s).is_none_or(|&prev| d2 < prev) {
+                                        best_d.insert(s, d2);
+                                        heap.push(std::cmp::Reverse((d2, s)));
+                                    }
+                                }
+                            }
+                        }
+                        if short_path {
+                            ur_need_w.push(ow);
+                        }
+                    }
+                    if !ur_need_w.is_empty() {
+                        for ow in ur_need_w {
+                            if !w.contains(&ow) {
+                                w.push(ow);
+                            }
+                        }
+                        w.sort_unstable();
+                        on.extend(ur_on);
+                        on.sort_unstable();
+                        on.dedup();
+                    }
+                }
                 waiters = w;
                 crate::cfg_flow::runs(&on)
             }
             None => {
-                for (ow, _w) in war_overwriter(&writes, flow.as_ref().unwrap(), idx, &opk, &raw_stop[idx], rb_early, ltop[idx], lback[idx], &edges, n, skip_immutable_rb) {
-                    if !waiters.contains(&ow) {
-                        waiters.push(ow);
+                if !opk.is_empty() {
+                    for (ow, _w) in war_overwriter(&writes, flow.as_ref().unwrap(), idx, &opk, &raw_stop[idx], rb_early, ltop[idx], lback[idx], &edges, n, skip_immutable_rb) {
+                        if !waiters.contains(&ow) {
+                            waiters.push(ow);
+                        }
                     }
                 }
                 Vec::new()
             }
         };
         if waiters.is_empty() { continue; }
+        // CR16-R3 (`CUBIT_SHFL_STS_RB_ELIDE=1`, strictly opt-in on `sm_120`): if `SHFL` has a
+        // write barrier `W{b}` whose waiter `rc` sits in the same straight-line BB at or before
+        // every source overwriter `w` with matching guard (and zero intervening guard writes),
+        // `W{b}` is guaranteed retired before any overwriter executes -> skip emitting `:R`.
+        let shfl_sts_elide = !sm10x_mode_a
+            && crate::sb_dealias::shfl_sts_rb_elide_request().unwrap_or(false);
+        if shfl_sts_elide && insns[idx].opcode == "SHFL" {
+            if let Some(c) = cfg.as_ref() {
+                let min_w = waiters.iter().copied().min().unwrap_or(0);
+                let max_w = waiters.iter().copied().max().unwrap_or(0);
+                let straight_bb_range = |a: usize, b: usize| {
+                    a < b
+                        && (a..b).all(|k| {
+                            c.succ[k].len() == 1
+                                && c.succ[k][0] == k + 1
+                                && c.pred[k + 1].len() == 1
+                                && c.pred[k + 1][0] == k
+                                && !is_cfg_break_op(&insns[k].opcode)
+                                && !matches!(
+                                    insns[k].opcode.as_str(),
+                                    "BAR" | "BARRIER" | "SYNCS" | "WARPSYNC" | "BSYNC"
+                                )
+                        })
+                };
+                if min_w > idx && straight_bb_range(idx, max_w) {
+                    let wb_dominates = uses.iter().any(|wu| {
+                        !wu.is_rb
+                            && wu.setters.contains(&idx)
+                            && wu.waiters.iter().any(|&rc| {
+                                rc > idx
+                                    && rc <= min_w
+                                    && !insns[rc].hand_sched
+                                    && can_wait[rc]
+                                    && !crate::sync_class::never_executes(&insns[rc])
+                                    && (!guarded[rc]
+                                        || (insns[rc].guard == insns[idx].guard
+                                            && !(idx..rc).any(|k| {
+                                                !crate::sync_class::never_executes(&insns[k])
+                                                    && guard_key[rc].is_some_and(|gk| {
+                                                        writes[k].contains(&gk)
+                                                            || (k == idx
+                                                                && matches!(
+                                                                    insns[idx].operands.first(),
+                                                                    Some(Operand::Pred { num, .. })
+                                                                        if *num < 7
+                                                                            && rk(false, PRED_KEY + *num as u16) == gk
+                                                                ))
+                                                    })
+                                            })))
+                            })
+                    });
+                    if wb_dominates {
+                        continue;
+                    }
+                }
+            }
+        }
         let segs = if cfg.is_some() { segs } else { build_segs(idx, &waiters, ltop[idx], lback[idx], &edges) };
         // CUBIT_WAIT_POLICY: the base of a plain shared load, rewritten on every path first by a
         // younger plain shared load (the last load off the base) -- no read barrier, the younger
@@ -7399,6 +7975,275 @@ fn reallocate_barriers_in(
         }
     }
 
+    // ---- CR15-R5 (`CUBIT_LDG_SAMEBASE_RB=1` / `CUBIT_SM120_PRESET=1`): straight-line same-base
+    // `LDG :R` cover ----
+    let ldg_samebase_on = effective_ldg_samebase_rb(table);
+    if let (true, Some(c)) = (ldg_samebase_on && !sm10x_mode_a, &cfg) {
+        let straight_bb = |a: usize, b: usize| {
+            (a..b).all(|k| {
+                c.succ[k].len() == 1
+                    && c.succ[k][0] == k + 1
+                    && c.pred[k + 1].len() == 1
+                    && c.pred[k + 1][0] == k
+                    && !is_cfg_break_op(&insns[k].opcode)
+                    && !matches!(
+                        insns[k].opcode.as_str(),
+                        "BAR" | "BARRIER" | "SYNCS" | "WARPSYNC" | "BSYNC"
+                    )
+            })
+        };
+        let writes_any_pred = |ins: &Instruction, w_keys: &[u16]| -> bool {
+            let op = ins.opcode.as_str();
+            is_pred_writer(op)
+                || is_any_carry_pred_writer(&ins.opcode_full)
+                || matches!(
+                    op,
+                    "R2P" | "P2R" | "UR2UP" | "UP2UR" | "VOTE" | "VOTEU" | "ELECT" | "SYNCS"
+                        | "FCHK" | "PSETP" | "PLOP3" | "UPLOP3" | "ISETP" | "FSETP" | "HSETP"
+                        | "HSETP2" | "DSETP" | "UISETP" | "UFSETP"
+                )
+                || w_keys.iter().any(|&w| (w & 0x7fff) >= PRED_KEY)
+                || ins.operands.iter().take(3).any(|o| {
+                    matches!(o, Operand::Pred { num, .. } | Operand::UPred { num, .. } if *num < 7)
+                })
+        };
+        let mut ldg_rb_covered: Vec<usize> = Vec::new();
+        for u in 0..uses.len() {
+            if !uses[u].is_rb
+                || pin_of[u].is_some()
+                || covered.contains(&u)
+                || not_written.contains(&u)
+                || uses[u].setters.len() != 1
+                || uses[u].waiters.is_empty()
+            {
+                continue;
+            }
+            let s_u = uses[u].setters[0];
+            if insns[s_u].opcode != "LDG"
+                || insns[s_u].hand_sched
+                || crate::sync_class::never_executes(&insns[s_u])
+            {
+                continue;
+            }
+            let mut late_u = late_operands(s_u);
+            late_u.sort_unstable();
+            late_u.dedup();
+            if late_u.is_empty() {
+                continue;
+            }
+            let late_keys_u: Vec<u16> = late_u.iter().map(|&r| rk(false, r as u16)).collect();
+            let covered_by_younger = (0..uses.len()).any(|v| {
+                if v == u
+                    || !uses[v].is_rb
+                    || pin_of[v].is_some()
+                    || covered.contains(&v)
+                    || not_written.contains(&v)
+                    || uses[v].setters.len() != 1
+                {
+                    return false;
+                }
+                let s_v = uses[v].setters[0];
+                if s_v <= s_u
+                    || insns[s_v].opcode != "LDG"
+                    || insns[s_v].hand_sched
+                    || crate::sync_class::never_executes(&insns[s_v])
+                {
+                    return false;
+                }
+                if !(insns[s_v].guard.is_none() || insns[s_v].guard == insns[s_u].guard) {
+                    return false;
+                }
+                if !straight_bb(s_u, s_v) {
+                    return false;
+                }
+                // Soundness guard: if `s_v` is predicated (`guard == insns[s_u].guard`), no
+                // intervening instruction in `(s_u + 1)..s_v` may overwrite the guard predicate
+                // or execute any predicate-writing opcode (otherwise `s_u` may fire while `s_v`
+                // is predicated off, leaving `s_u`'s address GPRs unprotected against WAR).
+                if insns[s_v].guard.is_some()
+                    && ((s_u + 1)..s_v).any(|k| {
+                        !crate::sync_class::never_executes(&insns[k])
+                            && (guard_key[s_u].is_some_and(|gk| writes[k].contains(&gk))
+                                || guard_key[s_v].is_some_and(|gk| writes[k].contains(&gk))
+                                || writes_any_pred(&insns[k], &writes[k]))
+                    })
+                {
+                    return false;
+                }
+                if ((s_u + 1)..=s_v).any(|k| {
+                    !crate::sync_class::never_executes(&insns[k])
+                        && writes[k].iter().any(|w| late_keys_u.contains(w))
+                }) {
+                    return false;
+                }
+                let mut late_v = late_operands(s_v);
+                late_v.sort_unstable();
+                late_v.dedup();
+                if late_v != late_u {
+                    return false;
+                }
+                uses[v].waiters == uses[u].waiters
+                    && !uses[u].waiters.iter().any(|&w| w > s_u && w <= s_v)
+                    && uses[v].waiters.iter().all(|&w| can_wait[w])
+            });
+            if covered_by_younger {
+                ldg_rb_covered.push(u);
+            }
+        }
+        covered.extend(ldg_rb_covered);
+    }
+
+    // ---- CR16-R3 (`CUBIT_SHFL_STS_RB_ELIDE=1`, opt-in on `sm_120`): straight-line same-base
+    // `STS :R` cover ----
+    let shfl_sts_elide = !sm10x_mode_a
+        && crate::sb_dealias::shfl_sts_rb_elide_request().unwrap_or(false);
+    if let (true, Some(c)) = (shfl_sts_elide, &cfg) {
+        let straight_bb = |a: usize, b: usize| {
+            (a..b).all(|k| {
+                c.succ[k].len() == 1
+                    && c.succ[k][0] == k + 1
+                    && c.pred[k + 1].len() == 1
+                    && c.pred[k + 1][0] == k
+                    && !is_cfg_break_op(&insns[k].opcode)
+                    && !matches!(
+                        insns[k].opcode.as_str(),
+                        "BAR" | "BARRIER" | "SYNCS" | "WARPSYNC" | "BSYNC"
+                    )
+            })
+        };
+        let writes_any_pred = |ins: &Instruction, w_keys: &[u16]| -> bool {
+            let op = ins.opcode.as_str();
+            is_pred_writer(op)
+                || is_any_carry_pred_writer(&ins.opcode_full)
+                || matches!(
+                    op,
+                    "R2P" | "P2R" | "UR2UP" | "UP2UR" | "VOTE" | "VOTEU" | "ELECT" | "SYNCS"
+                        | "FCHK" | "PSETP" | "PLOP3" | "UPLOP3" | "ISETP" | "FSETP" | "HSETP"
+                        | "HSETP2" | "DSETP" | "UISETP" | "UFSETP"
+                )
+                || w_keys.iter().any(|&w| (w & 0x7fff) >= PRED_KEY)
+                || ins.operands.iter().take(3).any(|o| {
+                    matches!(o, Operand::Pred { num, .. } | Operand::UPred { num, .. } if *num < 7)
+                })
+        };
+        // Process eligible STS :R uses from youngest to oldest (`s_u` descending) so every
+        // candidate cover `v` is guaranteed to remain UNCOVERED (never chained transitively past
+        // an intervening waiter or data-register overwrite of `u`).
+        let mut sts_cands: Vec<(usize, usize)> = (0..uses.len())
+            .filter_map(|u| {
+                if !uses[u].is_rb
+                    || pin_of[u].is_some()
+                    || covered.contains(&u)
+                    || not_written.contains(&u)
+                    || uses[u].setters.len() != 1
+                    || uses[u].waiters.is_empty()
+                {
+                    return None;
+                }
+                let s_u = uses[u].setters[0];
+                if insns[s_u].opcode != "STS"
+                    || insns[s_u].hand_sched
+                    || crate::sync_class::never_executes(&insns[s_u])
+                {
+                    return None;
+                }
+                Some((s_u, u))
+            })
+            .collect();
+        sts_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut uncovered_sts: Vec<usize> = Vec::new();
+        for (s_u, u) in sts_cands {
+            let mut addr_u = store_addr_gprs(&insns[s_u]);
+            addr_u.sort_unstable();
+            addr_u.dedup();
+            if addr_u.is_empty() {
+                uncovered_sts.push(u);
+                continue;
+            }
+            let mut late_u = late_operands(s_u);
+            late_u.sort_unstable();
+            late_u.dedup();
+            let mut late_keys_u: Vec<u16> = late_u.iter().map(|&r| rk(false, r as u16)).collect();
+            let urs_u = crate::sync_class::store_uniform_operands(&insns[s_u]);
+            for &(_, u_reg) in &urs_u {
+                let k = rk(true, u_reg);
+                if !late_keys_u.contains(&k) {
+                    late_keys_u.push(k);
+                }
+            }
+            let cover_v = uncovered_sts
+                .iter()
+                .copied()
+                .filter(|&v| {
+                    let s_v = uses[v].setters[0];
+                    if s_v <= s_u {
+                        return false;
+                    }
+                    if !(insns[s_v].guard.is_none() || insns[s_v].guard == insns[s_u].guard) {
+                        return false;
+                    }
+                    if !straight_bb(s_u, s_v) {
+                        return false;
+                    }
+                    if insns[s_v].guard.is_some()
+                        && (s_u..s_v).any(|k| {
+                            !crate::sync_class::never_executes(&insns[k])
+                                && (guard_key[s_u].is_some_and(|gk| writes[k].contains(&gk))
+                                    || guard_key[s_v].is_some_and(|gk| writes[k].contains(&gk))
+                                    || writes_any_pred(&insns[k], &writes[k]))
+                        })
+                    {
+                        return false;
+                    }
+                    if ((s_u + 1)..=s_v).any(|k| {
+                        !crate::sync_class::never_executes(&insns[k])
+                            && writes[k].iter().any(|w| late_keys_u.contains(w))
+                    }) {
+                        return false;
+                    }
+                    let mut addr_v = store_addr_gprs(&insns[s_v]);
+                    addr_v.sort_unstable();
+                    addr_v.dedup();
+                    if addr_v != addr_u
+                        || crate::sync_class::store_uniform_operands(&insns[s_v]) != urs_u
+                    {
+                        return false;
+                    }
+                    !uses[u].waiters.iter().any(|&w| w > s_u && w <= s_v)
+                        && uses[u].waiters.iter().all(|&w| {
+                            can_wait[w]
+                                && !insns[w].hand_sched
+                                && !crate::sync_class::never_executes(&insns[w])
+                        })
+                        && uses[u]
+                            .waiters
+                            .iter()
+                            .all(|&w| uses[v].waiters.contains(&w) || (w > s_v && straight_bb(s_v, w)))
+                })
+                .min_by_key(|&v| uses[v].setters[0]);
+            if let Some(v) = cover_v {
+                let s_v = uses[v].setters[0];
+                let extra_w: Vec<usize> = uses[u]
+                    .waiters
+                    .iter()
+                    .copied()
+                    .filter(|w| !uses[v].waiters.contains(w))
+                    .collect();
+                for w in extra_w {
+                    uses[v].waiters.push(w);
+                    if w > s_v {
+                        uses[v].segs.push((s_v, w));
+                    }
+                }
+                uses[v].waiters.sort_unstable();
+                uses[v].waiters.dedup();
+                covered.push(u);
+            } else {
+                uncovered_sts.push(u);
+            }
+        }
+    }
+
     // ---- CUBIT_LOAD_COVER, the sharing: the read barrier of a `SYNCS.ARRIVE` in front of a
     // backward branch is coloured over its part BEHIND the arrive (see `load_cover`); whether
     // the paths through the branch are covered is decided behind the colouring ----
@@ -7423,10 +8268,140 @@ fn reallocate_barriers_in(
     let mut occ = vec![0u8; n];
     let mut assigned: Vec<u8> = vec![7; uses.len()];
     let mut mufu_stl_coalesced: Vec<usize> = Vec::new();
+    // CR15-3c (`sm_10x` Mode A): straight-line `STS :R` (`5 <= m_idx - s_u <= 16`) coalesced
+    // onto post-dominating `MEMBAR.ALL.CTA :R -> FENCE.VIEW.ASYNC* [B..b..]`, keeping the
+    // final 4 stores (`m_idx - s_u <= 4`) disjoint from `MEMBAR :R` (`BUG-5`) and freeing `SB0`.
+    let mut sts_membar_coal: Vec<Option<(usize, usize)>> = vec![None; uses.len()];
+    let mut sts_membar_coalesced: Vec<usize> = Vec::new();
+    if sm10x_mode_a {
+        if let Some(c) = cfg.as_ref() {
+            let membar_uses: Vec<(usize, usize)> = (0..uses.len())
+                .filter_map(|v| {
+                    if !uses[v].is_rb
+                        || pin_of[v].is_some()
+                        || uses[v].setters.len() != 1
+                        || uses[v].waiters.len() != 1
+                    {
+                        return None;
+                    }
+                    let m = uses[v].setters[0];
+                    let f = m + 1;
+                    if f >= n || uses[v].waiters[0] != f {
+                        return None;
+                    }
+                    if insns[m].opcode == "MEMBAR"
+                        && insns[m].opcode_full.contains("CTA")
+                        && insns[f].opcode == "FENCE"
+                        && insns[f].opcode_full.contains("VIEW.ASYNC")
+                        && !guarded[m]
+                        && !guarded[f]
+                        && !crate::sync_class::never_executes(&insns[m])
+                        && !crate::sync_class::never_executes(&insns[f])
+                        && !insns[m].hand_sched
+                        && !insns[f].hand_sched
+                    {
+                        Some((v, m))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for u in 0..uses.len() {
+                if !uses[u].is_rb
+                    || pin_of[u].is_some()
+                    || uses[u].setters.len() != 1
+                    || covered.contains(&u)
+                    || not_written.contains(&u)
+                {
+                    continue;
+                }
+                let s_u = uses[u].setters[0];
+                if insns[s_u].opcode != "STS"
+                    || guarded[s_u]
+                    || crate::sync_class::never_executes(&insns[s_u])
+                    || insns[s_u].hand_sched
+                {
+                    continue;
+                }
+                let mut late_keys: Vec<u16> = store_data_gprs(&insns[s_u])
+                    .into_iter()
+                    .map(|r| rk(false, r as u16))
+                    .collect();
+                for r in store_addr_gprs(&insns[s_u]) {
+                    let k = rk(false, r as u16);
+                    if !late_keys.contains(&k) {
+                        late_keys.push(k);
+                    }
+                }
+                if let Some((v_mb, m_idx)) = membar_uses.iter().copied().find(|&(_, m)| {
+                    m >= s_u + 5
+                        && m <= s_u + 16
+                        && (s_u..=m).all(|k| {
+                            c.succ[k].len() == 1
+                                && c.succ[k][0] == k + 1
+                                && c.pred[k + 1].len() == 1
+                                && c.pred[k + 1][0] == k
+                                && !guarded[k]
+                                && !crate::sync_class::never_executes(&insns[k])
+                                && !is_cfg_break_op(&insns[k].opcode)
+                        })
+                        && uses[u].waiters.iter().all(|&w| w > m || w < s_u)
+                        && !((s_u + 1)..=m).any(|k| {
+                            !crate::sync_class::never_executes(&insns[k])
+                                && writes[k].iter().any(|w| late_keys.contains(w))
+                        })
+                }) {
+                    sts_membar_coal[u] = Some((v_mb, m_idx));
+                }
+            }
+        }
+    }
     let mut inject_wait = vec![0u8; n];
     let mut over_uses: Vec<(bool, usize, Flight)> = Vec::new();
     let mut coloured: Vec<((bool, usize), u8, Flight)> = Vec::new();
     let mut by_kind: Vec<(bool, usize)> = Vec::new();
+    let has_ldgdepbar = insns.iter().any(|ins| ins.opcode == "LDGDEPBAR");
+    let wide_kind_pre = kind_back.and_then(|_| effective_sb_kind(table)) == Some(SbKind::Wide);
+    let no_early_alias_pre = sb_no_early_alias(table, has_ldgdepbar);
+    let dram_wave_on = !sm10x_mode_a
+        && (sm120_v5 || (wide_kind_pre && no_early_alias_pre))
+        && crate::sb_dealias::dram_wave_coalesce_request().unwrap_or(false);
+    let wave_sb5: Vec<Option<usize>> = if let (true, Some(c)) = (dram_wave_on, &cfg) {
+        let d_view: Vec<crate::sb_dealias::DealiasUse> = uses
+            .iter()
+            .map(|x| crate::sb_dealias::DealiasUse {
+                setters: x.setters.clone(),
+                waiters: x.waiters.clone(),
+                is_rb: x.is_rb,
+                segs: x.segs.clone(),
+            })
+            .collect();
+        crate::sb_dealias::dram_wave_uses(
+            insns,
+            c,
+            &ltop,
+            &lback,
+            &d_view,
+            &pin_of,
+            &covered,
+            &not_written,
+        )
+    } else {
+        Vec::new()
+    };
+    // CR17-R3 / CR17-R4: loops containing `DRAM_W` (`LDG`/`LD`) or `wave_sb5` keep `SB5` reserved
+    // off `LDS`/`MUFU` (and non-`DRAM_W` uses inside `wave_loops`). Hoisted above `sm120_v5` so
+    // BOTH `Wide` and post-`wait_drained` `CR17-R3` (including `v5`) share the exact `dram_loops` set.
+    let dram_loops: std::collections::HashSet<usize> = if lds_debatch_on || !wave_sb5.is_empty() {
+        insns
+            .iter()
+            .enumerate()
+            .filter(|&(_, ins)| matches!(ins.opcode.as_str(), "LDG" | "LD"))
+            .filter_map(|(k, _)| (k < ltop.len() && ltop[k] != usize::MAX).then_some(ltop[k]))
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     if let (true, Some(c)) = (sm120_v5, &cfg) {
         // `CUBIT_SB_SM120=v5` (`SM120_BEAT_VENDOR_SPEC.md` Rule 3):
         //  1. Prune CFG-dominated dead prologue-waiters before colouring.
@@ -7474,6 +8449,7 @@ fn reallocate_barriers_in(
             &pin_of,
             &covered,
             &not_written,
+            &wave_sb5,
             sb0_reserved,
         );
     } else {
@@ -7510,7 +8486,27 @@ fn reallocate_barriers_in(
     if cfg.is_some() && !sb_long_keep {
         // (CUBIT_SYNC_CLASSES, occupancy by execution paths: the long-lived uses first, then in text order)
         let span_of = |u: usize| -> usize { uses[u].segs.iter().map(|&(a, b)| b - a + 1).sum() };
-        order.sort_by_key(|&u| (span_of(u) <= 64, uses[u].segs[0].0));
+        if sm10x_mode_a {
+            order.sort_by_key(|&u| {
+                let short = span_of(u) <= 64 || sts_membar_coal[u].is_some();
+                // Under CR15-3c, colour non-coalesced uses (including final-4 `STS :R`s) before
+                // `MEMBAR.ALL.CTA :R` (preserving `BUG-5` disjointness) and colour coalesced
+                // early `STS :R`s right after `MEMBAR.ALL.CTA :R`.
+                let coal_rank: u8 = if sts_membar_coal[u].is_some() {
+                    2
+                } else if uses[u].is_rb
+                    && uses[u].setters.len() == 1
+                    && insns[uses[u].setters[0]].opcode == "MEMBAR"
+                {
+                    1
+                } else {
+                    0
+                };
+                (short, coal_rank, uses[u].segs[0].0)
+            });
+        } else {
+            order.sort_by_key(|&u| (span_of(u) <= 64, uses[u].segs[0].0));
+        }
         if cover {
             // CUBIT_LOAD_COVER: a word's read barrier takes its scoreboard in front of its write
             // barrier (the vendor: `[R5:W4] LDS.U16` -- the read barrier on the free scoreboard,
@@ -7547,12 +8543,121 @@ fn reallocate_barriers_in(
     // CUBIT_SB_KIND (see `SbKind`): the clause's value, the occupancy by kind it reads, the forms
     // of the global loads, and what the trial is told of this run
     let kind_mode: Option<SbKind> = kind_back.and_then(|_| effective_sb_kind(table));
-    let no_early_alias = sb_no_early_alias(table);
+    let no_early_alias = sb_no_early_alias(table, has_ldgdepbar);
+    // CR16-R3 / CR17-R2 / CR17-R3: identify loops whose SB0 carries `:R0` so non-global `wb`
+    // (and `DRAM_W` under `Wide + NEA`) keep SB0 free for `:R0` instead of cross-aliasing.
+    let loops_with_sb0_rb: std::collections::HashSet<usize> = if kind_mode == Some(SbKind::Wide)
+        && (shfl_sts_elide || (!sm10x_mode_a && (no_early_alias || lds_debatch_on)))
+    {
+        (0..uses.len())
+            .filter(|&v| {
+                uses[v].is_rb
+                    && !covered.contains(&v)
+                    && !not_written.contains(&v)
+                    && pin_of[v].is_none_or(|p| p == 0)
+            })
+            .flat_map(|v| uses[v].setters.iter().copied())
+            .filter_map(|s| (s < ltop.len() && ltop[s] != usize::MAX).then_some(ltop[s]))
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    // CR17-R4: loops containing `wave_sb5` keep `SB5` reserved off non-`DRAM_W` uses.
+    let wave_loops: std::collections::HashSet<usize> = wave_sb5
+        .iter()
+        .enumerate()
+        .filter(|&(_, w)| w.is_some())
+        .flat_map(|(v, _)| uses[v].setters.iter().copied())
+        .filter_map(|s| (s < ltop.len() && ltop[s] != usize::MAX).then_some(ltop[s]))
+        .collect();
     let has_tcgen05 = sm10x_mode_a && insns.iter().any(is_tcgen05_async_rb);
     let mut kocc: Option<KindOcc> = (kind_mode.is_some() || sb_dealias_on).then(|| KindOcc::new(n));
     let mut g_forms: Vec<String> = Vec::new();
+    // CR17-R4: under `Wide + NEA + CUBIT_DRAM_WAVE_COALESCE=1`, pre-assign all tagged K-loop
+    // `DRAM_W` wave uses onto `SB5` before the main colouring loop so `:R` and `LDS`/`MUFU` see
+    // `SB5` occupied across the waves and stay cleanly off `SB5`.
+    // CR17-R4: never stomp `SB5` when any active pinned use (`pin_of[v] == Some(5)`) overlaps
+    // `uses[u].segs` or shares a setter with `u`.
+    if dram_wave_on && kind_mode == Some(SbKind::Wide) && wave_sb5.iter().any(|w| w.is_some()) {
+        // Also collect PCs where a `hand_sched` instruction's `W5`/`R5` may be live on any CFG
+        // path (including pairs whose waiter is also `hand_sched`, which sit outside `pin_of`).
+        let mut hand_sb5_live = vec![false; n];
+        if let Some(c) = cfg.as_ref() {
+            let mut work: Vec<usize> = (0..n)
+                .filter(|&k| {
+                    insns[k].hand_sched
+                        && !crate::sync_class::never_executes(&insns[k])
+                        && (insns[k].ctrl.write_bar == 5 || insns[k].ctrl.read_bar == 5)
+                })
+                .collect();
+            for &h in &work {
+                hand_sb5_live[h] = true;
+            }
+            while let Some(k) = work.pop() {
+                for &s in &c.succ[k] {
+                    if hand_sb5_live[s] {
+                        continue;
+                    }
+                    let drained = !guarded[s]
+                        && !crate::sync_class::never_executes(&insns[s])
+                        && (insns[s].ctrl.wait_mask & (1 << 5)) != 0;
+                    hand_sb5_live[s] = true;
+                    if !drained {
+                        work.push(s);
+                    }
+                }
+            }
+        }
+        for (k, &live) in hand_sb5_live.iter().enumerate() {
+            if live {
+                occ[k] |= 1 << 5;
+            }
+        }
+        for &u in &order {
+            if wave_sb5.get(u).copied().flatten().is_none()
+                || pin_of[u].is_some()
+                || covered.contains(&u)
+                || not_written.contains(&u)
+            {
+                continue;
+            }
+            let pin5_conflict = (0..uses.len()).any(|v| {
+                v != u
+                    && pin_of[v] == Some(5)
+                    && !covered.contains(&v)
+                    && !not_written.contains(&v)
+                    && (uses[v]
+                        .segs
+                        .iter()
+                        .any(|&(a, e)| uses[u].segs.iter().any(|&(c0, c1)| a <= c1 && c0 <= e))
+                        || uses[v].setters.iter().any(|s| uses[u].setters.contains(s)))
+            }) || uses[u]
+                .segs
+                .iter()
+                .any(|&(a, e)| (a..=e.min(n.saturating_sub(1))).any(|k| hand_sb5_live[k]));
+            if pin5_conflict {
+                continue;
+            }
+            let b = 5u8;
+            let sidx = idxset(&uses[u].segs);
+            assigned[u] = b;
+            for &i in &sidx {
+                occ[i] |= 1 << b;
+            }
+            if let Some(k) = kocc.as_mut() {
+                let f = global_form(insns, &uses[u].setters, &mut g_forms);
+                k.mark(&sidx, b, false, f);
+            }
+            if trial || const_keep.is_some() {
+                coloured.push(((false, uses[u].setters[0]), b, uses[u].segs.clone()));
+            }
+        }
+    }
     for &u in &order {
-        let sidx = idxset(&uses[u].segs);
+        if assigned[u] < NUM_BARRIERS as u8 && pin_of[u].is_none() {
+            continue;
+        }
+        let mut sidx = idxset(&uses[u].segs);
         if let Some(b) = pin_of[u] {
             if let Some(k) = kocc.as_mut() {
                 let f = if uses[u].is_rb { 0 } else { global_form(insns, &uses[u].setters, &mut g_forms) };
@@ -8002,35 +9107,182 @@ fn reallocate_barriers_in(
         }
         // (a read barrier that JOINS the low scoreboards under `wide` keeps no scoreboard busy)
         let mut rb_joins = false;
+        let mut sts_mb_commit: Option<(usize, usize)> = None;
+        let mut short_wb_commit: Option<usize> = None;
+        // CR15-3b (`sm_10x` Mode A): unguarded self-drain scoreboard handoff at sole setter `s_u`.
+        // On Blackwell SASS `[B..b..]` drains `b` at issue strictly before `:R{b}` / `:W{b}`
+        // increments `b`; when every active use `v` on `b` covering `s_u` drains unconditionally
+        // at `s_u` without remaining live past `s_u`, `u` may reuse `b` cleanly.
+        let self_drain_eligible = sm10x_mode_a
+            && uses[u].setters.len() == 1
+            && !guarded[s_u]
+            && !crate::sync_class::never_executes(&insns[s_u])
+            && uses[u].segs.iter().all(|&(a, e)| !(a < s_u && s_u <= e));
+        let self_drain_handoff = |b: u8| -> bool {
+            let busy_at_su = occ[s_u]
+                | kocc.as_ref().map_or(0, |k| {
+                    if uses[u].is_rb {
+                        k.global[s_u]
+                    } else if kind_mode == Some(SbKind::Wide) {
+                        k.rb[s_u]
+                    } else {
+                        0
+                    }
+                });
+            if !self_drain_eligible || (own_other & (1 << b)) != 0 || (busy_at_su & (1 << b)) == 0 {
+                return false;
+            }
+            if !sidx.iter().all(|&i| i == s_u || (occ[i] & (1 << b)) == 0) {
+                return false;
+            }
+            if let Some(k) = kocc.as_ref() {
+                if uses[u].is_rb {
+                    if !sidx.iter().all(|&i| i == s_u || (k.global[i] & (1 << b)) == 0) {
+                        return false;
+                    }
+                } else if kind_mode == Some(SbKind::Wide)
+                    && !sidx.iter().all(|&i| i == s_u || (k.rb[i] & (1 << b)) == 0)
+                {
+                    return false;
+                }
+            }
+            let mut saw_drain = false;
+            for v in 0..uses.len() {
+                if v == u
+                    || assigned[v] != b
+                    || covered.contains(&v)
+                    || not_written.contains(&v)
+                {
+                    continue;
+                }
+                if !uses[v].segs.iter().any(|&(a, e)| a <= s_u && s_u <= e) {
+                    continue;
+                }
+                if uses[v].setters.contains(&s_u) || !uses[v].waiters.contains(&s_u) {
+                    return false;
+                }
+                if uses[v].segs.iter().any(|&(a, e)| a <= s_u && e > s_u) {
+                    return false;
+                }
+                if let Some(c) = cfg.as_ref() {
+                    if c.succ[s_u]
+                        .iter()
+                        .any(|&sc| uses[v].segs.iter().any(|&(a, e)| a <= sc && sc <= e))
+                    {
+                        return false;
+                    }
+                } else if uses[v].segs.iter().any(|&(a, e)| a <= s_u + 1 && s_u < e) {
+                    return false;
+                }
+                saw_drain = true;
+            }
+            saw_drain && cuts_assigned_p04e(b, false) == 0 && early_wait_cut(b) == 0
+        };
+        // CR17-R2 (`!sm10x_mode_a && no_early_alias`): `DRAM_W` vs `:R` isolation (`SB0` kept
+        // free for `:R0` in `:R0` loops) and short-on-long `LDG` anti-aliasing (`span <= 16` vs
+        // overlapping `span >= 48` with `v_wmin > u_wmin + 15`).
+        let cr17_r2_on = !sm10x_mode_a && kind_mode == Some(SbKind::Wide) && no_early_alias;
+        let u_smax_dram = uses[u].setters.iter().copied().max().unwrap_or(0);
+        let u_wmin_dram = uses[u].waiters.iter().copied().filter(|&w| w > u_smax_dram).min();
+        let u_span_dram = u_wmin_dram.map(|w| w.saturating_sub(u_smax_dram));
+        let dram_avoid_sb0 = cr17_r2_on
+            && !uses[u].is_rb
+            && gform != 0
+            && uses[u]
+                .setters
+                .iter()
+                .any(|&s| s < ltop.len() && loops_with_sb0_rb.contains(&ltop[s]));
+        let short_on_long_ldg = |b: u8| -> bool {
+            if !cr17_r2_on || uses[u].is_rb || gform == 0 {
+                return false;
+            }
+            let (Some(wu), Some(su_span)) = (u_wmin_dram, u_span_dram) else {
+                return false;
+            };
+            if su_span > 16 && su_span < 48 {
+                return false;
+            }
+            (0..uses.len()).any(|v| {
+                if v == u
+                    || uses[v].is_rb
+                    || assigned[v] != b
+                    || covered.contains(&v)
+                    || not_written.contains(&v)
+                    || !uses[v].setters.iter().any(|&s| matches!(insns[s].opcode.as_str(), "LDG" | "LD"))
+                    || !uses[v].segs.iter().any(|&(a0, a1)| uses[u].segs.iter().any(|&(b0, b1)| a0 <= b1 && b0 <= a1))
+                {
+                    return false;
+                }
+                let sv = uses[v].setters.iter().copied().max().unwrap_or(0);
+                let Some(wv) = uses[v].waiters.iter().copied().filter(|&w| w > sv).min() else {
+                    return false;
+                };
+                let sv_span = wv.saturating_sub(sv);
+                (su_span <= 16 && sv_span >= 48 && wv > wu.saturating_add(15))
+                    || (su_span >= 48 && sv_span <= 16 && wu > wv.saturating_add(15))
+            })
+        };
         if let (Some(mode), Some(k)) = (by_clause, kocc.as_ref()) {
             let wide = mode == SbKind::Wide;
             let free_on = |b: &u8| own_other & (1 << *b) == 0 && sidx.iter().all(|&i| occ[i] & (1 << *b) == 0);
             chosen = if !uses[u].is_rb {
                 // (G) the highest free scoreboard -- `wide`: that carries no read barrier either
+                // Under `sm_10x` Mode A (`CR15-3b`), `LDG` `wb` also allows and prefers an
+                // unguarded self-drain scoreboard handoff at `s_u`. Under `CR17-R2`, short
+                // `DRAM_W` (`span <= 16`) may also self-drain a non-long-LDG scoreboard, and
+                // in-loop `DRAM_W` avoids stealing `SB0` from `:R0`.
+                let is_ldg_wb = sm10x_mode_a && uses[u].setters.len() == 1 && insns[s_u].opcode == "LDG";
+                let short_sd_ok = cr17_r2_on
+                    && gform != 0
+                    && uses[u].setters.len() == 1
+                    && u_span_dram.is_some_and(|sp| sp <= 16);
                 if is_p04e_wb {
                     (lowest..NUM_BARRIERS as u8)
                         .rev()
-                        .filter(|b| free_on(b) && (!wide || sidx.iter().all(|&i| k.rb[i] & (1 << *b) == 0)))
+                        .filter(|b| {
+                            if dram_avoid_sb0 && *b == 0 {
+                                return false;
+                            }
+                            (free_on(b) && (!wide || sidx.iter().all(|&i| k.rb[i] & (1 << *b) == 0)))
+                                || (is_ldg_wb && self_drain_handoff(*b))
+                                || (short_sd_ok
+                                    && self_drain_handoff(*b)
+                                    && !short_on_long_ldg(*b)
+                                    && (!wide || sidx.iter().all(|&i| k.rb[i] & (1 << *b) == 0)))
+                        })
                         .min_by_key(|&b| {
                             let c = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
-                            (c > 0, c, std::cmp::Reverse(b))
+                            let pref_sd = is_ldg_wb && self_drain_handoff(b);
+                            (short_on_long_ldg(b), c > 0, c, !pref_sd, std::cmp::Reverse(b))
                         })
                 } else {
-                    (lowest..NUM_BARRIERS as u8).rev().find(|b| free_on(b) && (!wide || sidx.iter().all(|&i| k.rb[i] & (1 << *b) == 0)))
+                    (lowest..NUM_BARRIERS as u8).rev().find(|b| {
+                        !(dram_avoid_sb0 && *b == 0)
+                            && free_on(b)
+                            && (!wide || sidx.iter().all(|&i| k.rb[i] & (1 << *b) == 0))
+                    })
                 }
             } else if wide && is_membar_rb {
-                // sm_10x Mode A (`BUG-5`): colour `MEMBAR.ALL.CTA :R` disjoint from pending store
-                // (`STS`) read barriers so the immediately following `FENCE.VIEW.ASYNC.S` never
-                // synchronously drains preceding shared-memory stores.
+                // sm_10x Mode A (`BUG-5` + `CR15-3c`): colour `MEMBAR.ALL.CTA :R` disjoint from
+                // pending non-coalesced store (`STS`) read barriers so `FENCE.VIEW.ASYNC.S` never
+                // synchronously drains the final stores; among clean SBs prefer one that cleanly
+                // accommodates the most coalescable early straight-line `STS :R` uses.
                 let fence_i = (s_u + 1).min(n - 1);
                 let mut store_rb_mask = 0u8;
+                let mut coal_sts: Vec<usize> = Vec::new();
                 for v in 0..uses.len() {
                     if v == u
                         || !uses[v].is_rb
-                        || assigned[v] >= NUM_BARRIERS as u8
                         || covered.contains(&v)
                         || not_written.contains(&v)
                     {
+                        continue;
+                    }
+                    if sts_membar_coal[v] == Some((u, s_u)) {
+                        coal_sts.push(uses[v].setters[0]);
+                        continue;
+                    }
+                    if assigned[v] >= NUM_BARRIERS as u8 {
                         continue;
                     }
                     if uses[v].setters.iter().any(|&s| is_store(insns[s].opcode.as_str()))
@@ -8042,17 +9294,57 @@ fn reallocate_barriers_in(
                         store_rb_mask |= 1 << assigned[v];
                     }
                 }
+                let s_drains_cleanly = |s_v: usize, b: u8| -> bool {
+                    if ((s_v + 1)..=fence_i).any(|i| k.global[i] & (1 << b) != 0) {
+                        return false;
+                    }
+                    if k.global[s_v] & (1 << b) == 0 {
+                        return true;
+                    }
+                    let mut saw = false;
+                    for w in 0..uses.len() {
+                        if assigned[w] != b || covered.contains(&w) || not_written.contains(&w) {
+                            continue;
+                        }
+                        if !uses[w].segs.iter().any(|&(a, e)| a <= s_v && s_v <= e) {
+                            continue;
+                        }
+                        if uses[w].setters.contains(&s_v)
+                            || !uses[w].waiters.contains(&s_v)
+                            || uses[w].segs.iter().any(|&(a, e)| a <= s_v && e > s_v)
+                        {
+                            return false;
+                        }
+                        if let Some(c) = cfg.as_ref() {
+                            if c.succ[s_v]
+                                .iter()
+                                .any(|&sc| uses[w].segs.iter().any(|&(a, e)| a <= sc && sc <= e))
+                            {
+                                return false;
+                            }
+                        } else if uses[w].segs.iter().any(|&(a, e)| a <= s_v + 1 && s_v < e) {
+                            return false;
+                        }
+                        saw = true;
+                    }
+                    saw
+                };
                 rb_joins = false;
                 (lowest..NUM_BARRIERS as u8)
                     .filter(|&b| own_other & (1 << b) == 0)
                     .min_by_key(|&b| {
                         let cut = cuts_assigned_p04e(b, false);
+                        let coal_miss = coal_sts
+                            .iter()
+                            .filter(|&&s_v| !s_drains_cleanly(s_v, b))
+                            .count();
                         (
                             store_rb_mask & (1 << b) != 0,
                             cut > 0,
                             cut,
                             occ[fence_i] & (1 << b) != 0,
                             k.rb[s_u] & (1 << b) != 0,
+                            coal_miss,
                             b,
                         )
                     })
@@ -8235,15 +9527,69 @@ fn reallocate_barriers_in(
                                 .any(|&(a0, a1)| uses[u].segs.iter().any(|&(b0, b1)| a0 <= b1 && b0 <= a1))
                     })
                 };
-                let low = stl_pick.or_else(|| {
+                // CR15-3c (`sm_10x` Mode A): straight-line `STS :R` (`5 <= m_idx - s_u <= 16`)
+                // coalesces onto post-dominating `MEMBAR.ALL.CTA :R -> FENCE [B..b..]` freeing `SB0`.
+                // Deferred commit (`sts_mb_commit`) mutates `uses[u]`/`sidx` only when selected.
+                let sts_mb_pick: Option<u8> = if stl_pick.is_none() {
+                    sts_membar_coal[u].and_then(|(v_mb, m_idx)| {
+                        let b = assigned[v_mb];
+                        let fence_i = m_idx + 1;
+                        if b >= NUM_BARRIERS as u8 || b < lowest || (own_other & (1 << b)) != 0 {
+                            return None;
+                        }
+                        if k.global[fence_i] & (1 << b) != 0 {
+                            return None;
+                        }
+                        // Allow sharing `MEMBAR`'s `b` across an in-flight global load on `b` only
+                        // when that global load drains strictly inside `(s_u..fence_i)` (so
+                        // `FENCE [B..b..]` never cuts it early and `STS :R` is short local store).
+                        let global_spans_fence = (0..uses.len()).any(|v| {
+                            v != u
+                                && !uses[v].is_rb
+                                && assigned[v] == b
+                                && !covered.contains(&v)
+                                && !not_written.contains(&v)
+                                && uses[v].setters.iter().any(|&s| matches!(insns[s].opcode.as_str(), "LDG" | "LD"))
+                                && uses[v].segs.iter().any(|&(a, e)| a <= fence_i && e >= fence_i)
+                        });
+                        if global_spans_fence {
+                            return None;
+                        }
+                        let cut_at_fence = (0..uses.len()).any(|v| {
+                            v != u
+                                && assigned[v] == b
+                                && !covered.contains(&v)
+                                && !not_written.contains(&v)
+                                && ((!uses[v].is_rb
+                                    && uses[v].setters.iter().any(|&s| is_p04e_long_wb(&insns[s])))
+                                    || (has_tcgen05
+                                        && uses[v].is_rb
+                                        && uses[v].setters.iter().any(|&s| is_syncs_phasechk(&insns[s]))))
+                                && seg_cut(&uses[v], fence_i) > 0
+                        });
+                        if cut_at_fence {
+                            return None;
+                        }
+                        sts_mb_commit = Some((v_mb, fence_i));
+                        Some(b)
+                    })
+                } else {
+                    None
+                };
+                let low = stl_pick.or(sts_mb_pick).or_else(|| {
                     if no_early_alias {
                         (lowest..NUM_BARRIERS as u8)
-                            .filter(|b| own_other & (1 << *b) == 0 && sidx.iter().all(|&i| k.global[i] & (1 << *b) == 0))
+                            .filter(|b| {
+                                (own_other & (1 << *b) == 0
+                                    && sidx.iter().all(|&i| k.global[i] & (1 << *b) == 0))
+                                    || (is_short_store_rb && self_drain_handoff(*b))
+                            })
                             .min_by_key(|&b| {
                                 let c = cuts_assigned_p04e(b, false);
+                                let sd = is_short_store_rb && self_drain_handoff(b);
                                 let sa = short_store_alias(b);
-                                let o_busy = is_short_store_rb && !sidx.iter().all(|&i| occ[i] & (1 << b) == 0);
-                                (c > 0, c, sa, o_busy, b)
+                                let o_busy = is_short_store_rb && !sd && !sidx.iter().all(|&i| occ[i] & (1 << b) == 0);
+                                (c > 0, c, !sd, sa, o_busy, b)
                             })
                     } else {
                         (lowest..NUM_BARRIERS as u8).find(|b| own_other & (1 << *b) == 0 && sidx.iter().all(|&i| k.global[i] & (1 << *b) == 0))
@@ -8255,6 +9601,21 @@ fn reallocate_barriers_in(
                 (first_colour..NUM_BARRIERS as u8).find(free_on)
             };
         }
+        // CR17-R3 / CR17-R4: keep `SB5` clear of `LDS`/`LDSM`/`MUFU` inside `DRAM_W` loops
+        // (under `CUBIT_LDS_DEBATCH=1`) and clear of all non-`DRAM_W` `wb` inside `wave_loops`.
+        let avoid_sb5 = !sm10x_mode_a
+            && !uses[u].is_rb
+            && gform == 0
+            && ((lds_debatch_on
+                && uses[u].setters.iter().any(|&s| {
+                    s < ltop.len()
+                        && dram_loops.contains(&ltop[s])
+                        && matches!(insns[s].opcode.as_str(), "LDS" | "LDSM" | "MUFU")
+                }))
+                || uses[u]
+                    .setters
+                    .iter()
+                    .any(|&s| s < ltop.len() && wave_loops.contains(&ltop[s])));
         if chosen.is_none() && by_clause.is_none() {
             if is_p04e_wb {
                 // Gap B symmetric coalescing: when a short `MUFU` `wb` (`<= 12` insns) is
@@ -8313,22 +9674,153 @@ fn reallocate_barriers_in(
                         }
                     }
                 }
+                let keep_wb_off_sb0 = (shfl_sts_elide
+                    && !uses[u].is_rb
+                    && kind_mode == Some(SbKind::Wide)
+                    && uses[u]
+                        .setters
+                        .iter()
+                        .any(|&s| s < ltop.len() && loops_with_sb0_rb.contains(&ltop[s])))
+                    || dram_avoid_sb0;
+                let wb_start = if keep_wb_off_sb0 {
+                    first_colour.max(1)
+                } else {
+                    first_colour
+                };
+                let avoid_rb_sb0 = !sm10x_mode_a
+                    && !uses[u].is_rb
+                    && kind_mode == Some(SbKind::Wide)
+                    && no_early_alias;
+                let rb_busy_on = |b: u8| -> bool {
+                    avoid_rb_sb0
+                        && kocc
+                            .as_ref()
+                            .is_some_and(|k| sidx.iter().any(|&i| k.rb[i] & (1 << b) != 0))
+                };
                 chosen = mufu_stl_pick.or_else(|| {
-                    (first_colour..NUM_BARRIERS as u8)
+                    (wb_start..NUM_BARRIERS as u8)
                         .filter(|&b| own_other & (1 << b) == 0 && sidx.iter().all(|&i| occ[i] & (1 << b) == 0))
                         .min_by_key(|&b| {
                             let c = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
                             let pref = if sm10x_mode_a { NUM_BARRIERS as u8 - 1 - b } else { b };
-                            (c > 0, c, pref)
+                            (avoid_sb5 && b == 5, rb_busy_on(b), c > 0, c, pref)
                         })
                 });
             } else if no_early_alias {
-                chosen = (first_colour..NUM_BARRIERS as u8)
+                let keep_wb_off_sb0 = (shfl_sts_elide
+                    && !uses[u].is_rb
+                    && kind_mode == Some(SbKind::Wide)
+                    && uses[u]
+                        .setters
+                        .iter()
+                        .any(|&s| s < ltop.len() && loops_with_sb0_rb.contains(&ltop[s])))
+                    || dram_avoid_sb0;
+                let wb_start = if keep_wb_off_sb0 {
+                    first_colour.max(1)
+                } else {
+                    first_colour
+                };
+                let avoid_rb_sb0 = !sm10x_mode_a
+                    && !uses[u].is_rb
+                    && kind_mode == Some(SbKind::Wide)
+                    && no_early_alias;
+                let rb_busy_on = |b: u8| -> bool {
+                    avoid_rb_sb0
+                        && kocc
+                            .as_ref()
+                            .is_some_and(|k| sidx.iter().any(|&i| k.rb[i] & (1 << b) != 0))
+                };
+                let sb0_last = lds_debatch_on
+                    && !uses[u].is_rb
+                    && uses[u]
+                        .setters
+                        .iter()
+                        .any(|&s| s < ltop.len() && loops_with_sb0_rb.contains(&ltop[s]));
+                chosen = (wb_start..NUM_BARRIERS as u8)
                     .filter(|&b| own_other & (1 << b) == 0 && sidx.iter().all(|&i| occ[i] & (1 << b) == 0))
                     .min_by_key(|&b| {
                         let c = cuts_assigned_p04e(b, false);
-                        (c > 0, c, b)
+                        (avoid_sb5 && b == 5, sb0_last && b == 0, rb_busy_on(b), c > 0, c, b)
                     });
+            } else if shfl_sts_elide && !uses[u].is_rb && kind_mode == Some(SbKind::Wide) {
+                // CR16-R3 (`CUBIT_SHFL_STS_RB_ELIDE=1`): under `Wide`, keep non-global `wb` uses
+                // (`LDS`/`MUFU`/`SHFL`/`LDC`) off `SB0` (`first_colour.max(1)`) whenever `SB0`
+                // carries `:R0` in the loop, prefer scoreboards free of BOTH `occ` and `k.rb`, and
+                // anti-alias `MUFU`/`SHFL` off overlapping `LDS`/`LDSM` whose consumer is later.
+                let keep_wb_off_sb0 = uses[u]
+                    .setters
+                    .iter()
+                    .any(|&s| s < ltop.len() && loops_with_sb0_rb.contains(&ltop[s]));
+                let wb_start = if keep_wb_off_sb0 {
+                    first_colour.max(1)
+                } else {
+                    first_colour
+                };
+                let is_mufu_shfl_wb = uses[u]
+                    .setters
+                    .iter()
+                    .all(|&s| matches!(insns[s].opcode.as_str(), "MUFU" | "SHFL"));
+                let rb_busy_on = |b: u8| -> bool {
+                    kocc.as_ref()
+                        .is_some_and(|k| sidx.iter().any(|&i| k.rb[i] & (1 << b) != 0))
+                };
+                let lds_cut_on = |b: u8| -> usize {
+                    if !is_mufu_shfl_wb {
+                        return 0;
+                    }
+                    (0..uses.len())
+                        .filter(|&v| {
+                            v != u
+                                && !uses[v].is_rb
+                                && assigned[v] == b
+                                && !covered.contains(&v)
+                                && !not_written.contains(&v)
+                                && uses[v]
+                                    .setters
+                                    .iter()
+                                    .any(|&s| matches!(insns[s].opcode.as_str(), "LDS" | "LDSM"))
+                                && uses[v].segs.iter().any(|&(a0, a1)| {
+                                    uses[u].segs.iter().any(|&(b0, b1)| a0 <= b1 && b0 <= a1)
+                                })
+                        })
+                        .map(|v| {
+                            crate::sb_dealias::use_mutual_cut(
+                                insns,
+                                &uses[u].setters,
+                                &uses[u].waiters,
+                                &uses[v].setters,
+                                &uses[v].waiters,
+                            )
+                        })
+                        .sum()
+                };
+                chosen = (wb_start..NUM_BARRIERS as u8)
+                    .filter(|&b| own_other & (1 << b) == 0 && sidx.iter().all(|&i| occ[i] & (1 << b) == 0))
+                    .min_by_key(|&b| {
+                        let c = lds_cut_on(b);
+                        (avoid_sb5 && b == 5, rb_busy_on(b), c > 0, c, b)
+                    });
+            } else if lds_debatch_on
+                && !uses[u].is_rb
+                && uses[u]
+                    .setters
+                    .iter()
+                    .any(|&s| matches!(insns[s].opcode.as_str(), "LDS" | "LDSM" | "MUFU"))
+            {
+                // CR17-R3 (`CUBIT_LDS_DEBATCH=1`, gated `regcount >= 64`): prefer `1..=4` first
+                // (keeping `SB0` for `:R0` in loops with `:R0` and keeping `SB5` off `LDS`/`MUFU`
+                // inside any `DRAM_W` loop).
+                let sb0_last = uses[u]
+                    .setters
+                    .iter()
+                    .any(|&s| s < ltop.len() && loops_with_sb0_rb.contains(&ltop[s]));
+                let rb_busy_on = |b: u8| -> bool {
+                    kocc.as_ref()
+                        .is_some_and(|k| sidx.iter().any(|&i| k.rb[i] & (1 << b) != 0))
+                };
+                chosen = (first_colour..NUM_BARRIERS as u8)
+                    .filter(|&b| own_other & (1 << b) == 0 && sidx.iter().all(|&i| occ[i] & (1 << b) == 0))
+                    .min_by_key(|&b| (avoid_sb5 && b == 5, sb0_last && b == 0, rb_busy_on(b), b));
             } else {
                 for b in first_colour..NUM_BARRIERS as u8 {
                     // CUBIT_SB_KIND: never the scoreboard of the other barrier of the use's own word
@@ -8373,6 +9865,112 @@ fn reallocate_barriers_in(
                     if !waiters.is_empty() && waiters.iter().all(|&w| w > last && can_wait[w]) {
                         chosen = Some(assigned[v]);
                         joined = Some((v, BarUse { setters: set, waiters, is_rb: false, segs: crate::cfg_flow::runs(&on) }));
+                    }
+                }
+            }
+        }
+        // CR17-R3 tail-sharing fallback (`CUBIT_LDS_DEBATCH=1`, gated `regcount >= 64`): when all
+        // free scoreboards are occupied, join a same-pipe plain `LDS` scoreboard (not `SB5` inside a
+        // `DRAM_W` loop, and with zero overlapping `:R`) whose earliest forward wait lies at/after
+        // `u`'s earliest wait (closest to `u`'s consumer, matching vendor `W0..W3, W4-tail` layout).
+        if chosen.is_none()
+            && lds_debatch_on
+            && !uses[u].is_rb
+            && uses[u].setters.iter().all(|&s| plain_shared_load(&insns[s]))
+        {
+            let first = uses[u].setters[0];
+            if let (Some(w_u_min), Some(c)) = (
+                uses[u].waiters.iter().copied().filter(|&w| w > first).min(),
+                &cfg,
+            ) {
+                let tail_mate = (0..uses.len())
+                    .filter_map(|v| {
+                        if v == u
+                            || assigned[v] >= NUM_BARRIERS as u8
+                            || uses[v].is_rb
+                            || pin_of[v].is_some()
+                            || covered.contains(&v)
+                            || not_written.contains(&v)
+                            || (own_other & (1 << assigned[v])) != 0
+                            || (avoid_sb5 && assigned[v] == 5)
+                            || !uses[v].setters.iter().all(|&s| plain_shared_load(&insns[s]))
+                            || !uses[v]
+                                .segs
+                                .iter()
+                                .any(|&(a, b)| uses[u].segs.iter().any(|&(c0, c1)| a <= c1 && c0 <= b))
+                        {
+                            return None;
+                        }
+                        if let Some(k) = kocc.as_ref() {
+                            if sidx.iter().any(|&i| (k.rb[i] | k.global[i]) & (1 << assigned[v]) != 0) {
+                                return None;
+                            }
+                        }
+                        let v_last = *uses[v].setters.iter().max()?;
+                        let w_v_min = uses[v].waiters.iter().copied().filter(|&w| w > v_last).min()?;
+                        if w_v_min < w_u_min {
+                            return None;
+                        }
+                        Some((w_v_min - w_u_min, assigned[v], v))
+                    })
+                    .min_by_key(|&(dist, b, v)| (dist, b, v))
+                    .map(|(_, _, v)| v);
+                if let Some(v) = tail_mate {
+                    let mut set: Vec<usize> = uses[v].setters.clone();
+                    set.extend(uses[u].setters.iter().copied());
+                    set.sort_unstable();
+                    set.dedup();
+                    let first_s = set[0];
+                    let last = *set.last().unwrap();
+                    // CR17-R3: `Cfg::first_consumers()` walks ONLY from `c.succ[last]`, so require
+                    // straight-line single-exit/single-entry `(set[0]..last)` with no intervening
+                    // CFG break op and no intervening reader of `gd`, and honour `guarded_reader_settles()`.
+                    let straight_set = (first_s..last).all(|k| {
+                        c.succ[k].len() == 1
+                            && c.succ[k][0] == k + 1
+                            && c.pred[k + 1].len() == 1
+                            && c.pred[k + 1][0] == k
+                            && !is_cfg_break_op(insns[k].opcode.as_str())
+                    }) && !is_cfg_break_op(insns[last].opcode.as_str());
+                    if straight_set
+                        && uses[u].waiters.iter().chain(uses[v].waiters.iter()).all(|&w| w > last)
+                    {
+                        let mut gd: Vec<u16> = set.iter().flat_map(|&g| writes[g].clone()).collect();
+                        gd.sort_unstable();
+                        gd.dedup();
+                        if !((first_s + 1)..=last).any(|k| reads[k].iter().any(|r| gd.contains(r))) {
+                            let guarded_here: Vec<bool> = (0..n)
+                                .map(|j| guarded[j] && !guard_key[j].is_some_and(|k| gd.contains(&k)))
+                                .collect();
+                            let (waiters, on) = c.first_consumers(
+                                &reads,
+                                &writes,
+                                &guarded_here,
+                                &set,
+                                &gd,
+                                guarded_reader_settles(),
+                                &[],
+                            );
+                            let segs = crate::cfg_flow::runs(&on);
+                            let clear = !(0..uses.len()).any(|w| {
+                                w != v
+                                    && w != u
+                                    && assigned[w] == assigned[v]
+                                    && !covered.contains(&w)
+                                    && !not_written.contains(&w)
+                                    && uses[w]
+                                        .segs
+                                        .iter()
+                                        .any(|&(a0, a1)| segs.iter().any(|&(b0, b1)| a0 <= b1 && b0 <= a1))
+                            });
+                            if !waiters.is_empty()
+                                && waiters.iter().all(|&w| w > last && can_wait[w])
+                                && clear
+                            {
+                                chosen = Some(assigned[v]);
+                                joined = Some((v, BarUse { setters: set, waiters, is_rb: false, segs }));
+                            }
+                        }
                     }
                 }
             }
@@ -8440,30 +10038,170 @@ fn reallocate_barriers_in(
         }
         if let (true, Some(mode), Some(k)) = (chosen.is_none() && sb_share, by_clause, kocc.as_ref()) {
             // CUBIT_SB_KIND, no scoreboard free: the ladder -- the busiest scoreboard of the first
-            // step that has one, never the one of the other barrier of the use's own word
+            // step that has one, never the one of the other barrier of the use's own word.
+            // CR17-R2 (`cr17_r2_on`): include `DRAM_W` vs `:R` isolation (`10_000_000`) and
+            // short-on-long `LDG` anti-aliasing (`5_000_000`) in the overflow cost tuple.
             let busiest = |ok: &dyn Fn(u8) -> bool| -> Option<u8> {
-                let mut best: Option<((bool, usize, usize), u8)> = None;
+                let mut best: Option<((u64, bool, usize, usize), u8)> = None;
                 for b in lowest..NUM_BARRIERS as u8 {
                     if own_other & (1 << b) != 0 || !ok(b) { continue; }
                     let free = sidx.iter().filter(|&&i| occ[i] & (1 << b) == 0).count();
                     let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
-                    let key = (cut > 0, cut, free);
+                    let tier_pen: u64 = if cr17_r2_on {
+                        if !uses[u].is_rb && gform != 0 {
+                            let mut p = 0u64;
+                            if (dram_avoid_sb0 && b == 0)
+                                || sidx.iter().any(|&i| k.rb[i] & (1 << b) != 0)
+                            {
+                                p += 10_000_000;
+                            }
+                            if short_on_long_ldg(b) {
+                                p += 5_000_000;
+                            }
+                            p
+                        } else if uses[u].is_rb && sidx.iter().any(|&i| k.global[i] & (1 << b) != 0) {
+                            10_000_000
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let key = (tier_pen, cut > 0, cut, free);
                     if best.is_none_or(|(k, _)| key < k) { best = Some((key, b)); }
                 }
                 best.map(|(_, b)| b)
             };
             let wide = mode == SbKind::Wide;
             if !uses[u].is_rb {
-                // (G) global loads of its own form, then of any form, then (wide) no read barrier
-                chosen = busiest(&|b| sidx.iter().all(|&i| k.other[i] & (1 << b) == 0 && (k.form[i][b as usize] == 0 || k.form[i][b as usize] == gform)))
-                    .or_else(|| busiest(&|b| sidx.iter().all(|&i| k.other[i] & (1 << b) == 0)))
-                    .or_else(|| if wide { busiest(&|b| sidx.iter().all(|&i| k.rb[i] & (1 << b) == 0)) } else { None })
-                    .or_else(|| busiest(&|_| true));
+                // (G) global loads of its own form, then of any form, then (wide) no read barrier.
+                // Under CR17-R2, a short `DRAM_W` (`span <= 16`) avoids sharing a long-horizon
+                // `DRAM_W` scoreboard while any non-`short_on_long_ldg` non-`:R` SB exists.
+                let short_ldg_avoid = cr17_r2_on
+                    && gform != 0
+                    && u_span_dram.is_some_and(|sp| sp <= 16);
+                let no_sol = |b: u8| !short_ldg_avoid || !short_on_long_ldg(b);
+                chosen = busiest(&|b| {
+                    no_sol(b)
+                        && !(dram_avoid_sb0 && b == 0)
+                        && sidx.iter().all(|&i| {
+                            k.other[i] & (1 << b) == 0
+                                && (!cr17_r2_on || k.rb[i] & (1 << b) == 0)
+                                && (k.form[i][b as usize] == 0 || k.form[i][b as usize] == gform)
+                        })
+                })
+                .or_else(|| {
+                    busiest(&|b| {
+                        no_sol(b)
+                            && !(dram_avoid_sb0 && b == 0)
+                            && sidx.iter().all(|&i| {
+                                k.other[i] & (1 << b) == 0
+                                    && (!cr17_r2_on || k.rb[i] & (1 << b) == 0)
+                            })
+                    })
+                })
+                .or_else(|| {
+                    if wide {
+                        busiest(&|b| {
+                            no_sol(b)
+                                && !(dram_avoid_sb0 && b == 0)
+                                && sidx.iter().all(|&i| k.rb[i] & (1 << b) == 0)
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| busiest(&|_| true));
             } else if wide {
                 // (R) read barriers alone, then no global load
                 chosen = busiest(&|b| sidx.iter().all(|&i| k.wb[i] & (1 << b) == 0))
                     .or_else(|| busiest(&|b| sidx.iter().all(|&i| k.global[i] & (1 << b) == 0)))
                     .or_else(|| busiest(&|_| true));
+            }
+        }
+        // CR15-BUG-2 (`sm_10x` Mode A): when a short non-`P0-4e` write-barrier producer (e.g.
+        // `S2R`) overflows (`chosen.is_none()`), prefer coalescing onto an already-assigned SB
+        // that drains unconditionally at an earlier straight-line instruction `w_v <= w_u`
+        // (shrinking its live segment to `(s_u, w_v)` so it never spills across or blocks
+        // downstream self-drain handoffs on later SBs).
+        if chosen.is_none()
+            && sm10x_mode_a
+            && !uses[u].is_rb
+            && !is_p04e_wb
+            && uses[u].setters.len() == 1
+            && insns[s_u].opcode == "S2R"
+            && !guarded[s_u]
+            && !crate::sync_class::never_executes(&insns[s_u])
+            && w_u < usize::MAX
+        {
+            if let Some(c) = cfg.as_ref() {
+                let mut best_coal: Option<(usize, u8)> = None;
+                for v in 0..uses.len() {
+                    if v == u
+                        || uses[v].is_rb
+                        || assigned[v] >= NUM_BARRIERS as u8
+                        || covered.contains(&v)
+                        || not_written.contains(&v)
+                        || !uses[v].setters.iter().all(|&s| insns[s].opcode == "LDG")
+                    {
+                        continue;
+                    }
+                    let b = assigned[v];
+                    if b < first_colour || (own_other & (1 << b)) != 0 {
+                        continue;
+                    }
+                    if !uses[v].segs.iter().any(|&(a, e)| a <= s_u && s_u <= e) {
+                        continue;
+                    }
+                    for &w_v in &uses[v].waiters {
+                        if w_v <= s_u
+                            || w_v > w_u
+                            || w_v > s_u + 4
+                            || !uses[u].waiters.iter().all(|&w| w >= w_v || w < s_u)
+                            || guarded[w_v]
+                            || crate::sync_class::never_executes(&insns[w_v])
+                            || is_cfg_break_op(&insns[w_v].opcode)
+                        {
+                            continue;
+                        }
+                        let straight = (s_u..w_v).all(|m| {
+                            c.succ[m].len() == 1
+                                && c.succ[m][0] == m + 1
+                                && c.pred[m + 1].len() == 1
+                                && c.pred[m + 1][0] == m
+                                && !guarded[m]
+                                && !crate::sync_class::never_executes(&insns[m])
+                                && !is_cfg_break_op(&insns[m].opcode)
+                        });
+                        if !straight {
+                            continue;
+                        }
+                        // Every active use on `b` covering `s_u..=w_v` must terminate at `w_v`
+                        // (so `w_v` cleanly drains `b` without leaving `b` busy past `w_v`).
+                        let clean_end = (0..uses.len()).all(|x| {
+                            if x == u || assigned[x] != b || covered.contains(&x) || not_written.contains(&x) {
+                                return true;
+                            }
+                            if !uses[x].segs.iter().any(|&(a, e)| a <= w_v && e >= s_u) {
+                                return true;
+                            }
+                            uses[x].waiters.contains(&w_v)
+                                && !uses[x].setters.contains(&w_v)
+                                && !uses[x].segs.iter().any(|&(a, e)| a <= w_v && e > w_v)
+                                && !c.succ[w_v].iter().any(|&sc| uses[x].segs.iter().any(|&(a, e)| a <= sc && sc <= e))
+                        });
+                        if !clean_end {
+                            continue;
+                        }
+                        if best_coal.is_none_or(|(bw, bb)| (w_v, std::cmp::Reverse(b)) < (bw, std::cmp::Reverse(bb))) {
+                            best_coal = Some((w_v, b));
+                        }
+                    }
+                }
+                if let Some((w_v, b)) = best_coal {
+                    chosen = Some(b);
+                    short_wb_commit = Some(w_v);
+                }
             }
         }
         if chosen.is_none() && sb_share {
@@ -8492,7 +10230,52 @@ fn reallocate_barriers_in(
                     };
                     let free = sidx.iter().filter(|&&i| occ[i] & (1 << b) == 0).count();
                     let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
-                    let key = (tier_pen, cut > 0, cut, free);
+                    // CR15-R2 & CR15-R6: compute `mutual_cut_cyc` across overlapping `DramW` &
+                    // `SmemW` (`LDG`/`LD`/`LDS`/`LDSM`) uses under explicit `no_early_alias`
+                    // (gated off default `CUBIT_SM120_PRESET=1` so dense GEMM & fused kernels
+                    // preserve baseline flight).
+                    let mcut: usize = if no_early_alias
+                        || (shfl_sts_elide
+                            && !uses[u].is_rb
+                            && uses[u]
+                                .setters
+                                .iter()
+                                .all(|&s| matches!(insns[s].opcode.as_str(), "MUFU" | "SHFL")))
+                    {
+                        (0..uses.len())
+                            .filter(|&v| {
+                                v != u
+                                    && !uses[v].is_rb
+                                    && assigned[v] == b
+                                    && !covered.contains(&v)
+                                    && !not_written.contains(&v)
+                                    && uses[v].setters.iter().any(|&s| {
+                                        matches!(
+                                            insns[s].opcode.as_str(),
+                                            "LDG" | "LD" | "LDS" | "LDSM"
+                                        )
+                                    })
+                                    && uses[v].segs.iter().any(|&(a0, a1)| {
+                                        uses[u].segs.iter().any(|&(b0, b1)| a0 <= b1 && b0 <= a1)
+                                    })
+                            })
+                            .map(|v| {
+                                crate::sb_dealias::use_mutual_cut(
+                                    insns,
+                                    &uses[u].setters,
+                                    &uses[u].waiters,
+                                    &uses[v].setters,
+                                    &uses[v].waiters,
+                                )
+                            })
+                            .sum()
+                    } else {
+                        0
+                    };
+                    let eff_cut = cut.max(mcut);
+                    let sb5_pen: u64 = if avoid_sb5 && b == 5 { 500_000_000 } else { 0 };
+                    let sol_pen: u64 = if short_on_long_ldg(b) { 5_000_000 } else { 0 };
+                    let key = (tier_pen.saturating_add(sb5_pen).saturating_add(sol_pen), eff_cut > 0, eff_cut, free);
                     if best.is_none_or(|(bk, _)| key < bk) {
                         best = Some((key, b));
                     }
@@ -8500,15 +10283,64 @@ fn reallocate_barriers_in(
                 chosen = Some(best.map(|(_, b)| b).unwrap_or(first_colour));
             } else {
                 let mut best = first_colour;
-                let mut best_cost = (true, usize::MAX, usize::MAX);
+                let mut best_cost = (u64::MAX, true, usize::MAX, usize::MAX);
                 for b in first_colour..NUM_BARRIERS as u8 {
                     // CUBIT_SB_LONG_KEEP: a short use never shares with a long one
                     if sb_long_keep && !is_long && sidx.iter().any(|&i| occ_long[i] & (1 << b) != 0) { continue; }
                     // CUBIT_SB_KIND: never the scoreboard of the other barrier of the use's own word
                     if own_other & (1 << b) != 0 { continue; }
                     let free = sidx.iter().filter(|&&i| occ[i] & (1 << b) == 0).count();
-                    let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, false));
-                    let key = (cut > 0, cut, free);
+                    let smem_cut: usize = if shfl_sts_elide
+                        && !uses[u].is_rb
+                        && uses[u]
+                            .setters
+                            .iter()
+                            .all(|&s| matches!(insns[s].opcode.as_str(), "MUFU" | "SHFL"))
+                    {
+                        (0..uses.len())
+                            .filter(|&v| {
+                                v != u
+                                    && !uses[v].is_rb
+                                    && assigned[v] == b
+                                    && !covered.contains(&v)
+                                    && !not_written.contains(&v)
+                                    && uses[v].setters.iter().any(|&s| {
+                                        matches!(insns[s].opcode.as_str(), "LDS" | "LDSM")
+                                    })
+                                    && uses[v].segs.iter().any(|&(a0, a1)| {
+                                        uses[u].segs.iter().any(|&(b0, b1)| a0 <= b1 && b0 <= a1)
+                                    })
+                            })
+                            .map(|v| {
+                                crate::sb_dealias::use_mutual_cut(
+                                    insns,
+                                    &uses[u].setters,
+                                    &uses[u].waiters,
+                                    &uses[v].setters,
+                                    &uses[v].waiters,
+                                )
+                            })
+                            .sum()
+                    } else {
+                        0
+                    };
+                    let mut pen: u64 = if avoid_sb5 && b == 5 { 500_000_000 } else { 0 };
+                    if cr17_r2_on {
+                        if let Some(k) = kocc.as_ref() {
+                            let has_glob = sidx.iter().any(|&i| k.global[i] & (1 << b) != 0);
+                            let has_rb = sidx.iter().any(|&i| k.rb[i] & (1 << b) != 0);
+                            if (!uses[u].is_rb && gform != 0 && (has_rb || (dram_avoid_sb0 && b == 0)))
+                                || (uses[u].is_rb && has_glob)
+                            {
+                                pen = pen.saturating_add(10_000_000);
+                            }
+                        }
+                        if short_on_long_ldg(b) {
+                            pen = pen.saturating_add(5_000_000);
+                        }
+                    }
+                    let cut = early_wait_cut(b).max(cuts_assigned_p04e(b, false)).max(smem_cut);
+                    let key = (pen, cut > 0, cut, free);
                     if key < best_cost { best_cost = key; best = b; }
                 }
                 chosen = Some(best);
@@ -8547,6 +10379,20 @@ fn reallocate_barriers_in(
                 best
             }
         };
+        if let Some(w_v) = short_wb_commit {
+            uses[u].waiters = vec![w_v];
+            uses[u].segs = vec![(s_u, w_v)];
+            sidx = (s_u..=w_v).collect();
+        }
+        if let Some((v_mb, fence_i)) = sts_mb_commit {
+            uses[u].waiters = vec![fence_i];
+            uses[u].segs = vec![(s_u, fence_i)];
+            sidx = (s_u..=fence_i).collect();
+            sts_membar_coalesced.push(u);
+            if !sts_membar_coalesced.contains(&v_mb) {
+                sts_membar_coalesced.push(v_mb);
+            }
+        }
         if dump_colour {
             // CUBIT_DUMP_COLOUR: the use at its turn of the colouring -- the scoreboards busy
             // over its flight (sb0 first), one use that holds each, and what became of it
@@ -8654,7 +10500,10 @@ fn reallocate_barriers_in(
         // reader, behind the colouring -- its flight here is not all of it)
         let under_a_guard: Vec<usize> = (0..uses.len()).filter(|&u| uses[u].setters.iter().any(|&s| guarded[s])).collect();
         for (u, b) in crate::sb_apart::moves(&view, &at_tops, &under_a_guard, &waits, if sb0_reserved { 1 } else { 0 }) {
-            if sm10x_mode_a && mufu_stl_coalesced.contains(&u) {
+            if sm10x_mode_a && (mufu_stl_coalesced.contains(&u) || sts_membar_coalesced.contains(&u)) {
+                continue;
+            }
+            if dram_wave_on && wave_sb5.get(u).copied().flatten().is_some() && assigned[u] == 5 {
                 continue;
             }
             assigned[u] = b;
@@ -8685,7 +10534,9 @@ fn reallocate_barriers_in(
             &not_written,
             &at_tops,
             &waits,
+            &wave_sb5,
             sb0_reserved,
+            sb_no_early_alias(table, has_ldgdepbar),
         );
         crate::sb_dealias::unify_ldg_burst_rb(
             insns,
@@ -8895,7 +10746,11 @@ fn reallocate_barriers_in(
         }
         let earliest_setter = use_.setters.iter().copied().min().unwrap_or(0);
         for &w in &use_.waiters {
-            if can_wait[w] {
+            let direct_fence_wait = sm10x_mode_a
+                && insns[w].opcode == "FENCE"
+                && !insns[w].hand_sched
+                && sts_membar_coalesced.contains(&u);
+            if can_wait[w] || direct_fence_wait {
                 inject_wait[w] |= 1 << b;
                 if drained.is_some() {
                     written_for.push(crate::wait_drained::Written { word: w, sb: b, setters: use_.setters.clone() });
@@ -9143,6 +10998,232 @@ fn reallocate_barriers_in(
         drained_kept = [out.kept, out.tables, out.fields];
     }
 
+    // ---- CR17-R3 (`CUBIT_LDS_DEBATCH=1`, gated `regcount >= 64`, SM120 G1) ----
+    // Runs AFTER `wait_drained::apply()` for BOTH `Wide` and `v5` colouring so dead prologue /
+    // K-loop waits have already been elided and free scoreboards (`SB4`/`SB5` outside `DRAM_W`
+    // loops) are reclaimed for staggered straight-line `LDS`/`MUFU` loads whose wait sits
+    // `>= 3` estimated post-SCHED2 cycles ahead of their earliest real consumer (`0` RAW/WAR).
+    if !sm10x_mode_a && !trial && lds_debatch_on {
+        if let Some(c) = cfg.as_ref() {
+            let mut bb_starts: Vec<usize> = vec![0];
+            for k in 1..n {
+                let straight_in = c.succ[k - 1].len() == 1
+                    && c.succ[k - 1][0] == k
+                    && c.pred[k].len() == 1
+                    && c.pred[k][0] == k - 1
+                    && !is_cfg_break_op(insns[k - 1].opcode.as_str());
+                if !straight_in {
+                    bb_starts.push(k);
+                }
+            }
+            bb_starts.push(n);
+
+            let est_stall_r3: Vec<usize> = (0..n)
+                .map(|k| {
+                    let base = insns[k].ctrl.stall.max(1) as usize;
+                    if k + 1 >= n {
+                        return base;
+                    }
+                    let op_k = insns[k].opcode.as_str();
+                    let op_next = insns[k + 1].opcode.as_str();
+                    let mut est = base;
+                    if !insn_needs_write_bar(&insns[k], table, true)
+                        && !writes[k].is_empty()
+                        && reads[k + 1].iter().any(|r| writes[k].contains(r))
+                    {
+                        let writes_pred = writes[k]
+                            .iter()
+                            .any(|&w| (w & 0x7fff) >= PRED_KEY && reads[k + 1].contains(&w));
+                        est = est.max(if writes_pred {
+                            if is_control_flow(op_next) { 9 } else { 13 }
+                        } else {
+                            4
+                        });
+                    }
+                    let is_mem = |op: &str| {
+                        matches!(
+                            op,
+                            "LDS" | "LDSM" | "STS" | "STSM" | "LDG" | "STG" | "LDL" | "STL" | "LD" | "ST" | "SHFL"
+                        )
+                    };
+                    if is_mem(op_k) && is_mem(op_next) {
+                        est = est.max(4);
+                    }
+                    est
+                })
+                .collect();
+
+            let compute_pend = |insns: &[Instruction]| -> Vec<u8> {
+                let mut in_m = vec![0u8; n];
+                let mut work: Vec<usize> = (0..n).collect();
+                let mut in_q = vec![true; n];
+                while let Some(u) = work.pop() {
+                    in_q[u] = false;
+                    let mut m = in_m[u];
+                    let ins = &insns[u];
+                    if !crate::sync_class::never_executes(ins) {
+                        if !guarded[u] {
+                            let mut wm = ins.ctrl.wait_mask;
+                            if ins.opcode == "DEPBAR" {
+                                if let Some(Operand::Imm32(v)) = ins.operands.first() {
+                                    if (0..NUM_BARRIERS as i64).contains(v) {
+                                        wm |= 1 << *v;
+                                    }
+                                }
+                            }
+                            m &= !wm;
+                        }
+                        if ins.ctrl.write_bar < NUM_BARRIERS as u8 {
+                            m |= 1 << ins.ctrl.write_bar;
+                        }
+                        if ins.ctrl.read_bar < NUM_BARRIERS as u8 {
+                            m |= 1 << ins.ctrl.read_bar;
+                        }
+                    }
+                    for &s in &c.succ[u] {
+                        let merged = in_m[s] | m;
+                        if merged != in_m[s] {
+                            in_m[s] = merged;
+                            if !in_q[s] {
+                                in_q[s] = true;
+                                work.push(s);
+                            }
+                        }
+                    }
+                }
+                in_m
+            };
+
+            for win in bb_starts.windows(2) {
+                let (blo, bhi) = (win[0], win[1]);
+                if bhi - blo < 6 {
+                    continue;
+                }
+                let mut touched_old: u8 = 0;
+                for _pass in 0..64 {
+                    let pend = compute_pend(insns);
+                    let mut cands: Vec<(usize, usize, usize, u8, usize)> = Vec::new();
+                    for k in blo..bhi {
+                        if insns[k].hand_sched
+                            || guarded[k]
+                            || crate::sync_class::never_executes(&insns[k])
+                            || !matches!(insns[k].opcode.as_str(), "LDS" | "MUFU")
+                        {
+                            continue;
+                        }
+                        let old_b = insns[k].ctrl.write_bar;
+                        if old_b >= NUM_BARRIERS as u8 || writes[k].is_empty() {
+                            continue;
+                        }
+                        // Never relocate an `LDS` that may be FIFO-covering an earlier `W-` `LDS`/`LDSM`
+                        // (`CUBIT_LOAD_COVER`) in the same basic block.
+                        if insns[k].opcode == "LDS" {
+                            let mut covers_bare = false;
+                            for m in (blo..k).rev() {
+                                if crate::sync_class::never_executes(&insns[m]) {
+                                    continue;
+                                }
+                                let opm = insns[m].opcode.as_str();
+                                if matches!(opm, "LDS" | "LDSM") {
+                                    if insns[m].ctrl.write_bar >= NUM_BARRIERS as u8 {
+                                        covers_bare = true;
+                                        break;
+                                    } else if opm == "LDS" && !guarded[m] {
+                                        break;
+                                    }
+                                }
+                            }
+                            if covers_bare {
+                                continue;
+                            }
+                        }
+                        let Some(w_idx) = ((k + 1)..bhi)
+                            .find(|&j| (insns[j].ctrl.wait_mask & (1 << old_b)) != 0)
+                        else {
+                            continue;
+                        };
+                        let Some(real_c) = ((k + 1)..bhi).find(|&j| {
+                            !crate::sync_class::never_executes(&insns[j])
+                                && (reads[j].iter().any(|r| writes[k].contains(r))
+                                    || writes[j].iter().any(|w| writes[k].contains(w)))
+                        }) else {
+                            continue;
+                        };
+                        if real_c <= w_idx
+                            || !can_wait[real_c]
+                            || insns[real_c].hand_sched
+                            || guarded[real_c]
+                        {
+                            continue;
+                        }
+                        let lost_cyc: usize = est_stall_r3[w_idx..real_c].iter().sum();
+                        if lost_cyc < 3 {
+                            continue;
+                        }
+                        cands.push((lost_cyc, real_c - w_idx, k, old_b, real_c));
+                    }
+                    cands.sort_by_key(|&(lc, di, k, _, _)| {
+                        (std::cmp::Reverse(lc), std::cmp::Reverse(di), k)
+                    });
+                    let mut moved = false;
+                    for &(_, _, k, old_b, real_c) in &cands {
+                        if insns[k].ctrl.write_bar != old_b {
+                            continue;
+                        }
+                        let in_dram_lp = k < ltop.len() && dram_loops.contains(&ltop[k]);
+                        let pref: &[u8] = if in_dram_lp {
+                            &[1, 2, 3, 4, 0]
+                        } else {
+                            &[1, 2, 3, 4, 5, 0]
+                        };
+                        let chosen = pref.iter().copied().find(|&sb| {
+                            if sb == old_b
+                                || (sb == 0 && sb0_reserved)
+                                || insns[k].ctrl.read_bar == sb
+                                || (pend[k] & (1 << sb)) != 0
+                            {
+                                return false;
+                            }
+                            (k..=real_c).all(|m| {
+                                insns[m].ctrl.write_bar != sb
+                                    && insns[m].ctrl.read_bar != sb
+                                    && (insns[m].ctrl.wait_mask & (1 << sb)) == 0
+                                    && insns[m].opcode != "DEPBAR"
+                            })
+                        });
+                        if let Some(sb) = chosen {
+                            insns[k].ctrl.write_bar = sb;
+                            insns[real_c].ctrl.wait_mask |= 1 << sb;
+                            touched_old |= 1 << old_b;
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if !moved {
+                        break;
+                    }
+                }
+                if touched_old != 0 {
+                    let pend = compute_pend(insns);
+                    for sb in 0..NUM_BARRIERS as u8 {
+                        let bit = 1u8 << sb;
+                        if (touched_old & bit) == 0 || (pend[blo] & bit) != 0 {
+                            continue;
+                        }
+                        for j in blo..bhi {
+                            if !insns[j].hand_sched
+                                && (insns[j].ctrl.wait_mask & bit) != 0
+                                && (pend[j] & bit) == 0
+                            {
+                                insns[j].ctrl.wait_mask &= !bit;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ---- sm_10x Mode A (`BUG-4` / Gap A `P0-4c`): FIFO load-burst bucketing for LDG/LDL ----
     // Collects contiguous (or <= 2-insn ALU-gapped) unguarded `LDG`/`LDL` bursts across BOTH any
     // initial distinct-SB prefix and the collapsed overflow tail on `sb0`, splitting the overflow
@@ -9215,7 +11296,9 @@ fn reallocate_barriers_in(
                     }
                 }
                 let run_end = *run_pcs.last().unwrap();
-                if run_pcs.len() < 6 {
+                let min_run = if op_kind == "LDG" { 3 } else { 6 };
+                let min_max_cnt = if op_kind == "LDG" { 2 } else { 3 };
+                if run_pcs.len() < min_run {
                     i = (run_end + 1).max(i + 1);
                     continue;
                 }
@@ -9231,14 +11314,44 @@ fn reallocate_barriers_in(
                     .map(|(sb, &cnt)| (sb, cnt))
                     .unwrap_or((0, 0));
                 let sb0 = sb0_usize as u8;
-                let burst_pcs: Vec<usize> = run_pcs
+                let mut burst_pcs: Vec<usize> = run_pcs
                     .iter()
                     .copied()
                     .filter(|&pc| insns[pc].ctrl.write_bar == sb0)
                     .collect();
-                if max_cnt < 3 {
+                if max_cnt < min_max_cnt {
                     i = run_end + 1;
                     continue;
+                }
+                // CR15-BUG-2: when `op_kind == "LDG"`, also inspect any single-SB `sb_mid != sb0`
+                // strictly interleaved inside `first_sb0 < pc < last_sb0` so `P0-4c` can reclaim
+                // `sb_mid` alongside `sb0` and split the full tail cleanly (e.g. `[2, 2, 2]` with
+                // zero cross-wave aliasing).
+                let first_sb0 = burst_pcs[0];
+                let last_sb0 = *burst_pcs.last().unwrap();
+                let mut extra_sbs: Vec<u8> = Vec::new();
+                if op_kind == "LDG" && burst_pcs.len() >= 2 {
+                    for sb_mid in 0..NUM_BARRIERS as u8 {
+                        if sb_mid == sb0 || (sb_mid == 0 && copy_group) {
+                            continue;
+                        }
+                        let mid_pcs: Vec<usize> = run_pcs
+                            .iter()
+                            .copied()
+                            .filter(|&pc| insns[pc].ctrl.write_bar == sb_mid)
+                            .collect();
+                        if !mid_pcs.is_empty()
+                            && mid_pcs.iter().all(|&pc| {
+                                pc > first_sb0
+                                    && pc < last_sb0
+                                    && insns[pc].ctrl.read_bar != sb_mid
+                            })
+                        {
+                            extra_sbs.push(sb_mid);
+                            burst_pcs.extend(mid_pcs);
+                        }
+                    }
+                    burst_pcs.sort_unstable();
                 }
                 let first_ld = burst_pcs[0];
                 let last_ld = *burst_pcs.last().unwrap();
@@ -9336,9 +11449,12 @@ fn reallocate_barriers_in(
                 let sb_live_from = |bp: u8, seeds: &[usize]| -> bool {
                     !sb_live_producers(bp, seeds).is_empty()
                 };
-                let first_ext_sb0 = ((last_ld + 1)..=max_c)
-                    .find(|&k| insns[k].ctrl.write_bar == sb0 || insns[k].ctrl.read_bar == sb0)
-                    .unwrap_or(max_c + 1);
+                let first_ext_of = |sb: u8| -> usize {
+                    ((last_ld + 1)..=max_c)
+                        .find(|&k| insns[k].ctrl.write_bar == sb || insns[k].ctrl.read_bar == sb)
+                        .unwrap_or(max_c + 1)
+                };
+                let first_ext_sb0 = first_ext_of(sb0);
                 let clr_end = first_ext_sb0.min(max_c + 1);
                 let mut sb0_side_seeds: Vec<usize> = Vec::new();
                 for k in (last_ld + 1)..clr_end {
@@ -9353,7 +11469,36 @@ fn reallocate_barriers_in(
                 let old_sb0_waits: Vec<usize> = ((last_ld + 1)..clr_end)
                     .filter(|&k| !insns[k].hand_sched && (insns[k].ctrl.wait_mask & (1 << sb0)) != 0)
                     .collect();
+                // Validate every extra interleaved SB is completely self-contained and not live
+                // externally; if any extra SB fails, fall back cleanly to `sb0` alone.
+                let extra_sbs_clean = extra_sbs.iter().all(|&sb_m| {
+                    let fe_m = first_ext_of(sb_m);
+                    let ce_m = fe_m.min(max_c + 1);
+                    let mut m_side_seeds: Vec<usize> = Vec::new();
+                    for k in (last_ld + 1)..ce_m {
+                        for &p in &c.pred[k] {
+                            if (p < first_ld || p >= ce_m) && !m_side_seeds.contains(&p) {
+                                m_side_seeds.push(p);
+                            }
+                        }
+                    }
+                    let ext_live = sb_live_from(sb_m, &c.pred[first_ld])
+                        || sb_live_from(sb_m, &m_side_seeds);
+                    let burst_clean = (first_ld..=last_ld).all(|k| {
+                        burst_pcs.contains(&k)
+                            || (insns[k].ctrl.write_bar != sb_m && insns[k].ctrl.read_bar != sb_m)
+                    }) && burst_pcs.iter().all(|&k| insns[k].ctrl.read_bar != sb_m);
+                    !ext_live && burst_clean
+                });
+                let reclaimed_sbs: Vec<u8> = if extra_sbs_clean {
+                    let mut v = vec![sb0];
+                    v.extend(extra_sbs.iter().copied());
+                    v
+                } else {
+                    vec![sb0]
+                };
                 let sb0_in_burst_clean = all_inside_max
+                    && extra_sbs_clean
                     && (first_ld..=last_ld).all(|k| {
                         burst_pcs.contains(&k)
                             || (insns[k].ctrl.write_bar != sb0 && insns[k].ctrl.read_bar != sb0)
@@ -9370,11 +11515,19 @@ fn reallocate_barriers_in(
                         if len > 5 {
                             layouts.push(vec![0, 1, 2, 5, len]);
                         }
+                        if len == 6 {
+                            // Balanced `[2, 2, 2]` split across 3 SBs minimizes max bucket depth
+                            // and eliminates cross-wave aliasing on 6-load K-panel tails.
+                            layouts.push(vec![0, 2, 4, 6]);
+                        }
                         if len > 2 {
                             layouts.push(vec![0, 1, 2, len]);
                         }
                         if len >= 3 {
                             layouts.push(vec![0, 2.min(len - 1), len]);
+                        }
+                        if len == 2 {
+                            layouts.push(vec![0, 1, 2]);
                         }
                     } else {
                         if len > 11 {
@@ -9465,8 +11618,20 @@ fn reallocate_barriers_in(
                             }
                             let mut elig: Vec<u8> = Vec::new();
                             let mut fence_elig: Vec<u8> = Vec::new();
-                            if w_b.iter().all(|&w| w < first_ext_sb0) && on_b.iter().all(|&x| x < first_ext_sb0) {
-                                elig.push(sb0);
+                            let unguarded_endpoint_handoff = w_b.len() == 1
+                                && w_b[0] == b_hi
+                                && !guarded[b_hi]
+                                && !crate::sync_class::never_executes(&insns[b_hi])
+                                && !grp_pcs.contains(&b_hi);
+                            for &rsb in &reclaimed_sbs {
+                                let fe = first_ext_of(rsb);
+                                let strictly_before =
+                                    w_b.iter().all(|&w| w < fe) && on_b.iter().all(|&x| x < fe);
+                                let at_endpoint_handoff =
+                                    unguarded_endpoint_handoff && fe == b_hi && on_b.iter().all(|&x| x <= fe);
+                                if strictly_before || at_endpoint_handoff {
+                                    elig.push(rsb);
+                                }
                             }
                             let no_fence_consumer_in_window = !on_b.iter().any(|&x| {
                                 let tr = crate::sync_class::token_reads(&insns[x]);
@@ -9475,18 +11640,48 @@ fn reallocate_barriers_in(
                             });
                             let all_wb_unguarded = w_b.iter().all(|&w| !guarded[w]);
                             for bp in [2u8, 3, 4, 5, 1, 0] {
-                                if bp == sb0 || (bp == 0 && copy_group) {
+                                if reclaimed_sbs.contains(&bp) || (bp == 0 && copy_group) {
                                     continue;
                                 }
-                                let free_b = (b_lo..=b_hi).all(|k| {
-                                    insns[k].ctrl.write_bar != bp
-                                        && insns[k].ctrl.read_bar != bp
-                                        && (insns[k].ctrl.wait_mask & (1 << bp)) == 0
+                                // CR15-3b: allow `bp` when `b_lo` is a bucket setter that
+                                // unconditionally drains `bp` at issue before arming `W{bp}` and
+                                // `bp` is completely free across `(b_lo + 1)..=b_hi` with no
+                                // live-in `bp` on side-entries into `on_b \ {b_lo}`.
+                                let self_drain_b_lo = grp_pcs.contains(&b_lo)
+                                    && (insns[b_lo].ctrl.wait_mask & (1 << bp)) != 0
+                                    && !guarded[b_lo]
+                                    && !crate::sync_class::never_executes(&insns[b_lo])
+                                    && insns[b_lo].ctrl.write_bar != bp
+                                    && insns[b_lo].ctrl.read_bar != bp;
+                                let check_lo = if self_drain_b_lo { b_lo + 1 } else { b_lo };
+                                let free_b = (check_lo..=b_hi).all(|k| {
+                                    if k == b_hi && unguarded_endpoint_handoff {
+                                        (insns[k].ctrl.wait_mask & (1 << bp)) == 0
+                                    } else {
+                                        insns[k].ctrl.write_bar != bp
+                                            && insns[k].ctrl.read_bar != bp
+                                            && (insns[k].ctrl.wait_mask & (1 << bp)) == 0
+                                    }
                                 });
                                 if !free_b {
                                     continue;
                                 }
-                                let live_prods = sb_live_producers(bp, &entry_preds);
+                                let live_prods = if self_drain_b_lo {
+                                    let mut side_preds: Vec<usize> = Vec::new();
+                                    for &x in &on_b {
+                                        if x == b_lo {
+                                            continue;
+                                        }
+                                        for &p in &c.pred[x] {
+                                            if !in_on[p] && !side_preds.contains(&p) {
+                                                side_preds.push(p);
+                                            }
+                                        }
+                                    }
+                                    sb_live_producers(bp, &side_preds)
+                                } else {
+                                    sb_live_producers(bp, &entry_preds)
+                                };
                                 if live_prods.is_empty() {
                                     elig.push(bp);
                                 } else if all_wb_unguarded
@@ -9555,10 +11750,23 @@ fn reallocate_barriers_in(
                         }
                     }
                     if let Some((sbs_pick, pairs)) = chosen_plan {
+                        let extra_clr_ends: Vec<(u8, usize)> = reclaimed_sbs
+                            .iter()
+                            .copied()
+                            .filter(|&sb_m| sb_m != sb0)
+                            .map(|sb_m| (sb_m, first_ext_of(sb_m).min(max_c + 1)))
+                            .collect();
                         if !sb0_live_external {
                             for k in (last_ld + 1)..clr_end {
                                 if !insns[k].hand_sched {
                                     insns[k].ctrl.wait_mask &= !(1 << sb0);
+                                }
+                            }
+                        }
+                        for (sb_m, ce_m) in extra_clr_ends {
+                            for k in (last_ld + 1)..ce_m {
+                                if !insns[k].hand_sched {
+                                    insns[k].ctrl.wait_mask &= !(1 << sb_m);
                                 }
                             }
                         }
