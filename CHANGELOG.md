@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-14 (Close `N-URF1`: complete 21/21 UDP opcode 64-bit-pair URF read port coverage in `src/sched.rs`, A120)
+
+- **Close `N-URF1` so `urf_distinct_64b_source_pairs()` accurately prices all 21/21 UDP ALU/MOV opcodes in `is_udp_alu_or_mov` without mutating `reg_liveness::reg_xfer` invariants** (`src/sched.rs`, `tests/cr19_sm121a_and_urf_port.rs`, `docs/KNOWN_ISSUES.md` A120):
+  - Inspects parsed source `UR` operands directly for all 21 UDP opcodes in `is_udp_alu_or_mov` (including the 16 opcodes unlisted in `operand_roles` such as `ULEA`, `USHF`, `USEL`, `UPRMT`, `UIMNMX`, `UVIMNMX`, `UFLO`, `UPOPC`, `UBREV`, `UFFMA`, `UFADD`, `UFMUL`, `UF2FP`, `UFSEL`, `UFSETP`, `UPLOP3`, plus slot-1 `URd` exclusion on `ULOP3 UPd, URd` and slot-2 `URd` exclusion on `UIMNMX UP0, UP1, URd`), excludes `URZ` (`is_zero` / `255`), counts real `UR63` as pair `31`, expands 64-bit `.64`/`.U64`/`.S64` and `UIMAD.WIDE` addend pairs, and keeps legacy `CostModel` fixtures and `reg_liveness::reg_xfer` fail-closed semantics 100 % unchanged.
+
 ## Unreleased — 2026-12-14 (`isa10` `f3fc886026bd` `sm121a` sync, 50 `QMMA.SF` + 2 `OMMA.SF` fixes, & clippy cleanup, A119)
 
 - **Vendor `blackwell-isa` `f3fc886026bd` (`isa10`, updating `tables/sm121a.json.gz` & `tables/SOURCE.json` on top of `exp05`), retire 52 `sm121a` `QMMA.SF`/`OMMA.SF` exceptions, update `base_revision` pins, and resolve `1.95.0`/`1.100.0` clippy `-D warnings` lints** (`tables/sm121a.json.gz`, `tables/SOURCE.json`, `tests/sm121a_rows_tensor.rs`, `tests/hidden_b300_f2fp_unpackb.rs`, `tests/vgpu_pipeline.rs`, `tests/bug*.rs`, `src/decoder.rs`, `src/elf_builder.rs`, `src/scheduling_pass.rs`, `src/vgpu_pipeline.rs`, `docs/TESTS.md`, `docs/KNOWN_ISSUES.md` A119):

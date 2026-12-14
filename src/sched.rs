@@ -444,22 +444,101 @@ pub fn is_udp_alu_or_mov(op: &str) -> bool {
     )
 }
 
-/// Count distinct non-`URZ` 64-bit aligned uniform register pairs `UR[2k]:UR[2k+1]`
-/// read (source operands only) by `ins` using [`crate::reg_liveness::reg_xfer`].
+/// Count distinct non-`URZ` aligned 64-bit uniform register pairs `UR[2k]:UR[2k+1]`
+/// read (source operands only) by `ins`.
+///
+/// Handles all 21 UDP ALU/MOV opcodes in [`is_udp_alu_or_mov`] directly from parsed
+/// operands — excluding destination `UR` slots (including slot-1 `URd` on
+/// `ULOP3 UPd, URd, ...` and slot-2 `URd` on `UIMNMX UP0, UP1, URd, ...`), excluding
+/// `URZ` (`is_zero` or `255`), counting real `UR63` as pair `31`, and expanding
+/// 64-bit `.64`/`.U64`/`.S64` sources and `UIMAD.WIDE` 64-bit addends — while leaving
+/// [`crate::reg_liveness::reg_xfer`] invariants untouched and falling back to it for
+/// non-UDP instructions.
 pub fn urf_distinct_64b_source_pairs(ins: &Instruction) -> usize {
-    let xfer = crate::reg_liveness::reg_xfer(ins);
+    use crate::ir::Operand;
     let mut pairs = BTreeSet::<u8>::new();
+    let record_ur = |pairs: &mut BTreeSet<u8>, base: u8, width: usize| {
+        for off in 0..width {
+            let u = base.saturating_add(off as u8);
+            if u < 255 {
+                pairs.insert(u / 2);
+            }
+        }
+    };
+    let op = ins.opcode.as_str();
+    if is_udp_alu_or_mov(op) {
+        let dest_idx: Option<usize> = match op {
+            "UISETP" | "UFSETP" | "UPLOP3" => None,
+            "ULOP3" => {
+                if matches!(ins.operands.first(), Some(Operand::UPred { .. })) {
+                    Some(1)
+                } else {
+                    Some(0)
+                }
+            }
+            "UIMNMX" => {
+                if matches!(ins.operands.first(), Some(Operand::UPred { .. })) {
+                    ins.operands
+                        .iter()
+                        .position(|o| matches!(o, Operand::UReg { .. }))
+                } else {
+                    Some(0)
+                }
+            }
+            _ => Some(0),
+        };
+        let has_64 = ins
+            .modifiers
+            .iter()
+            .any(|m| matches!(m.as_str(), ".64" | ".U64" | ".S64"));
+        let src_pair_op = has_64
+            && matches!(op, "UMOV" | "USEL" | "UIADD3" | "UISETP" | "UIMNMX");
+        let is_wide_mul =
+            op == "UIMAD" && ins.modifiers.iter().any(|m| m == ".WIDE");
+        let wide_addend_idx = if is_wide_mul {
+            ins.operands
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(i, o)| {
+                    Some(*i) != dest_idx
+                        && !matches!(o, Operand::Pred { .. } | Operand::UPred { .. })
+                })
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+        for (idx, operand) in ins.operands.iter().enumerate() {
+            if Some(idx) == dest_idx {
+                continue;
+            }
+            match operand {
+                Operand::UReg { num, is_zero, .. } if !*is_zero && *num < 255 => {
+                    let w = if src_pair_op || Some(idx) == wide_addend_idx {
+                        2
+                    } else {
+                        1
+                    };
+                    record_ur(&mut pairs, *num, w);
+                }
+                Operand::Addr { ur_reg: Some(u), .. }
+                | Operand::ConstMem { ur_reg: Some(u), .. }
+                    if *u < 255 =>
+                {
+                    record_ur(&mut pairs, *u, 1);
+                }
+                _ => {}
+            }
+        }
+        return pairs.len();
+    }
+    let xfer = crate::reg_liveness::reg_xfer(ins);
     for sp in xfer
         .spans
         .iter()
         .filter(|s| !s.is_def && s.dom == crate::reg_liveness::RegDom::UR)
     {
-        for off in 0..sp.width {
-            let u = sp.base.saturating_add(off as u8);
-            if u < 255 {
-                pairs.insert(u / 2);
-            }
-        }
+        record_ur(&mut pairs, sp.base, sp.width);
     }
     pairs.len()
 }
