@@ -773,16 +773,28 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                         // 64-bit PAIR (%2 align already implied this); the
                         // lowerer emits only the pair and the b10 matrix's
                         // mma-f16 A/B PASSes prove the pair shape on silicon.
+                        // Similarly, HMMA.1688.F32.TF32 has a 2-reg B (%2),
+                        // and HMMA.1688.F32 (FP16/BF16) has a 2-reg A (%2)
+                        // and 1-reg B (any align) — see encoder.rs BUG-037.
                         // Other families keep the conservative quad.
-                        let bw = if insn.opcode == "HMMA"
+                        let is_hmma_1688 = insn.opcode == "HMMA"
+                            && insn.modifiers.iter().any(|m| m == ".1688");
+                        let is_tf32 = insn.modifiers.iter().any(|m| m == ".TF32");
+                        let (bw, eff_align) = if insn.opcode == "HMMA"
                             && insn.modifiers.iter().any(|m| m == ".16816")
                             && idx == 2
                         {
-                            2
+                            (2, 2)
+                        } else if is_hmma_1688 && is_tf32 && idx == 2 {
+                            (2, 2)
+                        } else if is_hmma_1688 && !is_tf32 && idx == 1 {
+                            (2, 2)
+                        } else if is_hmma_1688 && !is_tf32 && idx == 2 {
+                            (1, 1)
                         } else {
-                            4
+                            (4, align)
                         };
-                        put_aligned(set, &mut x.spans, *num, bw, RegDom::R, 255, is_dest, align);
+                        put_aligned(set, &mut x.spans, *num, bw, RegDom::R, 255, is_dest, eff_align);
                     }
                     Operand::UReg { num, is_zero, .. } if !is_zero => {
                         let set = if is_dest { &mut x.udefs } else { &mut x.uuses };
@@ -948,4 +960,32 @@ pub fn liveness_file(text: &str) -> anyhow::Result<Vec<KernelRegLiveness>> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_sass;
+
+    #[test]
+    fn hmma_1688_tf32_and_fp16_operand_widths() {
+        // HMMA.1688.F32.TF32: D=4 (R92..95), A=4 (R68..71), B=2 (R78..79 — NOT R80..81!), C=RZ
+        let tf32 = parse_sass("HMMA.1688.F32.TF32 R92, R68, R78, RZ", 0x10).unwrap();
+        let xf = reg_xfer(&tf32);
+        assert!(xf.rdefs.contains(&92) && xf.rdefs.contains(&95));
+        assert!(xf.ruses.contains(&68) && xf.ruses.contains(&71));
+        assert!(xf.ruses.contains(&78) && xf.ruses.contains(&79));
+        assert!(
+            !xf.ruses.contains(&80) && !xf.ruses.contains(&81),
+            "HMMA.1688.F32.TF32 B fragment must be 2 regs (R78..R79), got {:?}",
+            xf.ruses
+        );
+
+        // HMMA.1688.F32 (FP16/BF16): D=4, A=2 (R20..21), B=1 (R7 only!), C=4 (R24..27)
+        let fp16 = parse_sass("HMMA.1688.F32 R24, R20, R7, R24", 0x20).unwrap();
+        let xf16 = reg_xfer(&fp16);
+        assert!(xf16.ruses.contains(&20) && xf16.ruses.contains(&21));
+        assert!(!xf16.ruses.contains(&22));
+        assert!(xf16.ruses.contains(&7) && !xf16.ruses.contains(&8));
+    }
 }

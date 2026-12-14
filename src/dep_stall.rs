@@ -1822,16 +1822,19 @@ fn roles_of_ids_into(
         {
             w = w.max(2);
         } else if matches!(op, "QMMA" | "HMMA" | "IMMA" | "DMMA" | "OMMA") {
+            let is_1688_non_tf32 = op == "HMMA"
+                && cons.modifiers.iter().any(|m| m == ".1688")
+                && !cons.modifiers.iter().any(|m| m == ".TF32");
             let mw = match pos {
                 1 => {
-                    if op == "HMMA" && cons.modifiers.iter().any(|m| m == ".1688") {
+                    if is_1688_non_tf32 {
                         2
                     } else {
                         4
                     }
                 }
                 2 => {
-                    if op == "HMMA" && cons.modifiers.iter().any(|m| m == ".1688") {
+                    if is_1688_non_tf32 {
                         1
                     } else {
                         2
@@ -2041,16 +2044,19 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
         {
             w = w.max(2);
         } else if matches!(op, "QMMA" | "HMMA" | "IMMA" | "DMMA" | "OMMA") {
+            let is_1688_non_tf32 = op == "HMMA"
+                && cons.modifiers.iter().any(|m| m == ".1688")
+                && !cons.modifiers.iter().any(|m| m == ".TF32");
             let mw = match pos {
                 1 => {
-                    if op == "HMMA" && cons.modifiers.iter().any(|m| m == ".1688") {
+                    if is_1688_non_tf32 {
                         2
                     } else {
                         4
                     }
                 }
                 2 => {
-                    if op == "HMMA" && cons.modifiers.iter().any(|m| m == ".1688") {
+                    if is_1688_non_tf32 {
                         1
                     } else {
                         2
