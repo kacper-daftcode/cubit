@@ -38,26 +38,38 @@ fn scaled_unpack_b_fixture_decode_render_encode_and_neighbors() {
                     .unwrap_or_else(|e| panic!("{arch}: encode {source}: {e}")), word, "{source}");
             } else {
                 unclaimed += 1;
-                // 2026-12-07: sm103a now carries the 4 silicon-verified E0M3 0x63e rows
-                // (`e0m3-silicon-sm103a-2026-12-07`), so bit=73 cleared on E2M1 decodes cleanly
-                // as `F2FP.BF16.E0M3.UNPACK_B` on sm103a while sm100a and all other words stay closed.
-                if arch == "sm103a"
-                    && matches!(
-                        word,
-                        0x03ffca000204100500000002020b763eu128 | 0x03ffca000304100500000002020b763eu128
-                    )
-                {
-                    let d = index.decode(word, 0, &table).unwrap();
-                    assert_eq!(d.mod_group, "BF16,E0M3,UNPACK_B");
-                    let want = if word == 0x03ffca000204100500000002020b763eu128 {
-                        "F2FP.BF16.E0M3.UNPACK_B R11, R2, R5.B0"
-                    } else {
-                        "F2FP.BF16.E0M3.UNPACK_B R11, R2.B2, R5.B0"
-                    };
-                    assert_eq!(cubit::printer::to_sass_lossless(&d), want);
-                } else {
-                    assert!(index.decode(word, 0, &table).is_err(),
-                        "{arch}: unclaimed {word:032x}: {vendor:?}");
+                // 2026-12-07..13 (isa8/isa9): both sm103a and sm100a now carry the silicon-verified
+                // E0M3, E3M4, and S2_6 0x63e UNPACK_B rows; all other 4,310 words stay fail-closed.
+                match word {
+                    0x03ffca000204100500000002020b763eu128 => {
+                        let d = index.decode(word, 0, &table).unwrap();
+                        assert_eq!(d.mod_group, "BF16,E0M3,UNPACK_B");
+                        assert_eq!(cubit::printer::to_sass_lossless(&d), "F2FP.BF16.E0M3.UNPACK_B R11, R2, R5.B0");
+                    }
+                    0x03ffca000304100500000002020b763eu128 => {
+                        let d = index.decode(word, 0, &table).unwrap();
+                        assert_eq!(d.mod_group, "BF16,E0M3,UNPACK_B");
+                        assert_eq!(cubit::printer::to_sass_lossless(&d), "F2FP.BF16.E0M3.UNPACK_B R11, R2.B2, R5.B0");
+                    }
+                    0x03ffca000208100500000002020b763eu128 => {
+                        let d = index.decode(word, 0, &table).unwrap();
+                        assert_eq!(d.mod_group, "BF16,E3M4,UNPACK_B");
+                        assert_eq!(cubit::printer::to_sass_lossless(&d), "F2FP.BF16.E3M4.UNPACK_B R11, R2, R5.B0");
+                    }
+                    0x03ffca000308100500000002020b763eu128 => {
+                        let d = index.decode(word, 0, &table).unwrap();
+                        assert_eq!(d.mod_group, "BF16,E3M4,UNPACK_B");
+                        assert_eq!(cubit::printer::to_sass_lossless(&d), "F2FP.BF16.E3M4.UNPACK_B R11, R2.H1, R5.B0");
+                    }
+                    0x03ffca000208140500000002020b763eu128 | 0x03ffca000308140500000002020b763eu128 => {
+                        let d = index.decode(word, 0, &table).unwrap();
+                        assert_eq!(d.mod_group, "BF16,S2_6,UNPACK_B");
+                        assert_eq!(cubit::printer::to_sass_lossless(&d), vendor.unwrap());
+                    }
+                    _ => {
+                        assert!(index.decode(word, 0, &table).is_err(),
+                            "{arch}: unclaimed {word:032x}: {vendor:?}");
+                    }
                 }
             }
         }
@@ -83,10 +95,10 @@ fn scaled_unpack_b_twenty_measured_groups_and_provenance() {
             std::path::Path::new(&format!("tables/{arch}.json"))).unwrap()).unwrap();
         let instructions = raw["instructions"].as_object().unwrap();
         let ins = &instructions["F2FP_R_R_R"];
-        // 27 on sm100a; 35 on sm103a since 2026-12-07 (+4 scaled 0x63e E0M3 + 4 pack 0x23e E0M3)
+        // 48 on both sm103a and sm100a since isa8/isa9 (052a510 + 8b2e3d7: E0M3 + E3M4 + S2_6)
         assert_eq!(
             ins["mod_groups"].as_object().unwrap().len(),
-            if arch == "sm103a" { 35 } else { 27 }
+            48
         );
         assert_eq!(raw["_meta"]["provenance"]["sources"][SRC]["rows"], 20);
         for typ in TYPES {

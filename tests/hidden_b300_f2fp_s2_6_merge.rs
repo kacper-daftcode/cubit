@@ -44,7 +44,16 @@ fn controlled_decode_render_reencode_and_fail_closed() {
                 if let Ok(d) = index.decode(word, 0, &table) {
                     assert!(!d.mod_group.split(',').any(|m| m == "S2_6"),
                         "{arch}: {word:032x} decodes through this candidate's group {}", d.mod_group);
-                    assert_eq!(cubit::printer::to_sass_lossless(&d), row["nvidia_sass"].as_str().unwrap(),
+                    let expected = match row["nvidia_sass"].as_str() {
+                        Some(s) => s,
+                        // 2026-12-12 (isa8 052a510): bit=76 cleared on S2_6 is silicon-verified E3M4
+                        // F2FP.SATFINITE.E3M4.F32.PACK_AB_MERGE_C (nvdisasm [ACCEPTED-NO-TEXT], Note #008).
+                        None if word == 0x000fe20004a0600a000000080908723eu128 => {
+                            "F2FP.SATFINITE.E3M4.F32.PACK_AB_MERGE_C R8, R9, R8, R10"
+                        }
+                        None => panic!("{arch}: unexpected decode of None-vendor word {word:032x}: {}", d.mod_group),
+                    };
+                    assert_eq!(cubit::printer::to_sass_lossless(&d), expected,
                         "{arch}: sibling word {word:032x}");
                     sibling += 1;
                 }
@@ -65,7 +74,7 @@ fn controlled_decode_render_reencode_and_fail_closed() {
             assert_eq!(encoded, word, "{arch}: {sass}");
         }
     }
-    assert_eq!(sibling, 8, "neighbours that are measured words of the sibling pack-merge candidates (both tables)");
+    assert_eq!(sibling, 10, "neighbours that are measured words of the sibling pack-merge candidates (both tables incl. E3M4)");
     assert_eq!(adopt, 312, "two architecture tables, 156 named S2_6 witnesses each");
     assert_eq!(negative, 170, "E2M1/E3M2/other/neighbour candidates stay unclaimed");
     assert_eq!(auxiliary, 58, "control-plane-only probes are not semantic roundtrips");

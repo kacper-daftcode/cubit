@@ -303,14 +303,22 @@ fn t234_5_donor_ur_form_law() {
         let got = decode(&t, mk(w96, ctl)).unwrap_or_else(|e| panic!("HOLE {glyph}: {e}"));
         assert_eq!(&got, glyph, "donor UR-form law broke @{ctl:#x}");
     }
-    // graft corners (arb234z): sm100a keeps the donor UR stub (b88=1/b81=b82=b83=0 pinned in
-    // and_base -> off-cell words stay fail-closed), while sm103a promoted FFMA2_R_R_UR_R in
-    // exp05 Gap 3 with full nvdisasm-verified E2/L1a FP32x2 fields across bits 81..88.
+    // blackwell-isa 052a510 promoted FFMA2_R_R_UR_R on BOTH sm103a and sm100a to the full
+    // 21-field / 7-mod_group canonical model (nvdisasm 13.3 verified across bits 81..88).
+    // Verify sm100a shares exact parity with sm103a on W and keeps invalid shape=3
+    // ([82:81]=3, [85:84]=3, [88:87]=3) and illegal UR.reuse@123=1 fail-closed!
     let t100 = tab("tables/sm100a.json");
-    for b in [81u32, 82, 83, 88] {
+    let got100 = decode(&t100, mk(W, 0x100fe200)).expect("sm100a UR-form parity");
+    assert_eq!(got100, "FFMA2 R100, R100.F32x2.HI_LO, UR4.F32, R169.reuse.F32");
+    for bad in [
+        mk(W | (3u128 << 81), 0x100fe200),
+        mk(W | (3u128 << 84), 0x100fe200),
+        mk(W | (3u128 << 87), 0x100fe200),
+        mk(W, 0x180fe200), // bit 123 UR.reuse=1 forbidden
+    ] {
         assert!(
-            decode(&t100, mk(W ^ (1u128 << b), 0x100fe200)).is_err(),
-            "UR-form corner b{b} must stay fail-closed on the sm100a donor table"
+            decode(&t100, bad).is_err(),
+            "UR-form invalid encoding {bad:032x} must stay fail-closed on sm100a"
         );
     }
 }

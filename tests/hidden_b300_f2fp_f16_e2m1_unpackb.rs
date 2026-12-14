@@ -98,7 +98,7 @@ fn production_and_byte_selector_matrix_roundtrips() {
         let entry = &raw["instructions"]["F2FP_R_R"];
         assert_eq!(
             entry["mod_groups"].as_object().unwrap().len(),
-            if *arch == "sm103a" { 10 } else { 8 }
+            10
         );
         let group = &entry["mod_groups"][GROUP];
         assert_eq!(group["_src"], SOURCE);

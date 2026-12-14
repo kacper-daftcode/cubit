@@ -75,7 +75,7 @@ fn mixed_descriptor_row_has_exact_fields_exclusions_and_provenance() {
         assert_eq!(group["_note"], raw["_meta"]["provenance"]["sources"][SOURCE]["note"]);
         assert_eq!(group["count"], Value::Null);
         assert_eq!(hex(&group["and_base"]), 0x000000000808000000ff0000000001eau128);
-        assert_eq!(hex(&group["variable_mask"]), 0x00000000078000ff0000ffffff00fc00u128);
+        assert_eq!(hex(&group["variable_mask"]), 0x0000000007d000ff0000ffffff00fc00u128);
         assert_eq!(group["fields"], json!([
             {"bits":8,"extraction":"tdesc_ur","shift":24,"token_idx":1},
             {"bits":8,"extraction":"gdesc_ur","shift":32,"token_idx":2},
@@ -84,7 +84,9 @@ fn mixed_descriptor_row_has_exact_fields_exclusions_and_provenance() {
             {"bits":3,"extraction":"pred","shift":87,"token_idx":6},
             {"bits":1,"extraction":"neg","shift":90,"token_idx":6},
             {"bits":4,"extraction":"guard","shift":12,"token_idx":0},
-            {"bits":2,"extraction":"dsel2","shift":10,"token_idx":1}
+            {"bits":2,"extraction":"dsel2","shift":10,"token_idx":1},
+            {"bits":1,"extraction":"opmod:A_KEEP","shift":84,"token_idx":1,"_src":"rows-isa8-utc-acollector-2026-12-12"},
+            {"bits":1,"extraction":"opmod:A_REUSE","shift":86,"token_idx":1,"_src":"rows-isa8-utc-acollector-2026-12-12"}
         ]));
         assert_eq!(group["claim_forbid"], json!([
             {"bits":2,"shift":10,"values":[0,3]},

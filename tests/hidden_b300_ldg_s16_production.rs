@@ -80,7 +80,7 @@ fn measured_production_and_field_words_roundtrip() {
         assert_eq!(entry["scheduling"]["pipe_name"], "UNKNOWN");
         assert_eq!(
             entry["mod_groups"].as_object().unwrap().len(),
-            if *arch == "sm103a" { 62 } else { 61 },
+            62,
         );
         let group = &entry["mod_groups"]["E,S16"];
         assert_eq!(group["_src"], SOURCE);

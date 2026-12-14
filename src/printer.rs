@@ -2115,7 +2115,7 @@ fn format_operand(
         // [Ra.64+URb(+off)], Rb` (width bit 63 set, rows `..._P_R_ARURI64_R`): the `.64` glyph is part
         // of the frame (bits 90/91 are not the width here), base 255 prints the degenerate `???255`
         // like the REDG twin (BUG-461), the offset is the signed 23-bit window of the U32 row.
-        "ARURI64" if ins_key.starts_with("ATOMG.E.") => format_plain_u32_ur(fields, raw, false, true, true, false, lossless),
+        "ARURI64" if ins_key.starts_with("ATOMG.E.") || ins_key == "ATOMG_P_R_ARURI64_R" => format_plain_u32_ur(fields, raw, false, true, true, false, lossless),
         // BUG-464: plain (nNA) EFL2.256 ARURI64 family (klucze graftu
         // LDG.E.EFL2.256_R_R_ARURI64{,_P,_II,_II_P} / STG.E.EFL2.256_ARURI64_R_R{,_II}).
         // Tekst vendora: '[R{n}.64+UR{m}(+-off)]' zawsze z '.64' (b75 frame),

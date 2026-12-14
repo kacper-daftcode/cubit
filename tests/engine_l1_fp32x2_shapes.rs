@@ -161,19 +161,13 @@ fn invalid_shapes_and_unowned_suffixes_are_refused() {
                 "{arch}: accepted {text}"
             );
         }
-        // `opmod:LO_HI@87` on tok 3 of `FFMA2_R_R_R_R` is adopted on `sm103a` (exp05 table closure,
-        // witnessed in real Triton 3.8 B300 cubins) while staying unowned on `sm100a`.
+        // `opmod:LO_HI@87` on tok 3 of `FFMA2_R_R_R_R` is adopted on both `sm103a` and `sm100a`
+        // (canonical exp05 table closure in blackwell-isa).
         let lo_hi_b = cubit::parse_cuasm_line("FFMA2 R6, R6.F32x2.HI_LO, R3.F32x2.LO_HI, R0.F32 ;", 0).unwrap();
-        if arch == "sm103a" {
-            let w = cubit::encoder::encode_instruction(&lo_hi_b, &table).expect("sm103a adopts LO_HI@87");
-            assert_eq!((w >> 87) & 1, 1);
-            assert_eq!((w >> 85) & 1, 1);
-        } else {
-            assert!(
-                cubit::encoder::encode_instruction(&lo_hi_b, &table).is_err(),
-                "{arch}: accepted unowned LO_HI@87"
-            );
-        }
+        let w = cubit::encoder::encode_instruction(&lo_hi_b, &table)
+            .unwrap_or_else(|e| panic!("{arch}: adopts LO_HI@87: {e}"));
+        assert_eq!((w >> 87) & 1, 1, "{arch}");
+        assert_eq!((w >> 85) & 1, 1, "{arch}");
     }
 }
 

@@ -46,9 +46,10 @@ fn production_decode_render_reencode_and_fail_closed() {
                         "{arch}: {word:032x} decodes through this candidate's group {}", d.mod_group);
                     let expected = match row["nvidia_sass"].as_str() {
                         Some(s) => s,
-                        // 2026-12-07: bit=76 cleared on E2M1 is F2FP.SATFINITE.E0M3.F32.PACK_AB_MERGE_C
+                        // 2026-12-07 / 2026-12-13 (isa9): bit=76 cleared on E2M1 is
+                        // F2FP.SATFINITE.E0M3.F32.PACK_AB_MERGE_C on both sm103a and sm100a
                         // (nvdisasm 13.1 + live silicon; nvdisasm 13.3 left None in this fixture).
-                        None if arch == "sm103a" && word == 0x000fe2000420600a000000080908723eu128 => {
+                        None if word == 0x000fe2000420600a000000080908723eu128 => {
                             "F2FP.SATFINITE.E0M3.F32.PACK_AB_MERGE_C R8, R9, R8, R10"
                         }
                         None => panic!("{arch}: unexpected decode of None-vendor word {word:032x}: {}", d.mod_group),
@@ -74,7 +75,7 @@ fn production_decode_render_reencode_and_fail_closed() {
             assert_eq!(encoded, word, "{arch}: {sass}");
         }
     }
-    assert_eq!(sibling, 5, "neighbours that are measured words of the sibling pack-merge candidates (both tables + sm103a E0M3)");
+    assert_eq!(sibling, 6, "neighbours that are measured words of the sibling pack-merge candidates (both tables incl. E0M3)");
     assert_eq!(adopt, 292, "two architecture tables, 146 named witnesses each");
     assert_eq!(negative, 166, "non-adopted operands/types/inert variants fail closed");
     assert_eq!(auxiliary, 56, "control-plane-only probes are not semantic roundtrips");

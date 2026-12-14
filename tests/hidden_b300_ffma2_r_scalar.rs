@@ -127,11 +127,7 @@ fn measured_lattice_and_provenance() {
             hex(&group["and_base"]),
             0x00000000000000000000000000000249u128
         );
-        let (expected_cf, expected_mask) = if *arch == "sm103a" {
-            (5, 0x1c00000001ae0fffc00000fffffff000u128)
-        } else {
-            (6, 0x1c000000012e0fffc00000fffffff000u128)
-        };
+        let (expected_cf, expected_mask) = (5, 0x1c00000001ae0fffc00000fffffff000u128);
         assert_eq!(group["claim_forbid"].as_array().unwrap().len(), expected_cf);
         let mask = group["fields"]
             .as_array()

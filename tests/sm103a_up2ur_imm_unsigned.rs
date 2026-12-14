@@ -22,6 +22,8 @@ fn the_plain_and_the_b3_immediate_print_unsigned_and_reassemble() {
         let index = DecodeIndex::build(&table);
         for (word, text) in [
             (0x0000000008000000ffffffff00007883_u128, "UP2UR UR0, UPR, UR0, 0xffffffff"),
+            (0x0000000008001000ffffffff00007883_u128, "UP2UR.B1 UR0, UPR, UR0, 0xffffffff"),
+            (0x0000000008002000ffffffff00007883_u128, "UP2UR.B2 UR0, UPR, UR0, 0xffffffff"),
             (0x0000000008003000ffffffff00007883_u128, "UP2UR.B3 UR0, UPR, UR0, 0xffffffff"),
             (0x000000000800000080000000050c7883_u128, "UP2UR UR12, UPR, UR5, 0x80000000"),
             (0x00000000080000000000000100007883_u128, "UP2UR UR0, UPR, UR0, 0x1"),
@@ -36,10 +38,6 @@ fn the_plain_and_the_b3_immediate_print_unsigned_and_reassemble() {
                 word,
                 "{arch}: {text}"
             );
-        }
-        // the byte selectors without a row stay refused (nvdisasm names them: a gap, not a wrong text)
-        for word in [0x0000000008001000ffffffff00007883_u128, 0x0000000008002000ffffffff00007883_u128] {
-            assert!(index.decode(word, 0, &table).is_err(), "{arch}: {word:032x}");
         }
     }
 }

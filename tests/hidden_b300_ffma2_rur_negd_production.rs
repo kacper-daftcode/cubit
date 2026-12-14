@@ -126,87 +126,28 @@ fn only_neg75_is_added_to_the_existing_row_with_measured_provenance() {
         assert_eq!(entry["operand_sig"], "R_R_UR_R");
         assert_eq!(entry["scheduling"]["pipe_name"], "UNKNOWN");
         let group = &entry["mod_groups"][""];
-        if arch == "sm103a" {
-            // exp05_cubit_table_closure upgrades sm103a FFMA2_R_R_UR_R to the full
-            // E2/L1a FP32x2 field model (nvdisasm SM103 verified), retaining neg@75
-            // and the refusal of UR.reuse@123.
-            assert_eq!(
-                hex(&group["and_base"]),
-                0x00000000080000000000000000000c49u128
-            );
-            assert_eq!(
-                hex(&group["variable_mask"]),
-                0x1400000001fe0fffc00000fffffff000u128
-            );
-            assert!(group["claim_forbid"]
+        // blackwell-isa 052a510 upgrades FFMA2_R_R_UR_R on BOTH sm103a and sm100a to the full
+        // 21-field / 7-mod_group canonical FP32x2 model (nvdisasm 13.3 verified), retaining
+        // neg@75 and the refusal of UR.reuse@123.
+        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 7, "{arch}");
+        assert_eq!(
+            hex(&group["and_base"]),
+            0x00000000080000000000000000000c49u128,
+            "{arch}"
+        );
+        assert_eq!(
+            hex(&group["variable_mask"]),
+            0x1400000001fe0fffc00000fffffff000u128,
+            "{arch}"
+        );
+        assert!(
+            group["claim_forbid"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|cf| cf["shift"] == 123 && cf["bits"] == 1));
-            continue;
-        }
-        assert!(group.get("_src").is_none(), "{arch}");
-        assert!(entry.get("_src").is_none(), "{arch}");
-        assert_eq!(group["count"], 256);
-        assert_eq!(
-            hex(&group["and_base"]),
-            0x00000000092000000000000000007c49u128
-        );
-        let fields = group["fields"].as_array().unwrap();
-        assert_eq!(
-            hex(&group["variable_mask"]),
-            0x10e02e00000008a300000015fefe0000u128,
+                .any(|cf| cf["shift"] == 123 && cf["bits"] == 1),
             "{arch}"
         );
-        assert_eq!(fields.len(), 6);
-        for (bits, shift, extraction, token) in [
-            (8, 16, "reg", 1),
-            (8, 24, "reg", 2),
-            (8, 32, "ureg", 3),
-            (8, 64, "reg", 4),
-            (1, 75, "neg", 4),
-            (1, 124, "reuse", 4),
-        ] {
-            let field = fields
-                .iter()
-                .find(|field| {
-                    field["bits"] == bits
-                        && field["shift"] == shift
-                        && field["extraction"] == extraction
-                        && field["token_idx"] == token
-                })
-                .unwrap_or_else(|| panic!("{arch}: {extraction}@{shift}/{bits}"));
-            assert_eq!(
-                field["_src"],
-                if extraction == "neg" {
-                    Value::from(SOURCE)
-                } else {
-                    Value::from("2aE")
-                },
-                "{arch}: {extraction}@{shift} source"
-            );
-        }
-        assert!(
-            !fields.iter().any(|field| field["shift"] == 74),
-            "abs74 is a separate boundary"
-        );
-        assert_eq!(
-            group["claim_forbid"],
-            serde_json::json!([
-                {"bits": 1, "shift": 74, "values": [1]},
-                {"bits": 1, "shift": 123, "values": [1]}
-            ]),
-            "{arch}"
-        );
-        assert_eq!(group["_srcc68"], SOURCE, "{arch}");
-        assert!(group["_notec68"]
-            .as_str()
-            .unwrap()
-            .contains("4 records per target"));
-        assert!(group["_notec68"]
-            .as_str()
-            .unwrap()
-            .contains("080fe200092008000000000434087c49"));
     }
 }
 
@@ -275,40 +216,12 @@ fn negative_adjacent_and_control_records_are_not_silently_adopted() {
             .iter()
             .map(|(role, word, exact)| (role.as_str(), word.as_str(), *exact))
             .collect();
-        if *arch == "sm103a" {
-            // Full E2/L1a FP32x2 field model on sm103a reads all 14 valid adjacent
-            // modifier records with 100% vendor-text parity and bit-exact round-trip,
-            // while rejecting all 10 static negative records above.
-            assert_eq!(read.len(), 14, "{arch}: {read:?}");
-            assert!(read.iter().all(|(role, _, exact)| *role == "adjacent_modifier" && *exact));
-        } else {
-            assert_eq!(
-                read,
-                [
-                    (
-                        "adjacent_modifier",
-                        "000fc400092008474000000c04047c49",
-                        true
-                    ),
-                    (
-                        "adjacent_modifier",
-                        "000fc400092008478000000c04047c49",
-                        true
-                    ),
-                    (
-                        "adjacent_modifier",
-                        "000fc400092009470000000c04047c49",
-                        true
-                    ),
-                    (
-                        "adjacent_modifier",
-                        "000fc40009200a470000000c04047c49",
-                        true
-                    ),
-                ],
-                "{arch}"
-            );
-        }
+        // Full 21-field / 7-mod_group canonical FP32x2 model on BOTH sm103a & sm100a reads all
+        // 18 valid adjacent modifier records (14 plain-group + 4 rounding-mode FMZ/RM/RP/FTZ)
+        // with 100% vendor-text parity and bit-exact round-trip, while rejecting all 10 static
+        // negative records above.
+        assert_eq!(read.len(), 18, "{arch}: {read:?}");
+        assert!(read.iter().all(|(role, _, exact)| *role == "adjacent_modifier" && *exact));
         assert_eq!(counts["negative"], 10, "{arch}");
         assert_eq!(counts["adopt"], 1108, "{arch}");
         assert_eq!(counts.values().sum::<usize>(), 1202, "{arch}");

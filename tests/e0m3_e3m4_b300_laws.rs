@@ -284,7 +284,7 @@ fn b300_cost_model_microarch_laws_and_anti_pairing_scheduler() {
         let c_16x256 = cm.credit_of(&parse_sass("LDTM.16dp256bit.x8 R4, tmem[UR5]", 0).unwrap(), &mut def);
         let c_32x32 = cm.credit_of(&parse_sass("LDTM.x32 R4, tmem[UR5]", 0).unwrap(), &mut def);
         assert_eq!(def, 0, "LDTM shapes must be explicitly priced (not defaulted)");
-        assert!((c_16x256 - 2.25).abs() < 1e-9, "LDTM.16dp256bit cliff = 2.25, got {c_16x256}");
+        assert!((c_16x256 - 2.78).abs() < 1e-9, "LDTM.16dp256bit RD5-RD6 cliff = 2.78, got {c_16x256}");
         assert!((c_32x32 - 1.0).abs() < 1e-9, "LDTM.x32 (32x32b) = 1.0, got {c_32x32}");
 
         // Anti-pairing checks: FFMA2/FMUL2/FADD2 x IMAD/HFMA2 = 0% overlap (penalty > 0)
