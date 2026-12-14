@@ -485,7 +485,7 @@ fn render_kernel(k: &KernelDef) -> Result<Vec<String>> {
                 if *mask == 0xffff_ffff {
                     format!("0x{site:x}")
                 } else {
-                    format!("0x{site:x}:{mask:08x}")
+                    format!("0x{site:x}:0x{mask:08x}")
                 }
             })
             .collect();

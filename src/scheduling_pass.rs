@@ -420,7 +420,7 @@ fn is_udp_async_result(op: &str) -> bool {
 }
 
 pub(crate) fn is_store(op: &str) -> bool {
-    matches!(op, "STG" | "STS" | "STL" | "ST" | "STGX")
+    matches!(op, "STG" | "STS" | "STL" | "ST" | "STGX" | "STSM")
 }
 
 /// Data (non-address) source GPRs of a store — the values it latches asynchronously a
@@ -2870,6 +2870,10 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                     for r in 1..atom_access_regs(&insn.opcode_full) {
                         if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
                     }
+                } else if op == "STSM" {
+                    for r in 1..ldsm_stsm_width(insn) {
+                        if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
+                    }
                 } else if is_store(op) {
                     // Store data operand spans multiple regs for wide stores:
                     // .128 = 4 regs, .64 = 2. Without this, STG.E.128 reading a tensor
@@ -2881,10 +2885,6 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                                  else if insn.opcode_full.contains(".64") { 2 } else { 1 };
                     for r in 1..w {
                         if (*num as u16) + r < 256 { out.push((false, *num as u16 + r)); }
-                    }
-                } else if op == "STSM" {
-                    for r in 1..ldsm_stsm_width(insn) {
-                        if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
                     }
                 } else if is_wide_src && op_idx > 1 && Some(op_idx) == wide_addend_idx {
                     // BUG-110: WIDE pair span applies ONLY to the addend
@@ -3252,6 +3252,11 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
     let load_war_rb_enabled = crate::sched_config::env_var("CUBIT_LOAD_WAR_RB").as_deref() != Some("0");
     if load_war_rb_enabled && !st.sched2 && detect_load_war(insns) {
         st.rb_reserve_mask |= 0b11; // barriers 0 and 1
+    }
+    // Under CUBIT_SYNC_CLASSES=1, keep DEPBAR / copy-group scoreboards (e.g. SB0 for
+    // LDGDEPBAR + DEPBAR.LE SB0) out of the general barrier allocator pool.
+    if crate::sync_class::enabled() {
+        st.rb_reserve_mask |= crate::sync_class::depbar_reserved_mask(insns);
     }
 
     for i in 0..insns.len() {
@@ -6533,8 +6538,13 @@ fn reallocate_barriers_in(
             }
         }
     }
-    // A kernel that commits a copy group (`LDGDEPBAR`, `UTMACMDFLUSH`) keeps scoreboard 0 for it.
-    let sb0_reserved = sync_on && insns.iter().any(crate::sync_class::commits_group);
+    // Under CUBIT_SYNC_CLASSES=1, reserve hardware scoreboards referenced by copy-group commits
+    // (`LDGDEPBAR`, `UTMACMDFLUSH`) and async-copy `DEPBAR.* SB<b>` instructions.
+    let depbar_res: u8 = if sync_on {
+        crate::sync_class::depbar_reserved_mask(insns)
+    } else {
+        0
+    };
     // CUBIT_SYNC_CLASSES: the scans run on the control-flow graph (`cfg_flow`) instead of the
     // text: nvcc's layout keeps slow paths behind the last EXIT that return with a backward
     // `BRA` (not loops), `BRA.DIV` falls through, `BRX` dispatches through a table.
@@ -8268,7 +8278,7 @@ fn reallocate_barriers_in(
     // `occ[i]` = bitmask of scoreboards live at instruction i. A use takes a barrier
     // free across ALL of its occupied indices (its 1-2 segments). Loop-carried uses
     // (2 segments) are coloured first since they are the most constrained.
-    let mut occ = vec![0u8; n];
+    let mut occ = vec![depbar_res; n];
     let mut assigned: Vec<u8> = vec![7; uses.len()];
     let mut mufu_stl_coalesced: Vec<usize> = Vec::new();
     // CR15-3c (`sm_10x` Mode A): straight-line `STS :R` (`5 <= m_idx - s_u <= 16`) coalesced
@@ -8453,7 +8463,7 @@ fn reallocate_barriers_in(
             &covered,
             &not_written,
             &wave_sb5,
-            sb0_reserved,
+            depbar_res,
         );
     } else {
     let mut order: Vec<usize> = (0..uses.len()).filter(|u| !covered.contains(u)).collect();
@@ -8581,7 +8591,7 @@ fn reallocate_barriers_in(
     // `SB5` occupied across the waves and stay cleanly off `SB5`.
     // CR17-R4: never stomp `SB5` when any active pinned use (`pin_of[v] == Some(5)`) overlaps
     // `uses[u].segs` or shares a setter with `u`.
-    if dram_wave_on && kind_mode == Some(SbKind::Wide) && wave_sb5.iter().any(|w| w.is_some()) {
+    if dram_wave_on && (depbar_res & (1 << 5)) == 0 && kind_mode == Some(SbKind::Wide) && wave_sb5.iter().any(|w| w.is_some()) {
         // Also collect PCs where a `hand_sched` instruction's `W5`/`R5` may be live on any CFG
         // path (including pairs whose waiter is also `hand_sched`, which sit outside `pin_of`).
         let mut hand_sb5_live = vec![false; n];
@@ -8685,15 +8695,28 @@ fn reallocate_barriers_in(
         }
         let span: usize = uses[u].segs.iter().map(|&(a, b)| b.saturating_sub(a)).sum();
         let is_long = sb_share && span > sb_long;
-        // (CUBIT_SYNC_CLASSES: scoreboard 0 is the copy group's in a kernel that commits one)
-        let lowest: u8 = if sb0_reserved { 1 } else { 0 };
-        let first_colour: u8 = if is_long { (NUM_BARRIERS as u8).saturating_sub(2) } else { lowest };
+        // (Copy-group / DEPBAR scoreboards are kept out of the general allocator pool)
+        let lowest: u8 = (0..NUM_BARRIERS as u8)
+            .find(|&b| (depbar_res & (1 << b)) == 0)
+            .unwrap_or(0);
+        let first_colour: u8 = if is_long {
+            ((NUM_BARRIERS as u8).saturating_sub(2)..NUM_BARRIERS as u8)
+                .find(|&b| (depbar_res & (1 << b)) == 0)
+                .unwrap_or(lowest)
+        } else {
+            lowest
+        };
         let mut chosen: Option<u8> = None;
         if sb_long_keep && is_long {
             // CUBIT_SB_LONG_KEEP: the long WRITE uses (prefetch loads) share the top scoreboard, the long
             // READ-barrier uses (a store's operands whose next writer is far, on some path) the one
             // below it - a wait for a store's latch never drains the loads in flight.
-            chosen = Some(if uses[u].is_rb { NUM_BARRIERS as u8 - 2 } else { NUM_BARRIERS as u8 - 1 });
+            let pref = if uses[u].is_rb { NUM_BARRIERS as u8 - 2 } else { NUM_BARRIERS as u8 - 1 };
+            chosen = if (depbar_res & (1 << pref)) == 0 {
+                Some(pref)
+            } else {
+                (0..NUM_BARRIERS as u8).rev().find(|&b| (depbar_res & (1 << b)) == 0)
+            };
         }
         // CUBIT_SB_KIND: the use's kind -- a read barrier, or a write barrier of global loads
         // (`gform` != 0) -- takes its scoreboard by the clause unless the trial sent it back
@@ -8701,20 +8724,21 @@ fn reallocate_barriers_in(
         let sent_back = kind_back.is_some_and(|back| back.contains(&(uses[u].is_rb, uses[u].setters[0])));
         let by_clause = kind_mode.filter(|_| chosen.is_none() && !sent_back && (uses[u].is_rb || gform != 0));
         // ... and no use takes the scoreboard of the other barrier of its own word (a use the
-        // trial sent back keeps that much of the clause)
-        let own_other: u8 = if kind_mode.is_some() || no_early_alias {
-            (0..uses.len())
-                .filter(|&v| {
-                    v != u
-                        && uses[v].is_rb != uses[u].is_rb
-                        && assigned[v] < NUM_BARRIERS as u8
-                        && !not_written.contains(&v)
-                        && uses[v].setters.iter().any(|s| uses[u].setters.contains(s))
-                })
-                .fold(0u8, |m, v| m | (1 << assigned[v]))
-        } else {
-            0
-        };
+        // trial sent back keeps that much of the clause) or any DEPBAR-reserved scoreboard.
+        let own_other: u8 = depbar_res
+            | if kind_mode.is_some() || no_early_alias {
+                (0..uses.len())
+                    .filter(|&v| {
+                        v != u
+                            && uses[v].is_rb != uses[u].is_rb
+                            && assigned[v] < NUM_BARRIERS as u8
+                            && !not_written.contains(&v)
+                            && uses[v].setters.iter().any(|s| uses[u].setters.contains(s))
+                    })
+                    .fold(0u8, |m, v| m | (1 << assigned[v]))
+            } else {
+                0
+            };
         // P0-4e (`no_early_wait_alias`): active on sm_10x Mode A (default ON) and SM120 opt-in,
         // restricted strictly to long-latency `wb` producers (`SYNCS.PHASECHK`, `LDTM`, `MUFU`,
         // `LDL`, `LDG`, `FENCE`) so short `rb` stores never displace long-horizon loads. Checks
@@ -10482,11 +10506,11 @@ fn reallocate_barriers_in(
         let view = use_views(&assigned);
         let waits: Vec<u8> = (0..n).map(|j| insns[j].ctrl.wait_mask | inject_wait[j]).collect();
         if let Some(old) = unbarred.as_mut() {
-            for (u, b) in crate::load_top::scoreboards_as(c, &view, &topped, &waits, if sb0_reserved { 1 } else { 0 }, false, false) {
+            for (u, b) in crate::load_top::scoreboards_with_reserved(c, &view, &topped, &waits, depbar_res, false, false) {
                 old[u] = b;
             }
         }
-        for (u, b) in crate::load_top::scoreboards(c, &view, &topped, &waits, if sb0_reserved { 1 } else { 0 }, apart) {
+        for (u, b) in crate::load_top::scoreboards_with_reserved(c, &view, &topped, &waits, depbar_res, apart, crate::sched_config::env_var("CUBIT_DUMP_USES").is_some()) {
             assigned[u] = b;
         }
     }
@@ -10502,7 +10526,7 @@ fn reallocate_barriers_in(
         // (a producer under a guard: the policy's fourth clause may write its wait on a later
         // reader, behind the colouring -- its flight here is not all of it)
         let under_a_guard: Vec<usize> = (0..uses.len()).filter(|&u| uses[u].setters.iter().any(|&s| guarded[s])).collect();
-        for (u, b) in crate::sb_apart::moves(&view, &at_tops, &under_a_guard, &waits, if sb0_reserved { 1 } else { 0 }) {
+        for (u, b) in crate::sb_apart::moves_with_reserved(&view, &at_tops, &under_a_guard, &waits, depbar_res) {
             if sm10x_mode_a && (mufu_stl_coalesced.contains(&u) || sts_membar_coalesced.contains(&u)) {
                 continue;
             }
@@ -10538,7 +10562,7 @@ fn reallocate_barriers_in(
             &at_tops,
             &waits,
             &wave_sb5,
-            sb0_reserved,
+            depbar_res,
             sb_no_early_alias(table, has_ldgdepbar),
         );
         crate::sb_dealias::unify_ldg_burst_rb(
@@ -10552,7 +10576,7 @@ fn reallocate_barriers_in(
             &guarded,
             &at_tops,
             &waits,
-            sb0_reserved,
+            depbar_res,
         );
     }
 
@@ -10963,9 +10987,9 @@ fn reallocate_barriers_in(
             insns[j].ctrl.wait_mask |= inject_wait[j];
         }
     }
-    // CUBIT_SYNC_CLASSES: the copy group's scoreboard is 0 -- `LDGDEPBAR` sets it as a write
+    // Copy-group commit scoreboard is always 0 -- `LDGDEPBAR` sets it as a write
     // barrier, `UTMACMDFLUSH` as a read barrier, `DEPBAR.LE SB0, n` names it.
-    if sync_on {
+    if sync_on || depbar_res != 0 {
         for idx in 0..n {
             if insns[idx].hand_sched { continue; }
             match crate::sync_class::classify(&insns[idx]) {
@@ -11181,7 +11205,7 @@ fn reallocate_barriers_in(
                         };
                         let chosen = pref.iter().copied().find(|&sb| {
                             if sb == old_b
-                                || (sb == 0 && sb0_reserved)
+                                || (depbar_res & (1 << sb)) != 0
                                 || insns[k].ctrl.read_bar == sb
                                 || (pend[k] & (1 << sb)) != 0
                             {
@@ -12002,7 +12026,7 @@ fn reallocate_barriers_in(
                 pinned: pin_of[v].is_some(),
             })
             .collect();
-        for m in crate::sb_near::moves(&paths, &words, &view, if sb0_reserved { 1 } else { 0 }) {
+        for m in crate::sb_near::moves_with_reserved(&paths, &words, &view, depbar_res) {
             if m.read_barrier {
                 insns[m.setter].ctrl.read_bar = m.to;
             } else {

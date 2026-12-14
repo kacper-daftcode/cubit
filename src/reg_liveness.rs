@@ -380,9 +380,53 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
     // R operand is a USE (the .SIGN source registers; the sum dest appears
     // as its own IADD3 def). Pred dest stays pred-domain (M2 pred-liveness).
     // Evidence note: operand_roles section base_ops.PLOP3.
+    // VOTEU: 3-op form `VOTEU.ANY URd, UPd, Ps` writes uniform destination `URd`
+    // (2-op form `VOTEU.ALL UPd, Ps` carries no UReg and produces empty reg xfer).
+    if op == "VOTEU" {
+        let mut ureg_dst_seen = false;
+        for o in &insn.operands {
+            match o {
+                Operand::UReg { num, is_zero, .. } if !ureg_dst_seen => {
+                    if !is_zero && *num < 255 {
+                        put(&mut x.udefs, &mut x.spans, *num, 1, RegDom::UR, 255, true);
+                    }
+                    ureg_dst_seen = true;
+                }
+                _ => use_operand(o, &mut x, 1),
+            }
+        }
+        return x;
+    }
     if op == "PLOP3" {
         for o in &insn.operands {
             use_operand(o, &mut x, 1);
+        }
+        return x;
+    }
+    // IMNMX[.S64|.U64]: leading predicate outputs (P0, P1) precede destination GPR Rd;
+    // `.64`/`.S64`/`.U64` operate on 64-bit register/UR pairs (exact twin of UIMNMX).
+    if op == "IMNMX" {
+        let ew = if insn
+            .modifiers
+            .iter()
+            .any(|m| matches!(m.as_str(), ".64" | ".S64" | ".U64"))
+        {
+            2
+        } else {
+            1
+        };
+        let mut dst_done = false;
+        for o in &insn.operands {
+            match o {
+                Operand::Reg { num, .. } if !dst_done => {
+                    if *num != 255 {
+                        put(&mut x.rdefs, &mut x.spans, *num, ew, RegDom::R, 255, true);
+                    }
+                    dst_done = true;
+                }
+                Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, ew),
+                _ => use_operand(o, &mut x, 1),
+            }
         }
         return x;
     }

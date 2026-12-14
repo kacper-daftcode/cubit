@@ -1291,6 +1291,12 @@ pub struct RaOptions {
     /// `no_share` the result has the dependencies of the source and no other: assembled with
     /// the same switches it gets the same control word on every instruction.
     pub no_share: bool,
+    /// Full allocation under `--target sm120` only: allow renaming GPRs that are live at
+    /// kernel entry when EVERY such GPR is written on some path in the kernel (e.g. `ptxas`
+    /// 16-bit `PRMT Rd, Ra, 0x7610, Rd` or lane-predicated `@!P3 LDS Rd ; SHFL.BFLY ... Rd`)
+    /// and the kernel contains no `CALL`/`RET` subroutine boundaries. Unwritten registers
+    /// (`STS [R9], R200`), `CALL`/`RET` kernels, and entry-live `UR`/`P`/`UP` still fail closed.
+    pub allow_uninit_entry: bool,
 }
 
 /// [`run_file`] with options.
@@ -1385,6 +1391,48 @@ pub fn run_file_opts(text: &str, mode: RaMode, opts: &RaOptions) -> Result<RaRun
                     Some(_) => &crate::ra_target::GROUP_ORDERS,
                     None => &[crate::ra_full::GroupOrder::FirstLive],
                 };
+                let unpin_r_entry = if opts.target.is_some() && opts.allow_uninit_entry {
+                    // Fail-closed: never rename across subroutine CALL/RET calling conventions.
+                    let has_call_or_ret = src_k
+                        .instructions
+                        .iter()
+                        .any(|ins| matches!(ins.opcode.as_str(), "CALL" | "RET" | "PRET"));
+                    if has_call_or_ret {
+                        bail!(
+                            "ra: kernel {} contains CALL/RET subroutine boundaries; refusing \
+                             allow_uninit_entry register reallocation",
+                            src_k.name
+                        );
+                    }
+                    // Fail-closed: every entry-live R register must be written by at least one
+                    // instruction in the kernel (partial/predicated write idiom like PRMT 0x7610
+                    // or `@!P3 LDS` + `SHFL.BFLY`); completely unwritten registers still fail closed.
+                    let mut all_rdefs: BTreeSet<u8> = BTreeSet::new();
+                    for x in &xfers {
+                        all_rdefs.extend(x.rdefs.iter().copied());
+                    }
+                    let unwritten: Vec<String> = live
+                        .first()
+                        .map(|row| {
+                            row.rlive_in
+                                .iter()
+                                .filter(|r| !all_rdefs.contains(r))
+                                .map(|r| format!("R{r}"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !unwritten.is_empty() {
+                        bail!(
+                            "ra: kernel {} reads {} never-written register(s) at entry: {}",
+                            src_k.name,
+                            unwritten.len(),
+                            unwritten.join(", ")
+                        );
+                    }
+                    true
+                } else {
+                    false
+                };
                 let (p, st) = crate::ra_full::plan_full_kernel_orders(
                     &src_k.name,
                     &xfers,
@@ -1392,7 +1440,11 @@ pub fn run_file_opts(text: &str, mode: RaMode, opts: &RaOptions) -> Result<RaRun
                     &pxfers,
                     &plive,
                     &src_k.instructions,
-                    crate::ra_full::Placement { orders, share: !opts.no_share },
+                    crate::ra_full::Placement {
+                        orders,
+                        share: !opts.no_share,
+                        pin_entry_r: !unpin_r_entry,
+                    },
                 )?;
                 if opts.target.is_some() {
                     // A register that is live at the entry is read on some path before anything

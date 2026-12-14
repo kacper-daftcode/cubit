@@ -269,14 +269,17 @@ pub fn parse_directive(line: &str, res: &mut KernelResources) -> bool {
                 Some((s, m)) => (s, m),
                 None => (tok, "0xffffffff"),
             };
-            let parse = |t: &str| -> Option<u32> {
+            let parse_site = |t: &str| -> Option<u32> {
                 if let Some(h) = t.strip_prefix("0x") {
                     u32::from_str_radix(h, 16).ok()
                 } else {
                     t.parse::<u32>().ok()
                 }
             };
-            if let (Some(s), Some(m)) = (parse(sv), parse(mv)) {
+            let parse_mask = |t: &str| -> Option<u32> {
+                u32::from_str_radix(t.strip_prefix("0x").unwrap_or(t), 16).ok()
+            };
+            if let (Some(s), Some(m)) = (parse_site(sv), parse_mask(mv)) {
                 res.merc_cgsites.push((s, m));
             }
         }

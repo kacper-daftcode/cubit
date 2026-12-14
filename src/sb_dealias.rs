@@ -618,10 +618,11 @@ pub(crate) fn color_sm120_v5(
     covered: &[usize],
     not_written: &[usize],
     wave_sb5: &[Option<usize>],
-    sb0_reserved: bool,
+    reserved_mask: u8,
 ) -> Vec<u8> {
     const NB: usize = sp::NUM_BARRIERS;
-    let lowest: u8 = if sb0_reserved { 1 } else { 0 };
+    let res = reserved_mask & ((1u8 << NB) - 1);
+    let lowest: u8 = (0..NB as u8).find(|&b| (res & (1 << b)) == 0).unwrap_or(0);
     let mut assigned = vec![7u8; uses.len()];
     let mut sb_uses: [Vec<usize>; NB] = std::array::from_fn(|_| Vec::new());
     let mut setter_used_sb: Vec<u8> = vec![0u8; insns.len()];
@@ -699,10 +700,11 @@ pub(crate) fn color_sm120_v5(
 
     for u in dram_grp {
         tick += 1;
-        let forb: u8 = uses[u]
-            .setters
-            .iter()
-            .fold(0u8, |m, &s| m | setter_used_sb.get(s).copied().unwrap_or(0));
+        let forb: u8 = res
+            | uses[u]
+                .setters
+                .iter()
+                .fold(0u8, |m, &s| m | setter_used_sb.get(s).copied().unwrap_or(0));
         let su = *uses[u].setters.iter().max().unwrap();
         let wfu = uses[u].waiters.iter().copied().filter(|&w| w > su).min();
         let horizon = wfu.map(|w| est_cyc(insns, su, w)).unwrap_or(0);
@@ -855,10 +857,11 @@ pub(crate) fn color_sm120_v5(
         });
         for u in grp {
             tick += 1;
-            let forb: u8 = uses[u]
-                .setters
-                .iter()
-                .fold(0u8, |m, &s| m | setter_used_sb.get(s).copied().unwrap_or(0));
+            let forb: u8 = res
+                | uses[u]
+                    .setters
+                    .iter()
+                    .fold(0u8, |m, &s| m | setter_used_sb.get(s).copied().unwrap_or(0));
             let mut best: Option<((u64, u8, usize, usize), u8)> = None;
             for (ri, &b) in pref.iter().enumerate() {
                 if b < lowest || (forb & (1 << b)) != 0 {
@@ -947,11 +950,12 @@ pub(crate) fn dealias_uses(
     topped: &[usize],
     inject_wait: &[u8],
     wave_sb5: &[Option<usize>],
-    sb0_reserved: bool,
+    reserved_mask: u8,
     use_w_min: bool,
 ) -> usize {
     const NB: usize = sp::NUM_BARRIERS;
-    let lowest: u8 = if sb0_reserved { 1 } else { 0 };
+    let res = reserved_mask & ((1u8 << NB) - 1);
+    let lowest: u8 = (0..NB as u8).find(|&b| (res & (1 << b)) == 0).unwrap_or(0);
     let classes: Vec<UseClass> = uses
         .iter()
         .map(|u| classify_use(u.is_rb, &u.setters, insns))
@@ -1087,6 +1091,7 @@ pub(crate) fn dealias_uses(
                 for &bp in order {
                     if bp == b
                         || bp < lowest
+                        || (res & (1 << bp)) != 0
                         || (own_other & (1 << bp)) != 0
                         || (topped_sbs & (1 << bp)) != 0
                     {
@@ -1261,11 +1266,12 @@ pub(crate) fn unify_ldg_burst_rb(
     guarded: &[bool],
     topped: &[usize],
     inject_wait: &[u8],
-    sb0_reserved: bool,
+    reserved_mask: u8,
 ) -> usize {
     const NB: usize = sp::NUM_BARRIERS;
     let n = insns.len();
-    let lowest: u8 = if sb0_reserved { 1 } else { 0 };
+    let res = reserved_mask & ((1u8 << NB) - 1);
+    let lowest: u8 = (0..NB as u8).find(|&b| (res & (1 << b)) == 0).unwrap_or(0);
     let topped_sbs: u8 = topped
         .iter()
         .filter_map(|&t| assigned.get(t).copied())
@@ -1342,7 +1348,7 @@ pub(crate) fn unify_ldg_burst_rb(
                     });
                     let free_rb = (lowest..NB as u8).find(|&b| {
                         let bit = 1u8 << b;
-                        if (bit & (w_sbs | own_other | topped_sbs)) != 0 {
+                        if (bit & (res | w_sbs | own_other | topped_sbs)) != 0 {
                             return false;
                         }
                         let wb_or_pin_ov = (0..uses.len()).any(|v| {
@@ -1373,7 +1379,7 @@ pub(crate) fn unify_ldg_burst_rb(
                         let mut relocated: Option<(u8, Vec<(usize, u8)>)> = None;
                         for rb_sb in lowest..NB as u8 {
                             let bit = 1u8 << rb_sb;
-                            if (bit & topped_sbs) != 0 {
+                            if (bit & (res | topped_sbs)) != 0 {
                                 continue;
                             }
                             let inject_ov = all_segs.iter().any(|&(a0, a1)| {
@@ -1418,7 +1424,7 @@ pub(crate) fn unify_ldg_burst_rb(
                                     .filter(|&alt| {
                                         let alt_bit = 1u8 << alt;
                                         alt != rb_sb
-                                            && (alt_bit & (topped_sbs | v_own_r)) == 0
+                                            && (alt_bit & (res | topped_sbs | v_own_r)) == 0
                                             && !uses[v].segs.iter().any(|&(a0, a1)| {
                                                 let hi = a1.min(inject_wait.len().saturating_sub(1));
                                                 (a0..=hi).any(|k| {

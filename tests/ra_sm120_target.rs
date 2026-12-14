@@ -221,7 +221,7 @@ fn reg_follows_the_allocation_and_the_shadow_law() {
 
 #[test]
 fn no_share_keeps_a_register_per_numeral() {
-    let opts = RaOptions { target: Some(RaTarget::Sm120), no_share: true };
+    let opts = RaOptions { target: Some(RaTarget::Sm120), no_share: true, ..RaOptions::default() };
     // the attention kernel: 126 numerals on 126 registers, the footprint of the hand numbering
     let run = run_file_opts(KERNEL, RaMode::Full, &opts).unwrap();
     let m = rplan(&run);
@@ -243,10 +243,10 @@ fn no_share_keeps_a_register_per_numeral() {
     assert_eq!((ma.len(), ma.values().collect::<BTreeSet<_>>().len()), (24, 24));
     assert_eq!(apart.report.kernels[0].regcount, Some(32));
     // the switch is the full allocation's
-    let e = run_file_opts(src, RaMode::Identity, &RaOptions { target: None, no_share: true }).expect_err("identity");
+    let e = run_file_opts(src, RaMode::Identity, &RaOptions { target: None, no_share: true, ..RaOptions::default() }).expect_err("identity");
     assert!(format!("{e:#}").contains("--no-share"), "{e:#}");
     // without a target it works on the target-neutral model (no grid): the plan stays injective
-    let neutral = run_file_opts(src, RaMode::Full, &RaOptions { target: None, no_share: true }).unwrap();
+    let neutral = run_file_opts(src, RaMode::Full, &RaOptions { target: None, no_share: true, ..RaOptions::default() }).unwrap();
     let mn = rplan(&neutral);
     assert_eq!(mn.values().collect::<BTreeSet<_>>().len(), mn.len());
 }
@@ -273,4 +273,54 @@ fn selector_chains_of_a_source_line() {
     assert_eq!(cubit::render::reg_token_selectors("R132.reuse.ROW"), Some(vec!["ROW".to_string()]));
     assert_eq!(cubit::render::reg_token_selectors("[R5+0x10]"), None);
     assert_eq!(cubit::render::raw_operand_tokens("@!P2 STS [R81+0x20], R3 !rsd[82:1]"), vec!["[R81+0x20]", "R3"]);
+}
+
+#[test]
+fn sm120_32bit_atomg_odd_dest_and_imnmx_s64_and_allow_uninit_entry() {
+    // 1. 32-bit ATOMG into odd R47 alongside even pair LDC.64 R46 (KernelB / _convert_req_index pattern)
+    let src_atomg = kernel(
+        "    LDCU.64 UR8, c[0x0][0x358] ;\n    LDC.64 R46, c[0x0][0x3d8] ;\n    MOV R87, 0x1 ;\n    \
+         ATOMG.E.ADD.STRONG.GPU PT, R47, desc[UR8][R46.64], R87 ;\n    \
+         STG.E desc[UR8][R46.64], R47 ;\n",
+    );
+    let run_atomg = run_file_opts(&src_atomg, RaMode::Full, &sm120()).expect("32-bit ATOMG into odd R47 must allocate on sm120");
+    let m_atomg = rplan(&run_atomg);
+    assert!(m_atomg[&46] % 2 == 0, "LDC.64 base must stay even: {m_atomg:?}");
+    assert!(m_atomg[&47] == m_atomg[&46] + 1, "R46:R47 pair intact: {m_atomg:?}");
+
+    // 2. IMNMX.S64 defines 64-bit pair at operand 2 (not operand 0)
+    let src_imnmx = kernel(
+        "    MOV.64 R22, RZ ;\n    IMNMX.S64 PT, PT, R14, RZ, R22, !PT, !PT ;\n    \
+         IADD.64 R14, R14, 0x1 ;\n    LDCU.64 UR8, c[0x0][0x358] ;\n    \
+         STG.E.64 desc[UR8][R22.64], R14 ;\n",
+    );
+    let run_imnmx = run_file_opts(&src_imnmx, RaMode::Full, &sm120()).expect("IMNMX.S64 dest pair must not be entry-live");
+    assert!(run_imnmx.report.kernels[0].full.as_ref().unwrap().entry_pins.is_empty());
+
+    // 3. allow_uninit_entry unblocks ptxas 16-bit PRMT 0x7610 & lane-predicated LDS+SHFL idioms,
+    //    compacts high registers below their old numerals, and stays fail-closed on CALL / never-written regs.
+    let sm120_uninit = RaOptions { target: Some(RaTarget::Sm120), allow_uninit_entry: true, ..RaOptions::default() };
+    let src_prmt = kernel(
+        "    S2R R9, SR_TID.X ;\n    ISETP.GE.U32.AND P3, PT, R9, 0x10, PT ;\n    \
+         PRMT R120, RZ, 0x7610, R120 ;\n    @!P3 LDS R121, [R9] ;\n    \
+         SHFL.BFLY PT, R16, R121, 0x8, 0x1f ;\n    IADD3 R16, PT, PT, R16, R120, RZ ;\n    \
+         STS [R9], R16 ;\n",
+    );
+    // Strict default refuses it
+    assert!(run_file_opts(&src_prmt, RaMode::Full, &sm120()).is_err());
+    // allow_uninit_entry succeeds AND compacts R120/R121 well below 16!
+    let run_prmt = run_file_opts(&src_prmt, RaMode::Full, &sm120_uninit).expect("allow_uninit_entry must compact PRMT + @!P3 LDS");
+    let mp = rplan(&run_prmt);
+    assert!(mp[&120] < 16 && mp[&121] < 16, "expected compaction of R120/R121: {mp:?}");
+    assert_ne!(mp[&120], mp[&121], "simultaneously entry-live R120 & R121 must not collide: {mp:?}");
+
+    // Fail-closed: never-written register R200 is STILL refused under allow_uninit_entry
+    let src_never = kernel("    S2R R9, SR_TID.X ;\n    STS [R9], R200 ;\n");
+    let err_never = run_file_opts(&src_never, RaMode::Full, &sm120_uninit).expect_err("never-written R200 must stay refused");
+    assert!(format!("{err_never:#}").contains("never-written"), "{err_never:#}");
+
+    // Fail-closed: CALL/RET kernel is refused under allow_uninit_entry
+    let src_call = kernel("    CALL.REL.NOINC L_sub ;\n    EXIT ;\nL_sub:\n    RET.REL.NODEC R4 0x0 ;\n");
+    let err_call = run_file_opts(&src_call, RaMode::Full, &sm120_uninit).expect_err("CALL/RET must fail closed");
+    assert!(format!("{err_call:#}").contains("CALL/RET"), "{err_call:#}");
 }

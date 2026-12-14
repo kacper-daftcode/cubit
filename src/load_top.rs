@@ -234,14 +234,20 @@ pub(crate) struct UseView {
 /// `CUBIT_DUMP_USES` prints one `TOP` line a use: the scoreboard and where it moves, the loads,
 /// the tops, the consumers that lost their wait and those that keep it, the counts by
 /// scoreboard, the scoreboards that are barred, the words that hold on the allocator's.
+#[allow(dead_code)]
 pub(crate) fn scoreboards(c: &Cfg, uses: &[UseView], topped: &[(usize, Cover)], waits: &[u8], lowest: u8, apart: bool) -> Vec<(usize, u8)> {
-    scoreboards_as(c, uses, topped, waits, lowest, apart, crate::sched_config::env_var("CUBIT_DUMP_USES").is_some())
+    scoreboards_with_reserved(c, uses, topped, waits, (1u8 << lowest.min(6)) - 1, apart, crate::sched_config::env_var("CUBIT_DUMP_USES").is_some())
 }
 
 /// [`scoreboards`] with the dump said: without it the clause is only ASKED what it would do -- the
 /// numbers without the bar of `CUBIT_SB_APART`, which `sb_apart::kept` holds the numbers with it
 /// against.
+#[allow(dead_code)]
 pub(crate) fn scoreboards_as(c: &Cfg, uses: &[UseView], topped: &[(usize, Cover)], waits: &[u8], lowest: u8, apart: bool, dump: bool) -> Vec<(usize, u8)> {
+    scoreboards_with_reserved(c, uses, topped, waits, (1u8 << lowest.min(6)) - 1, apart, dump)
+}
+
+pub(crate) fn scoreboards_with_reserved(c: &Cfg, uses: &[UseView], topped: &[(usize, Cover)], waits: &[u8], reserved_mask: u8, apart: bool, dump: bool) -> Vec<(usize, u8)> {
     const NB: usize = sp::NUM_BARRIERS;
     let mut colour: Vec<u8> = uses.iter().map(|x| x.colour).collect();
     let live = |x: &UseView, j: usize| x.segs.iter().any(|&(a, b)| a <= j && j <= b);
@@ -259,7 +265,7 @@ pub(crate) fn scoreboards_as(c: &Cfg, uses: &[UseView], topped: &[(usize, Cover)
         let mut held: Vec<usize> = Vec::new();
         for b in 0..NB as u8 {
             let others: Vec<usize> = (0..uses.len()).filter(|&v| v != u && colour[v] == b).collect();
-            barred[b as usize] = b < lowest
+            barred[b as usize] = (reserved_mask & (1 << b)) != 0
                 || others.iter().any(|&v| {
                     let x = &uses[v];
                     (x.is_rb && x.setters.iter().any(|s| me.setters.contains(s)))

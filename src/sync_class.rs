@@ -1294,6 +1294,55 @@ pub fn commits_group(insn: &Instruction) -> bool {
     matches!(insn.opcode.as_str(), "LDGDEPBAR" | "UTMACMDFLUSH")
 }
 
+/// Hardware scoreboard bitmask (`bit b` -> `SB<b>` for `0..6`) reserved by explicit
+/// async copy-group commit (`LDGDEPBAR`, `UTMACMDFLUSH`) and `DEPBAR.* SB<b>, imm`
+/// instructions.
+///
+/// Rules:
+/// - `LDGDEPBAR` / `UTMACMDFLUSH` always commit to hardware `SB0` (reserves bit 0).
+/// - `DEPBAR.* SB<b>, imm` reserves bit `b` whenever the kernel contains an async-copy
+///   producer (`LDGSTS` / `LDGDEPBAR` / `UTMACMDFLUSH`) OR waits on a non-zero count
+///   threshold (`imm > 0`, e.g. `DEPBAR.LE SB0, 0x2`).
+/// - A lone `DEPBAR.LE SB0, 0x0` drain (no `LDGSTS`/`LDGDEPBAR`/`UTMACMDFLUSH`) does not
+///   reserve `SB0`, preserving ptxas's free use of `SB0` before `EXIT`.
+pub fn depbar_reserved_mask(insns: &[Instruction]) -> u8 {
+    let mut mask = 0u8;
+    let mut has_async_copy = false;
+    for ins in insns {
+        if never_executes(ins) {
+            continue;
+        }
+        if commits_group(ins) {
+            mask |= 1u8 << 0;
+            has_async_copy = true;
+        } else if ins.opcode == "LDGSTS" {
+            has_async_copy = true;
+        }
+    }
+    for ins in insns {
+        if never_executes(ins) || ins.opcode != "DEPBAR" {
+            continue;
+        }
+        if let Some(Operand::Imm32(sb)) = ins.operands.first() {
+            if (0..6).contains(sb) {
+                let threshold = match ins.operands.get(1) {
+                    Some(Operand::Imm32(v)) => *v,
+                    _ => 0,
+                };
+                if has_async_copy || threshold > 0 {
+                    mask |= 1u8 << (*sb as u8);
+                }
+            }
+        }
+    }
+    // Fail-safe: never leave 0 usable scoreboards on synthetic inputs reserving all 6.
+    if mask & 0x3F == 0x3F {
+        0
+    } else {
+        mask & 0x3F
+    }
+}
+
 /// True when the kernel uses the async copy-group / mbarrier protocol for `LDGSTS`
 /// (`LDGDEPBAR` -> `DEPBAR.LE SB0`, or `ARRIVES.LDGSTSBAR` -> `SYNCS.PHASECHK`).
 /// When false, `LDGSTS` carries a direct hardware write barrier (`W<bar>`) waited by the
@@ -1699,5 +1748,28 @@ mod tests {
             !sss.contains(&(true, 39)),
             "UBLKCP.S.S must not include unrelated UR39 (32-bit smem src): {sss:?}"
         );
+    }
+
+    #[test]
+    fn depbar_reserved_mask_covers_copy_groups_and_explicit_depbar() {
+        let parse = |body: &str| {
+            let src = format!(".entry t\n    .param u64 io\n{body}    EXIT ;\n.endentry\n");
+            crate::sass_file::parse_sass_file_str_strict(&src).unwrap().kernels[0].instructions.clone()
+        };
+        // LDGDEPBAR + DEPBAR.LE SB0, 0x2 -> reserves SB0 (0x01)
+        let k1 = parse("    LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64], P0 ;\n    LDGDEPBAR ;\n    DEPBAR.LE SB0, 0x2 ;\n");
+        assert_eq!(depbar_reserved_mask(&k1), 0x01);
+        // LDGSTS + DEPBAR.LE SB2, 0x0 -> reserves SB2 (0x04)
+        let k2 = parse("    LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64], P0 ;\n    DEPBAR.LE SB2, 0x0 ;\n");
+        assert_eq!(depbar_reserved_mask(&k2), 0x04);
+        // Non-zero threshold DEPBAR.LE SB1, 0x1 -> reserves SB1 (0x02)
+        let k3 = parse("    DEPBAR.LE SB1, 0x1 ;\n");
+        assert_eq!(depbar_reserved_mask(&k3), 0x02);
+        // Lone DEPBAR.LE SB0, 0x0 before EXIT (no LDGSTS/LDGDEPBAR/UTMACMDFLUSH) -> 0x00
+        let k4 = parse("    LDG.E R4, desc[UR4][R2.64] ;\n    DEPBAR.LE SB0, 0x0 ;\n");
+        assert_eq!(depbar_reserved_mask(&k4), 0x00);
+        // UTMACMDFLUSH -> reserves SB0 (0x01)
+        let k5 = parse("    UTMACMDFLUSH ;\n");
+        assert_eq!(depbar_reserved_mask(&k5), 0x01);
     }
 }

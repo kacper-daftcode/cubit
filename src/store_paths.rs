@@ -2661,12 +2661,12 @@ mod tests {
             );
         }
 
-        let usel = crate::parse_sass("USEL UR4, UR5, UR6, UP3", 0).unwrap();
+        let unk_u = crate::parse_sass("UFUNK UR4, UR5, UR6, UP3", 0).unwrap();
         assert!(
-            !crate::pred_liveness::pred_xfer(&usel, crate::pred_liveness::XferMode::Strict).known,
-            "USEL must be unknown to pred_liveness(Strict)"
+            !crate::pred_liveness::pred_xfer(&unk_u, crate::pred_liveness::XferMode::Strict).known,
+            "UFUNK must be unknown to pred_liveness(Strict)"
         );
-        let umask = pred_dests(&usel);
+        let umask = pred_dests(&unk_u);
         assert_ne!(
             umask & (1u16 << (NPRED + 3)),
             0,

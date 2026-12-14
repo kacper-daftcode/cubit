@@ -233,14 +233,14 @@ fn cr19_urf_edge_cases_urz_ur63_same_pair_dest_exclusion_and_legacy_model() {
         );
     }
 
-    // 4. Existing reg_liveness::reg_xfer invariants are NOT mutated (unlisted ops stay fail-closed).
+    // 4. reg_liveness::reg_xfer tracks verified UDP ops (ULEA/USHF) while unlisted ops stay fail-closed.
+    let ulea_x = reg_xfer(&parse_sass("ULEA UR8, UR4, UR9, 0x2", 0).unwrap());
+    assert!(ulea_x.known && ulea_x.udefs.contains(&8) && ulea_x.uuses.contains(&4) && ulea_x.uuses.contains(&9));
+    let ushf_x = reg_xfer(&parse_sass("USHF.L.U32 UR8, UR4, UR9, UR14", 0).unwrap());
+    assert!(ushf_x.known && ushf_x.udefs.contains(&8) && ushf_x.uuses.contains(&4) && ushf_x.uuses.contains(&9) && ushf_x.uuses.contains(&14));
     assert!(
-        !reg_xfer(&parse_sass("ULEA UR8, UR4, UR9, 0x2", 0).unwrap()).known,
-        "reg_xfer must keep ULEA fail-closed (known=false)"
-    );
-    assert!(
-        !reg_xfer(&parse_sass("USHF.L.U32 UR8, UR4, UR9, UR14", 0).unwrap()).known,
-        "reg_xfer must keep USHF fail-closed (known=false)"
+        !reg_xfer(&parse_sass("UNLISTEDOP UR8, UR4, UR9", 0).unwrap()).known,
+        "reg_xfer must keep genuinely unlisted opcodes fail-closed (known=false)"
     );
 }
 

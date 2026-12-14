@@ -507,6 +507,7 @@ fn cmd_ra(
     let opts = cubit::ra::RaOptions {
         target: target.map(cubit::ra_target::RaTarget::parse).transpose()?,
         no_share,
+        ..Default::default()
     };
     let parsed = match (cubit::ra::parse_mode_kind(mode)?, plan_path) {
         ("identity", None) => cubit::ra::RaMode::Identity,

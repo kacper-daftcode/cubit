@@ -135,6 +135,32 @@ pub fn target_xfer(target: RaTarget, ins: &Instruction) -> RegXfer {
                     add_span(&mut x, RegDom::R, d, 2, true);
                 }
             }
+            // SM120 32-bit ATOMG (e.g. `ATOMG.E.ADD.STRONG.GPU PT, R47, desc[UR8][R46.64], R87`)
+            // returns a single 32-bit GPR `Rd` (even/odd unrestricted), unlike sm_103a R0b's
+            // return-pair convention in `reg_liveness::reg_xfer`. Only `.64`/`.U64`/`.S64`/`.F64`/
+            // `.F32x2`/`.F16x4`/`.128` forms span a pair/quad on SM120.
+            if ins.opcode == "ATOMG"
+                && !ins.modifiers.iter().any(|m| {
+                    matches!(
+                        m.as_str(),
+                        ".64" | ".U64" | ".S64" | ".F64" | ".F32x2" | ".F16x4" | ".128"
+                    )
+                })
+            {
+                let mut shrunk_hi: Vec<u8> = Vec::new();
+                for sp in x.spans.iter_mut() {
+                    if sp.dom == RegDom::R && sp.is_def && sp.width == 2 && !sp.desc_ns {
+                        sp.width = 1;
+                        sp.align = 1;
+                        if (sp.base as u32) + 1 < dom_end(RegDom::R) {
+                            shrunk_hi.push(sp.base + 1);
+                        }
+                    }
+                }
+                for hi in shrunk_hi {
+                    x.rdefs.remove(&hi);
+                }
+            }
             for sp in x.spans.iter_mut() {
                 if sp.desc_ns {
                     continue;

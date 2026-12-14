@@ -229,7 +229,12 @@ fn pending(paths: &[Vec<usize>], fields: &[(u8, u8, u8)], s: usize) -> Vec<u8> {
 /// the scoreboards they are written on (7: not written); `lowest`: the copy group's bound. The
 /// caller writes each move: the setter's read barrier or write barrier, one wait bit on each of
 /// its waiters.
+#[allow(dead_code)]
 pub(crate) fn moves(paths: &[Vec<usize>], words: &[Word], uses: &[UseView], lowest: u8) -> Vec<Move> {
+    moves_with_reserved(paths, words, uses, (1u8 << lowest.min(6)) - 1)
+}
+
+pub(crate) fn moves_with_reserved(paths: &[Vec<usize>], words: &[Word], uses: &[UseView], reserved_mask: u8) -> Vec<Move> {
     let n = words.len();
     let dump = crate::sched_config::env_var("CUBIT_DUMP_USES").is_some();
     let mut fields: Vec<(u8, u8, u8)> = words.iter().map(|w| (w.waits, w.rb, w.wb)).collect();
@@ -316,7 +321,7 @@ pub(crate) fn moves(paths: &[Vec<usize>], words: &[Word], uses: &[UseView], lowe
         let mut to: Option<u8> = None;
         let mut bars: Vec<String> = Vec::new();
         for c in 0..NB as u8 {
-            if c == b || c < lowest {
+            if c == b || (reserved_mask & (1 << c)) != 0 {
                 bars.push(if c == b { "=" } else { "<" }.to_string());
                 continue;
             }

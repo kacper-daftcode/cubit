@@ -362,11 +362,12 @@ fn allocate_domain_best(
     dom: RegDom,
     orders: &[GroupOrder],
     share: bool,
+    pin_entry: bool,
 ) -> Result<(BTreeMap<u8, u8>, FullDomainStats, Vec<String>)> {
     let mut best: Option<(BTreeMap<u8, u8>, FullDomainStats, Vec<String>)> = None;
     let mut first_err = None;
     for &o in orders {
-        match allocate_domain_ordered(xfers, live, dom, o, share) {
+        match allocate_domain_ordered(xfers, live, dom, o, share, pin_entry) {
             Ok(cand) => {
                 if best.as_ref().is_none_or(|b| cand.1.watermark < b.1.watermark) {
                     best = Some(cand);
@@ -390,6 +391,7 @@ fn allocate_domain_ordered(
     dom: RegDom,
     group_order: GroupOrder,
     share: bool,
+    pin_entry: bool,
 ) -> Result<(BTreeMap<u8, u8>, FullDomainStats, Vec<String>)> {
     let (dom_excl, pool_max) = match dom {
         RegDom::R => (255u8, R_POOL_MAX),
@@ -412,36 +414,38 @@ fn allocate_domain_ordered(
             pins.push(format!("{:?}{} (clip-span)", dom, m));
         }
     }
-    if let Some(first) = live.first() {
-        let entry = match dom {
-            RegDom::R => &first.rlive_in,
-            _ => &first.ulive_in,
-        };
-        let mut pin_anchors: BTreeSet<u8> = BTreeSet::new();
-        for &s in entry {
-            for (&anchor, members) in &groups {
-                if members.contains(&s) {
-                    pin_anchors.insert(anchor);
+    if pin_entry {
+        if let Some(first) = live.first() {
+            let entry = match dom {
+                RegDom::R => &first.rlive_in,
+                _ => &first.ulive_in,
+            };
+            let mut pin_anchors: BTreeSet<u8> = BTreeSet::new();
+            for &s in entry {
+                for (&anchor, members) in &groups {
+                    if members.contains(&s) {
+                        pin_anchors.insert(anchor);
+                    }
                 }
             }
-        }
-        for &anchor in &pin_anchors {
-            let members = &groups[&anchor];
-            let size = members.len() as u8;
-            // Identity pins keep the OLD home even outside the allocator pool
-            // (e.g. UR63-real is ABI entry state on the certified corpus);
-            // the pool constraint applies only to fresh placements. The home
-            // must still be a real register of the domain, and its span must
-            // fit below the domain end.
-            if anchor as u32 + size as u32 > dom_excl as u32 {
-                bail!(
-                    "ra full: entry-live group at {:?} anchor {} width {} escapes the domain",
-                    dom, anchor, size
-                );
-            }
-            if placement.insert(anchor, anchor).is_none() {
-                for &m in members {
-                    pins.push(format!("{:?}{} (entry-live)", dom, m));
+            for &anchor in &pin_anchors {
+                let members = &groups[&anchor];
+                let size = members.len() as u8;
+                // Identity pins keep the OLD home even outside the allocator pool
+                // (e.g. UR63-real is ABI entry state on the certified corpus);
+                // the pool constraint applies only to fresh placements. The home
+                // must still be a real register of the domain, and its span must
+                // fit below the domain end.
+                if anchor as u32 + size as u32 > dom_excl as u32 {
+                    bail!(
+                        "ra full: entry-live group at {:?} anchor {} width {} escapes the domain",
+                        dom, anchor, size
+                    );
+                }
+                if placement.insert(anchor, anchor).is_none() {
+                    for &m in members {
+                        pins.push(format!("{:?}{} (entry-live)", dom, m));
+                    }
                 }
             }
         }
@@ -854,11 +858,20 @@ pub struct Placement<'a> {
     pub orders: &'a [GroupOrder],
     /// May two groups that are never alive together be given one register?
     pub share: bool,
+    /// Pin entry-live R registers to identity (true by default; set false only for
+    /// CALL-free `.entry` kernels under `allow_uninit_entry` where every entry-live R
+    /// is written on some path, e.g. `ptxas` 16-bit `PRMT Rd, Ra, 0x7610, Rd` or
+    /// lane-predicated `@!P3 LDS Rd ; SHFL.BFLY ... Rd`).
+    pub pin_entry_r: bool,
 }
 
 impl Placement<'static> {
-    /// The target-neutral pass: first-live order, registers shared.
-    pub const NEUTRAL: Placement<'static> = Placement { orders: &[GroupOrder::FirstLive], share: true };
+    /// The target-neutral pass: first-live order, registers shared, entry-live pinned.
+    pub const NEUTRAL: Placement<'static> = Placement {
+        orders: &[GroupOrder::FirstLive],
+        share: true,
+        pin_entry_r: true,
+    };
 }
 
 /// [`plan_full_kernel_live`] over several group orders: per register domain the placement with
@@ -876,8 +889,22 @@ pub fn plan_full_kernel_orders(
     insns: &[Instruction],
     placement: Placement,
 ) -> Result<(crate::ra::RegPlan, FullAllocStats)> {
-    let (rmap, rstats, rpins) = allocate_domain_best(xfers, live, RegDom::R, placement.orders, placement.share)?;
-    let (urmap, ustats, upins) = allocate_domain_best(xfers, live, RegDom::UR, placement.orders, placement.share)?;
+    let (rmap, rstats, rpins) = allocate_domain_best(
+        xfers,
+        live,
+        RegDom::R,
+        placement.orders,
+        placement.share,
+        placement.pin_entry_r,
+    )?;
+    let (urmap, ustats, upins) = allocate_domain_best(
+        xfers,
+        live,
+        RegDom::UR,
+        placement.orders,
+        placement.share,
+        true,
+    )?;
     let co = build_pred_cosets(pxfers, plive, insns);
     let pconf = pred_conflicts(&co.p);
     let upconf = pred_conflicts(&co.up);

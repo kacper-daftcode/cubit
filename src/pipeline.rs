@@ -1283,41 +1283,48 @@ fn schedule_directive_kernel_pre(
 
         // Cooperative-MMA accumulator-store WAR read-barrier
         if env_var("CUBIT_WAR_RB").as_deref() != Some("0") {
-            const WAR_RB: u8 = 0;
-            let is_mma = |op: &str| matches!(op, "QMMA" | "HMMA" | "IMMA" | "DMMA");
-            let accs: Vec<u8> = insns_with_ctrl
-                .iter()
-                .filter(|x| is_mma(&x.opcode))
-                .filter_map(|x| match x.operands.first() {
-                    Some(crate::ir::Operand::Reg { num, .. }) => Some(*num),
-                    _ => None,
-                })
-                .collect();
-            let is_store = |op: &str| matches!(op, "STG" | "STS" | "STL" | "ST" | "STGX");
-            let mut any_acc_store = false;
-            for insn in insns_with_ctrl.iter_mut() {
-                if sync_classes && insn.hand_sched {
-                    continue;
-                }
-                if is_store(&insn.opcode)
-                    && insn.operands.iter().any(|o| {
-                        matches!(
-                            o,
-                            crate::ir::Operand::Reg { num, .. }
-                                if accs.iter().any(|&a| *num >= a && *num < a.saturating_add(4))
-                        )
+            let depbar_res = if sync_classes {
+                crate::sync_class::depbar_reserved_mask(&insns_with_ctrl)
+            } else {
+                0
+            };
+            let war_rb_opt = (0..6u8).find(|&b| (depbar_res & (1 << b)) == 0);
+            if let Some(war_rb) = war_rb_opt {
+                let is_mma = |op: &str| matches!(op, "QMMA" | "HMMA" | "IMMA" | "DMMA");
+                let accs: Vec<u8> = insns_with_ctrl
+                    .iter()
+                    .filter(|x| is_mma(&x.opcode))
+                    .filter_map(|x| match x.operands.first() {
+                        Some(crate::ir::Operand::Reg { num, .. }) => Some(*num),
+                        _ => None,
                     })
-                {
-                    insn.ctrl.read_bar = WAR_RB;
-                    any_acc_store = true;
-                }
-            }
-            if any_acc_store {
+                    .collect();
+                let is_store = |op: &str| matches!(op, "STG" | "STS" | "STL" | "ST" | "STGX" | "STSM");
+                let mut any_acc_store = false;
                 for insn in insns_with_ctrl.iter_mut() {
-                    let carries_war = insn.raw_text.contains("barrier drain")
-                        || (mma_wait && is_mma(&insn.opcode) && !insn.hand_sched);
-                    if carries_war {
-                        insn.ctrl.wait_mask |= 1 << WAR_RB;
+                    if sync_classes && insn.hand_sched {
+                        continue;
+                    }
+                    if is_store(&insn.opcode)
+                        && insn.operands.iter().any(|o| {
+                            matches!(
+                                o,
+                                crate::ir::Operand::Reg { num, .. }
+                                    if accs.iter().any(|&a| *num >= a && *num < a.saturating_add(4))
+                            )
+                        })
+                    {
+                        insn.ctrl.read_bar = war_rb;
+                        any_acc_store = true;
+                    }
+                }
+                if any_acc_store {
+                    for insn in insns_with_ctrl.iter_mut() {
+                        let carries_war = insn.raw_text.contains("barrier drain")
+                            || (mma_wait && is_mma(&insn.opcode) && !insn.hand_sched);
+                        if carries_war {
+                            insn.ctrl.wait_mask |= 1 << war_rb;
+                        }
                     }
                 }
             }

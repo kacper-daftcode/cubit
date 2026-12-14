@@ -680,12 +680,13 @@ fn render(text: &str) -> PyResult<String> {
 /// Returns `(out_text, reports)` where `reports` is one dict per kernel.
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (text, target=None, no_share=false))]
+#[pyo3(signature = (text, target=None, no_share=false, allow_uninit_entry=false))]
 fn ra_full<'py>(
     py: Python<'py>,
     text: &str,
     target: Option<&str>,
     no_share: bool,
+    allow_uninit_entry: bool,
 ) -> PyResult<(String, Vec<Bound<'py, PyDict>>)> {
     let parsed_target = match target {
         Some(t) => Some(
@@ -697,6 +698,7 @@ fn ra_full<'py>(
     let opts = crate::ra::RaOptions {
         target: parsed_target,
         no_share,
+        allow_uninit_entry,
     };
     let run = crate::ra::run_file_opts(text, crate::ra::RaMode::Full, &opts)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("ra full: {e:#}")))?;

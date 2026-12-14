@@ -89,7 +89,12 @@ pub(crate) fn meet(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
 /// moves, the setters, the setters of the read barriers beside it, and for each scoreboard
 /// what bars it (`r` read barriers, `w` results, `h` words that would hold; `-` free, `<`
 /// below the copy group's, `t` a scoreboard of the loads at the tops, `=` its own).
+#[allow(dead_code)]
 pub(crate) fn moves(uses: &[UseView], topped: &[usize], guarded: &[usize], waits: &[u8], lowest: u8) -> Vec<(usize, u8)> {
+    moves_with_reserved(uses, topped, guarded, waits, (1u8 << lowest.min(6)) - 1)
+}
+
+pub(crate) fn moves_with_reserved(uses: &[UseView], topped: &[usize], guarded: &[usize], waits: &[u8], reserved_mask: u8) -> Vec<(usize, u8)> {
     const NB: usize = sp::NUM_BARRIERS;
     let dump = crate::sched_config::env_var("CUBIT_DUMP_USES").is_some();
     let mut colour: Vec<u8> = uses.iter().map(|x| x.colour).collect();
@@ -117,8 +122,8 @@ pub(crate) fn moves(uses: &[UseView], topped: &[usize], guarded: &[usize], waits
         let mut free: Option<u8> = None;
         let mut bars: Vec<String> = Vec::new();
         for b in 0..NB as u8 {
-            if b == own || b < lowest || loads.contains(&b) {
-                bars.push(if b == own { "=" } else if b < lowest { "<" } else { "t" }.to_string());
+            if b == own || (reserved_mask & (1 << b)) != 0 || loads.contains(&b) {
+                bars.push(if b == own { "=" } else if (reserved_mask & (1 << b)) != 0 { "<" } else { "t" }.to_string());
                 continue;
             }
             let (mut r, mut w) = (0usize, 0usize);
