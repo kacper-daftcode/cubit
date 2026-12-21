@@ -264,6 +264,109 @@ fn format_report_inner(
             }))
             .collect::<Vec<_>>());
     }
+    let rfc_hazards = rfc_zero_write_snoop_hazard(insns);
+    if !rfc_hazards.is_empty() {
+        let errors = rfc_hazards.iter().filter(|f| f.severity == "error").count();
+        let warnings = rfc_hazards.len() - errors;
+        line["rfc_zero_write_snoop"] = json!({
+            "errors": errors,
+            "warnings": warnings,
+            "findings": rfc_hazards
+                .into_iter()
+                .map(|f| json!({
+                    "severity": f.severity,
+                    "flagged": f.flagged,
+                    "slot": f.slot,
+                    "bank": f.bank,
+                    "reg": f.reg,
+                    "writer": f.writer,
+                    "reader": f.reader,
+                    "stall_since_write": f.stall_since_write,
+                    "self_overwrite": f.self_overwrite,
+                    "var_lat_writer": f.var_lat_writer,
+                    "flagged_text": text(insns, f.flagged),
+                    "writer_text": text(insns, f.writer),
+                    "reader_text": text(insns, f.reader),
+                }))
+                .collect::<Vec<_>>(),
+        });
+    }
+    let proxy_audit = proxy_fence_and_sttm_hoist_checks(insns, &dep_table.arch);
+    if !proxy_audit.is_empty() {
+        line["proxy_fence_audit"] = json!({
+            "fence_proxy_alias_expansion": proxy_audit
+                .fence_proxy_alias_expansion
+                .into_iter()
+                .map(|i| json!({
+                    "severity": "warn",
+                    "at": i,
+                    "text": text(insns, i),
+                    "note": "fence.proxy.alias lowers to LDCU c[0x0][0x2d8]&1 -> MEMBAR.SC.SYS + CCTL.IVALL (1,643c sm_103a / 800c sm_120 + full 64 KB L1D wipe); use narrow FENCE.VIEW.ASYNC.S or ld.relaxed.gpu + LDG.E.CG",
+                }))
+                .collect::<Vec<_>>(),
+            "sts_to_async_missing_fence_s": proxy_audit
+                .sts_to_async_missing_fence_s
+                .into_iter()
+                .map(|(sts, async_op)| json!({
+                    "severity": "error",
+                    "sts_at": sts,
+                    "async_at": async_op,
+                    "sts_text": text(insns, sts),
+                    "async_text": text(insns, async_op),
+                    "note": "Generic STS/STSM -> async TMA/TC requires FENCE.VIEW.ASYNC.S (0x73c6 HI bit 9=0); MEMBAR.{ALL,SC}.CTA corrupts STS.128->UTMASTG (3.8-26.1%) and UTCHMMA (7.3-8.6%) on live Blackwell silicon",
+                }))
+                .collect::<Vec<_>>(),
+            "syncs_arrive_hoisted_above_sttm": proxy_audit
+                .syncs_arrive_hoisted_above_sttm
+                .into_iter()
+                .map(|(sttm_before, arrive, sttm_after)| json!({
+                    "severity": "error",
+                    "sttm_before": sttm_before,
+                    "arrive_at": arrive,
+                    "sttm_after": sttm_after,
+                    "arrive_text": text(insns, arrive),
+                    "sttm_after_text": text(insns, sttm_after),
+                    "note": "SYNCS.ARRIVE hoisted above trailing STTM on sm_103a; restore tcgen05.fence::before_thread_sync (NOP) or move SYNCS.ARRIVE strictly after all STTM stores",
+                }))
+                .collect::<Vec<_>>(),
+            "utmacmdflush_behind_inflight_tma": proxy_audit
+                .utmacmdflush_behind_inflight_tma
+                .into_iter()
+                .map(|(tma, flush)| json!({
+                    "severity": "info",
+                    "tma_at": tma,
+                    "flush_at": flush,
+                    "tma_text": text(insns, tma),
+                    "flush_text": text(insns, flush),
+                    "note": "UTMACMDFLUSH behind in-flight TMA stalls +405-847c; prefer pre-allocated tensormap tables (PreAlloc-TMA-2s)",
+                }))
+                .collect::<Vec<_>>(),
+        });
+    }
+    if dep_table.arch == "sm_103a" {
+        let ffma2_wall = ffma2_six_read_port_wall(insns);
+        if !ffma2_wall.is_empty() {
+            line["ffma2_six_read_port_wall"] = json!(ffma2_wall
+                .into_iter()
+                .map(|i| json!({
+                    "at": i,
+                    "text": text(insns, i),
+                    "note": "sm_103a FFMA2_R_R_R_R with 3 distinct GPR sources and no effective .reuse (or Y=0) hits the 3.0c 6-read RF port wall (add 1 .reuse with Y=1, UR source, or duplicate GPR for 2.0c)",
+                }))
+                .collect::<Vec<_>>());
+        }
+    }
+    let imad_wide_hits = imad_wide_same_parity_warnings(insns);
+    if !imad_wide_hits.is_empty() {
+        line["imad_wide_same_parity"] = json!(imad_wide_hits
+            .into_iter()
+            .map(|i| json!({
+                "at": i,
+                "text": text(insns, i),
+                "note": "IMAD.WIDE with distinct same-parity (src0, src1) + 64b GPR src2 and 0 .reuse hits 4->5c (+25%) bank wall on both sm_120 and sm_103a (zero hardware dedup against src2; pair EO, add 1 .reuse, or move src2 to UR)",
+            }))
+            .collect::<Vec<_>>());
+    }
     line
 }
 
@@ -452,6 +555,599 @@ pub fn ffma2_reuse_without_yield(insns: &[Instruction]) -> Vec<usize> {
             }
         })
         .collect()
+}
+
+/// One finding of Blackwell's universal zero-write-snoop 6-entry `(3 ports x 2 banks R%2)`
+/// Register File Cache (RFC) hazard linter (RD7 #024).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RfcHazardFinding {
+    /// Instruction index that cached `reg` via `.reuse` with `hi[45] == 1` (`yield_flag == true`).
+    pub flagged: usize,
+    /// Operand source slot `p` in `{0, 1, 2}` (`A / B / C`).
+    pub slot: u8,
+    /// Register bank `reg % 2` (`0` = Even / Bank 0, `1` = Odd / Bank 1).
+    pub bank: u8,
+    /// GPR index `R0..R254` (`RZ = 255` excluded).
+    pub reg: u8,
+    /// Instruction index of ANY execution pipe overwriting `reg` (equals `flagged` on self-overwrite).
+    pub writer: usize,
+    /// Later instruction reading `reg` on the same operand slot `p`.
+    pub reader: usize,
+    /// Accumulated stall cycles from `writer` to `reader`.
+    pub stall_since_write: u32,
+    /// True for self-overwriting `.reuse` instructions (`OP Rd, Rd.reuse, ...`).
+    pub self_overwrite: bool,
+    /// True if `writer` is a variable-latency pipe (`LDS`, `LDG`, `SHFL`, `MUFU`, ...).
+    pub var_lat_writer: bool,
+    /// `"error"` when `stall_since_write >= 6 || var_lat_writer` (guaranteed silent stale on
+    /// SM120 & sm_103a); `"warn"` when `stall_since_write < 6` (forwarding-masked, brittle).
+    pub severity: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RfcEntry {
+    reg: u8,
+    flagged: usize,
+    stale_writer: Option<(usize, u32, bool)>,
+}
+
+fn is_var_latency_pipe(op: &str) -> bool {
+    matches!(
+        op,
+        "LDS"
+            | "LDG"
+            | "LDL"
+            | "LD"
+            | "LDSM"
+            | "LDC"
+            | "LDTM"
+            | "SHFL"
+            | "MUFU"
+            | "F2F"
+            | "I2F"
+            | "F2I"
+            | "S2R"
+            | "ATOM"
+            | "ATOMG"
+            | "ATOMS"
+            | "REDUX"
+            | "CREDUX"
+            | "POPC"
+            | "FLO"
+    )
+}
+
+fn rfc_written_gprs(ins: &Instruction) -> Vec<u8> {
+    let xfer = crate::reg_liveness::reg_xfer(ins);
+    if xfer.known {
+        return xfer.rdefs.into_iter().filter(|&r| r < 255).collect();
+    }
+    if let Some((defs, _uses)) = crate::sync_class::certified_xfer(ins) {
+        return defs
+            .into_iter()
+            .filter_map(|(is_u, r)| (!is_u && r < 255).then_some(r as u8))
+            .collect();
+    }
+    // Conservative fallback for unlisted opcodes: skip pure stores/compares/branches/barriers.
+    if matches!(
+        ins.opcode.as_str(),
+        "STS"
+            | "STG"
+            | "STL"
+            | "ST"
+            | "STSM"
+            | "STTM"
+            | "RED"
+            | "REDG"
+            | "ISETP"
+            | "FSETP"
+            | "DSETP"
+            | "HSETP2"
+            | "BRA"
+            | "JMP"
+            | "BRX"
+            | "JMX"
+            | "BRXU"
+            | "JMXU"
+            | "CALL"
+            | "JCAL"
+            | "RET"
+            | "EXIT"
+            | "BAR"
+            | "BARRIER"
+            | "WARPSYNC"
+            | "MEMBAR"
+            | "FENCE"
+            | "CCTL"
+            | "NOP"
+            | "SYNCS"
+            | "ARRIVES"
+            | "UTMALDG"
+            | "UTMASTG"
+            | "UTMAREDG"
+            | "UTMAPF"
+            | "UTMACMDFLUSH"
+    ) {
+        return Vec::new();
+    }
+    for op in &ins.operands {
+        match op {
+            crate::ir::Operand::Pred { .. } | crate::ir::Operand::UPred { .. } => continue,
+            crate::ir::Operand::Reg { num, .. } if *num < 255 => return vec![*num],
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
+fn rfc_source_gpr_slots(ins: &Instruction) -> [(Option<u8>, bool); 3] {
+    use crate::ir::Operand;
+    let mut slots = [(None, false); 3];
+    let op = ins.opcode.as_str();
+
+    // MOV_R_R maps its single source GPR onto slot 1 (bit 123), matching store_paths::ReuseSlots.
+    if op == "MOV" {
+        if let Some(Operand::Reg { num, reuse, .. }) = ins.operands.get(1) {
+            if *num < 255 {
+                slots[1] = (Some(*num), *reuse);
+            }
+        }
+        return slots;
+    }
+
+    let is_store_or_cmp = matches!(
+        op,
+        "STS"
+            | "STG"
+            | "STL"
+            | "ST"
+            | "STSM"
+            | "STTM"
+            | "RED"
+            | "REDG"
+            | "ISETP"
+            | "FSETP"
+            | "DSETP"
+            | "HSETP2"
+    );
+
+    let mut idx = 0usize;
+    if is_store_or_cmp {
+        while matches!(
+            ins.operands.get(idx),
+            Some(Operand::Pred { .. } | Operand::UPred { .. })
+        ) {
+            idx += 1;
+        }
+    } else if matches!(op, "SHFL" | "ATOMG" | "ATOMS" | "ATOM") {
+        // Leading Pred outputs + first Reg destination
+        while matches!(
+            ins.operands.get(idx),
+            Some(Operand::Pred { .. } | Operand::UPred { .. })
+        ) {
+            idx += 1;
+        }
+        if matches!(ins.operands.get(idx), Some(Operand::Reg { .. })) {
+            idx += 1;
+        }
+    } else {
+        // General dest-first ALU / load: skip leading Pred/UPred dests, first Reg/UReg dest,
+        // and any carry-out Pred/UPred dests (e.g. IADD3 Rd, PT, PT, Ra, Rb, Rc).
+        while matches!(
+            ins.operands.get(idx),
+            Some(Operand::Pred { .. } | Operand::UPred { .. })
+        ) {
+            idx += 1;
+        }
+        if matches!(
+            ins.operands.get(idx),
+            Some(Operand::Reg { .. } | Operand::UReg { .. })
+        ) {
+            idx += 1;
+        }
+        while matches!(
+            ins.operands.get(idx),
+            Some(Operand::Pred { .. } | Operand::UPred { .. })
+        ) {
+            idx += 1;
+        }
+    }
+
+    let mut slot = 0usize;
+    for operand in ins.operands.iter().skip(idx) {
+        if slot >= 3 {
+            break;
+        }
+        match operand {
+            Operand::Pred { .. } | Operand::UPred { .. } => continue,
+            Operand::Reg { num, reuse, .. } => {
+                if *num < 255 {
+                    slots[slot] = (Some(*num), *reuse);
+                }
+                slot += 1;
+            }
+            Operand::Addr { base_reg: Some(r), .. } | Operand::Desc { base_reg: Some(r), .. } => {
+                if *r < 255 {
+                    slots[slot] = (Some(*r), false);
+                }
+                slot += 1;
+            }
+            _ => {
+                slot += 1;
+            }
+        }
+    }
+    slots
+}
+
+fn branch_target_addrs(insns: &[Instruction]) -> std::collections::BTreeSet<u32> {
+    let mut targets = std::collections::BTreeSet::new();
+    for ins in insns {
+        for op in &ins.operands {
+            if let crate::ir::Operand::BranchTarget(addr) = *op {
+                targets.insert(addr);
+            }
+        }
+    }
+    targets
+}
+
+fn is_rfc_block_reset_op(op: &str) -> bool {
+    matches!(
+        op,
+        "BRA"
+            | "JMP"
+            | "BRX"
+            | "JMX"
+            | "BRXU"
+            | "JMXU"
+            | "CALL"
+            | "JCAL"
+            | "RET"
+            | "EXIT"
+            | "BAR"
+            | "BARRIER"
+            | "WARPSYNC"
+            | "BSYNC"
+    )
+}
+
+/// P0 Soundness Linter (RD7 #024): models Blackwell's 6-entry `(3 ports x 2 banks R%2)` RFC
+/// with ZERO hardware write-snooping across ALL execution pipes (`MOV`, `FADD`, `FFMA`, `IADD3`,
+/// `IMAD`, `LDS`, `SHFL`, `MUFU`, and self-overwriting `OP Rd, Rd.reuse, ...`), exact `(p, R%2)`
+/// read-eviction, and unconditional RFC flush on `hi[45] == 0` (`!ctrl.yield_flag`, even at W=1).
+pub fn rfc_zero_write_snoop_hazard(insns: &[Instruction]) -> Vec<RfcHazardFinding> {
+    let targets = branch_target_addrs(insns);
+    let mut rfc: [[Option<RfcEntry>; 2]; 3] = Default::default();
+    let mut findings = Vec::new();
+
+    for (i, ins) in insns.iter().enumerate() {
+        if i > 0 && targets.contains(&ins.addr) {
+            rfc = Default::default();
+        }
+
+        // Phase A — Source Reads (at issue of `i`)
+        let slots = rfc_source_gpr_slots(ins);
+        for (p, &(opt_r, ru)) in slots.iter().enumerate() {
+            if let Some(r) = opt_r {
+                let b = (r % 2) as usize;
+                if let Some(e) = rfc[p][b] {
+                    if e.reg == r {
+                        if let Some((writer, dist, var_lat)) = e.stale_writer {
+                            let severity = if dist >= 6 || var_lat { "error" } else { "warn" };
+                            findings.push(RfcHazardFinding {
+                                flagged: e.flagged,
+                                slot: p as u8,
+                                bank: b as u8,
+                                reg: r,
+                                writer,
+                                reader: i,
+                                stall_since_write: dist,
+                                self_overwrite: writer == e.flagged,
+                                var_lat_writer: var_lat,
+                                severity,
+                            });
+                        }
+                    }
+                }
+                // Exact (p, b) Read-Eviction / Latch Update
+                if ru && ins.ctrl.yield_flag {
+                    rfc[p][b] = Some(RfcEntry {
+                        reg: r,
+                        flagged: i,
+                        stale_writer: None,
+                    });
+                } else {
+                    rfc[p][b] = None;
+                }
+            }
+        }
+
+        // Phase B — Unconditional hi[45] == 0 Flush (even at W=1)
+        if !ins.ctrl.yield_flag {
+            rfc = Default::default();
+        }
+
+        // Phase C — Destination Writes (ZERO Write-Snoop across ALL pipes!)
+        let var_lat = is_var_latency_pipe(&ins.opcode);
+        for rd in rfc_written_gprs(ins) {
+            let b = (rd % 2) as usize;
+            for slot_entries in &mut rfc {
+                if let Some(e) = &mut slot_entries[b] {
+                    if e.reg == rd && e.stale_writer.is_none() {
+                        e.stale_writer = Some((i, 0, var_lat));
+                    }
+                }
+            }
+        }
+
+        // Phase D — Stall Advance
+        let stall = ins.ctrl.stall as u32;
+        for slot_entries in &mut rfc {
+            for entry in slot_entries.iter_mut().flatten() {
+                if let Some((_, ref mut dist, _)) = entry.stale_writer {
+                    *dist = dist.saturating_add(stall);
+                }
+            }
+        }
+
+        if is_rfc_block_reset_op(&ins.opcode) {
+            rfc = Default::default();
+        }
+    }
+    findings
+}
+
+/// Read-only P0/P1 proxy-fence, `fence.proxy.alias`, `STTM` hoist, and in-flight TMA
+/// `UTMACMDFLUSH` audit report (RD7 #025).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyFenceReport {
+    /// `LDCU c[0x0][0x2d8]` + `MEMBAR.SC.SYS` + `CCTL.IVALL` (or adjacent `MEMBAR.SC.SYS` + `CCTL.IVALL`).
+    pub fence_proxy_alias_expansion: Vec<usize>,
+    /// P0: `(sts_idx, async_consumer_idx)` missing `FENCE.VIEW.ASYNC.S` (`MEMBAR.{ALL,SC}.CTA` insufficient!).
+    pub sts_to_async_missing_fence_s: Vec<(usize, usize)>,
+    /// P0 (`sm_103a`): `(sttm_before, arrive_idx, sttm_after)` where `SYNCS.ARRIVE` was hoisted above `STTM`.
+    pub syncs_arrive_hoisted_above_sttm: Vec<(usize, usize, usize)>,
+    /// P1: `(tma_idx, flush_idx)` where `UTMACMDFLUSH` follows in-flight `UTMALDG`/`UTMASTG` within 12 insns.
+    pub utmacmdflush_behind_inflight_tma: Vec<(usize, usize)>,
+}
+
+impl ProxyFenceReport {
+    pub fn is_empty(&self) -> bool {
+        self.fence_proxy_alias_expansion.is_empty()
+            && self.sts_to_async_missing_fence_s.is_empty()
+            && self.syncs_arrive_hoisted_above_sttm.is_empty()
+            && self.utmacmdflush_behind_inflight_tma.is_empty()
+    }
+}
+
+fn is_membar_sc_sys(ins: &Instruction) -> bool {
+    ins.opcode == "MEMBAR" && ins.opcode_full == "MEMBAR.SC.SYS"
+}
+
+fn is_cctl_ivall(ins: &Instruction) -> bool {
+    ins.opcode == "CCTL" && ins.opcode_full == "CCTL.IVALL"
+}
+
+fn is_fence_view_async_s(ins: &Instruction) -> bool {
+    ins.opcode == "FENCE" && ins.opcode_full == "FENCE.VIEW.ASYNC.S"
+}
+
+fn is_fence_view_async_t(ins: &Instruction) -> bool {
+    ins.opcode == "FENCE" && ins.opcode_full == "FENCE.VIEW.ASYNC.T"
+}
+
+/// P0/P1 Soundness Linter #2 (RD7 #025): detects `fence.proxy.alias` expansion,
+/// `STS/STSM -> UTMASTG/UTMAREDG/UTC*MMA` missing `FENCE.VIEW.ASYNC.S` (explicitly NOT
+/// cleared by `MEMBAR.{ALL,SC}.CTA`), `sm_103a` `SYNCS.ARRIVE` hoisted above `STTM`, and
+/// `UTMACMDFLUSH` issued within 12 instructions behind in-flight `UTMALDG`/`UTMASTG`.
+pub fn proxy_fence_and_sttm_hoist_checks(insns: &[Instruction], arch: &str) -> ProxyFenceReport {
+    let mut rep = ProxyFenceReport::default();
+    let n = insns.len();
+    let targets = branch_target_addrs(insns);
+    let mut flagged_membar = std::collections::BTreeSet::new();
+
+    // 1. fence_proxy_alias_expansion
+    for (i, ins) in insns.iter().enumerate() {
+        let is_alias_ldcu = matches!(ins.opcode.as_str(), "LDCU" | "LDC")
+            && ins.operands.iter().any(|o| {
+                matches!(
+                    o,
+                    crate::ir::Operand::ConstMem {
+                        bank: 0,
+                        offset: 0x2d8,
+                        ..
+                    }
+                )
+            });
+        if is_alias_ldcu {
+            let end = (i + 8).min(n.saturating_sub(1));
+            let mut saw_membar: Option<usize> = None;
+            let mut saw_cctl = false;
+            for (j, succ) in insns.iter().enumerate().take(end + 1).skip(i + 1) {
+                if is_membar_sc_sys(succ) {
+                    saw_membar = Some(j);
+                } else if saw_membar.is_some() && is_cctl_ivall(succ) {
+                    saw_cctl = true;
+                    break;
+                }
+            }
+            if let (Some(mj), true) = (saw_membar, saw_cctl) {
+                rep.fence_proxy_alias_expansion.push(i);
+                flagged_membar.insert(mj);
+            }
+        }
+    }
+    for (i, ins) in insns.iter().enumerate() {
+        if is_membar_sc_sys(ins) && !flagged_membar.contains(&i) {
+            let end = (i + 2).min(n.saturating_sub(1));
+            if insns[i + 1..=end].iter().any(is_cctl_ivall) {
+                rep.fence_proxy_alias_expansion.push(i);
+            }
+        }
+    }
+
+    // 2. sts_to_async_missing_fence_s (cleared ONLY by FENCE.VIEW.ASYNC.S, never MEMBAR!)
+    let mut dirty_sts: Option<usize> = None;
+    for (i, ins) in insns.iter().enumerate() {
+        if i > 0 && targets.contains(&ins.addr) {
+            dirty_sts = None;
+        }
+        if matches!(ins.opcode.as_str(), "STS" | "STSM") {
+            dirty_sts = Some(i);
+        } else if is_fence_view_async_s(ins) {
+            dirty_sts = None;
+        } else if matches!(
+            ins.opcode.as_str(),
+            "UTMASTG" | "UTMAREDG" | "UTCHMMA" | "UTCQMMA" | "UTCOMMA" | "UTCMMA"
+        ) {
+            if let Some(sts_i) = dirty_sts {
+                rep.sts_to_async_missing_fence_s.push((sts_i, i));
+            }
+        }
+        if matches!(ins.opcode.as_str(), "EXIT" | "RET" | "BRA" | "JMP" | "BRX" | "JMX")
+            && ins.guard.is_none()
+        {
+            dirty_sts = None;
+        }
+    }
+
+    // 3. syncs_arrive_hoisted_above_sttm (sm_103a only)
+    if arch == "sm_103a" {
+        let mut sttm_before: Option<usize> = None;
+        let mut arrive_after: Option<(usize, usize)> = None;
+        for (i, ins) in insns.iter().enumerate() {
+            if i > 0 && targets.contains(&ins.addr) {
+                sttm_before = None;
+                arrive_after = None;
+            }
+            if is_fence_view_async_t(ins) || is_rfc_block_reset_op(&ins.opcode) {
+                sttm_before = None;
+                arrive_after = None;
+                continue;
+            }
+            if ins.opcode == "STTM" {
+                if let Some((sb, ak)) = arrive_after {
+                    rep.syncs_arrive_hoisted_above_sttm.push((sb, ak, i));
+                }
+                sttm_before = Some(i);
+            } else if ins.opcode == "SYNCS" && ins.opcode_full.starts_with("SYNCS.ARRIVE") {
+                if let Some(sb) = sttm_before {
+                    arrive_after = Some((sb, i));
+                }
+            }
+        }
+    }
+
+    // 4. utmacmdflush_behind_inflight_tma
+    let mut last_tma: Option<usize> = None;
+    for (i, ins) in insns.iter().enumerate() {
+        if i > 0 && targets.contains(&ins.addr) {
+            last_tma = None;
+        }
+        if matches!(ins.opcode.as_str(), "UTMALDG" | "UTMASTG") {
+            last_tma = Some(i);
+        } else if ins.opcode == "DEPBAR"
+            || (ins.opcode == "SYNCS" && ins.opcode_full.contains("PHASECHK"))
+            || is_rfc_block_reset_op(&ins.opcode)
+        {
+            last_tma = None;
+        } else if ins.opcode == "UTMACMDFLUSH" {
+            if let Some(tma_i) = last_tma {
+                if i.saturating_sub(tma_i) <= 12 {
+                    rep.utmacmdflush_behind_inflight_tma.push((tma_i, i));
+                }
+            }
+        }
+    }
+
+    rep
+}
+
+/// Indices of `sm_103a` `FFMA2` instructions hitting the `3.0c` 6-read GPR port wall
+/// (3 pairwise-distinct non-`RZ` GPR sources, no uniform/immediate source, and zero
+/// effective `.reuse` — either no `.reuse` flag or `hi[45] == 0` `!yield_flag`; RD7 #024).
+pub fn ffma2_six_read_port_wall(insns: &[Instruction]) -> Vec<usize> {
+    use crate::ir::Operand;
+    let mut out = Vec::new();
+    for (i, ins) in insns.iter().enumerate() {
+        if ins.opcode != "FFMA2" {
+            continue;
+        }
+        let mut gprs = Vec::with_capacity(3);
+        let mut has_non_gpr_src = false;
+        let mut has_reuse = false;
+        for op in ins.operands.iter().skip(1) {
+            match op {
+                Operand::Reg { num, reuse, .. } if *num < 255 => {
+                    gprs.push(*num);
+                    if *reuse {
+                        has_reuse = true;
+                    }
+                }
+                Operand::UReg { .. }
+                | Operand::FloatImm(_)
+                | Operand::Imm32(_)
+                | Operand::Imm64(_)
+                | Operand::ConstMem { .. } => {
+                    has_non_gpr_src = true;
+                }
+                _ => {}
+            }
+        }
+        let effective_reuse = has_reuse && ins.ctrl.yield_flag;
+        if !has_non_gpr_src
+            && gprs.len() == 3
+            && gprs[0] != gprs[1]
+            && gprs[1] != gprs[2]
+            && gprs[0] != gprs[2]
+            && !effective_reuse
+        {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Indices of `IMAD.WIDE` instructions hitting the Blackwell `4 -> 5c` (`+25%`) same-parity
+/// bank wall on both `sm_120` and `sm_103a`: distinct same-parity `(src0, src1)` + 64-bit GPR
+/// `src2` with zero effective `.reuse` (zero hardware deduplication against `src2`; RD7 #024).
+pub fn imad_wide_same_parity_warnings(insns: &[Instruction]) -> Vec<usize> {
+    use crate::ir::Operand;
+    let mut out = Vec::new();
+    for (i, ins) in insns.iter().enumerate() {
+        if ins.opcode != "IMAD" || !ins.modifiers.iter().any(|m| m == ".WIDE") {
+            continue;
+        }
+        // Skip dest Rd at index 0 and any optional predicate dests before (src0, src1, src2).
+        let srcs: Vec<&Operand> = ins
+            .operands
+            .iter()
+            .skip(1)
+            .filter(|o| !matches!(o, Operand::Pred { .. } | Operand::UPred { .. }))
+            .collect();
+        if srcs.len() < 3 {
+            continue;
+        }
+        if let (
+            Operand::Reg { num: a, reuse: ru0, .. },
+            Operand::Reg { num: b, reuse: ru1, .. },
+            Operand::Reg { num: c, reuse: ru2, .. },
+        ) = (srcs[0], srcs[1], srcs[2])
+        {
+            let effective_reuse = ins.ctrl.yield_flag && (*ru0 || *ru1 || *ru2);
+            if *a < 255
+                && *b < 255
+                && *c < 255
+                && *a != *b
+                && (*a % 2) == (*b % 2)
+                && !effective_reuse
+            {
+                out.push(i);
+            }
+        }
+    }
+    out
 }
 
 /// The `reuse` object of a kernel's line: the operand-reuse flags of its final words on every path

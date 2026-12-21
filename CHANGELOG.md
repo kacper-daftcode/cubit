@@ -4,6 +4,13 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-21 (Four RD7 `#024–#025` P0/P1 soundness linters in `src/legality.rs` & `store_paths.rs` doc reconciliation, A122)
+
+- **Add four read-only P0/P1 soundness linters to `src/legality.rs` (omitted when empty under `cubit-legality-1`) and reconcile `ReuseFlagFinding` documentation in `src/store_paths.rs`** (`src/legality.rs`, `src/store_paths.rs`, `tests/cr20_rd7_silicon_laws.rs`, `docs/KNOWN_ISSUES.md` A122):
+  1. `rfc_zero_write_snoop_hazard()`: 6-entry `(3 ports × 2 banks R%2)` RFC abstract state machine across all pipes + self-overwrite, exact `(p, R%2)` read-eviction, unconditional `hi[45]==0` flush, `"error"` at `stall_since_write >= 6 || var_lat_writer` vs `"warn"` at `< 6` (`line["rfc_zero_write_snoop"]`).
+  2. `proxy_fence_and_sttm_hoist_checks()`: `fence_proxy_alias_expansion`, P0 `sts_to_async_missing_fence_s` (cleared strictly by `FENCE.VIEW.ASYNC.S`, never `MEMBAR.{ALL,SC}.CTA`), P0 `sm_103a` `syncs_arrive_hoisted_above_sttm`, and `utmacmdflush_behind_inflight_tma` (`line["proxy_fence_audit"]`).
+  3. `ffma2_six_read_port_wall()` (`sm_103a` `3.0c` 6-read port wall) and `imad_wide_same_parity_warnings()` (`sm_103a` & `sm_120` same-parity `4->5c` wall with zero `src2` dedup).
+
 ## Unreleased — 2026-12-21 (`isa11` `aae7f15f05fb` sync, 128-bit quad URF read port across 21/21 UDP, RD7 cost/MOV tables, A121)
 
 - **Vendor `blackwell-isa@aae7f15f05fb` (`isa11` RD7 `#024–#027` silicon notes, 128b URF quad erratum, & iso-clock energy model on `4555e55c`; 0 encoding mutations across all 4 tables)** (`tables/sm120.json.gz`, `tables/sm103a.json.gz`, `tables/SOURCE.json`, `tables/cost_sm103a.json`, `tables/cost_sm120.json`, `tables/dep_latency_sm103a.json`, `tables/dep_latency_sm120.json`, `tools/stallfloor/gen_dep_latency.py`, `src/sched.rs`, `src/dep_stall.rs`, `tests/cr20_rd7_silicon_laws.rs`, `tests/cr19_sm121a_and_urf_port.rs`, `tests/cr18_rd5_rd6_silicon_laws.rs`, `tests/bug*.rs`, `docs/KNOWN_ISSUES.md` A121):

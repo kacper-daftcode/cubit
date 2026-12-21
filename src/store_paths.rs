@@ -1501,6 +1501,15 @@ fn gpr_uses(ins: &Instruction) -> Vec<u8> {
 /// it is). Nor does the yield flag matter here: a flag on a word without the yield flag was
 /// read as doing nothing — a trial again — and is walked like any other.
 ///
+/// *RD7 `#024` silicon reconciliation:* live SM120 & sm_103a probes prove universal zero
+/// write-snooping across ALL execution pipes (`MOV`, `FADD`, `FFMA`, `IADD3`, `IMAD`, `LDS`,
+/// `SHFL`, `MUFU`, and self-overwriting `OP Rd, Rd.reuse, ...`) returning silent stale data
+/// at `stall_since_write >= 6` (or after variable-latency writers), exact `(slot p, R % 2)`
+/// read-eviction, and unconditional RFC flush on `hi[45] == 0` (`!yield_flag`, even at `W = 1`).
+/// This post-encode walker intentionally stays conservative on encoded cubins for backward
+/// compatibility with existing `legality::compare` / `reuse` gates; see
+/// [`crate::legality::rfc_zero_write_snoop_hazard`] for the full 6-entry `(3 x 2)` IR linter.
+///
 /// `path` says what else the path passed. Two things may end an entry without being the law's
 /// "next reader through the slot"; the vendor's own text has a write behind each of them, and
 /// neither is the law — a write that only such a path reaches is counted APART, by kind, and
