@@ -2,7 +2,7 @@
 
 **An open-source Rust assembler, disassembler, and scheduler for NVIDIA Blackwell SASS (`SM120`, `SM103a`, `SM100a`, `SM121a`) — zero `nvcc`, zero `ptxas`, zero PTX.**
 
-**[ISA Databases (`blackwell-isa`) →](https://github.com/kacper-daftcode/blackwell-isa)** · **[Online ISA Reference →](https://kacper-daftcode.github.io/blackwell-isa/)** · **[Benchmarks & Writeups (`blackwellsmatter.com`) →](https://blackwellsmatter.com)**
+**[ISA Databases (`blackwell-isa`) →](https://github.com/kacper-daftcode/blackwell-isa)** · **[Online ISA Reference →](https://kacper-daftcode.github.io/blackwell-isa/)** · **[Tuner & Physics (`sasskit`) →](https://github.com/kacper-daftcode/sasskit)** · **[Benchmarks & Writeups (`blackwellsmatter.com`) →](https://blackwellsmatter.com)**
 
 ---
 
@@ -138,10 +138,10 @@ Multiple `.entry` blocks in one `.sass` file assemble into a single multi-kernel
 
 | Table | Target Silicon | Forms | Variants | Provenance (`_src`) | Verification Gate |
 |---|---|---:|---:|---:|---|
-| `tables/sm120.json.gz` | RTX 5090 / RTX PRO 6000 (GB202) | 988 | 38,901 | **100.00%** (0 unmeasured) | **1,811,600 / 1,811,600** strict words, 157 / 157 cubins byte-exact |
-| `tables/sm103a.json.gz` | Blackwell Ultra (B300 SXM6) | 562 | 38,002 | **99.16%** | 85,721 / 85,792 strict words across 328 B300/B200 cubins (328/328 frozen exact) |
-| `tables/sm100a.json.gz` | Blackwell Datacenter (B200) | 561 | 37,996 | **99.16%** | 99.924% exact-minus-schedule on 20.0M-instruction corpus (1,134 cubins) |
-| `tables/sm121a.json.gz` | Grace-Blackwell (DGX Spark / GB10) | 1,626 | 49,860 | **98.38%** | 91,927 / 91,927 decode, 91,926 / 91,927 strict re-encode |
+| `tables/sm120.json.gz` | RTX 5090 / RTX PRO 6000 (GB202) | 1,017 | 38,970 | **100.00%** (0 unmeasured) | **1,811,600 / 1,811,600** strict words, 157 / 157 cubins byte-exact |
+| `tables/sm103a.json.gz` | Blackwell Ultra (B300 SXM6) | 1,035 | 38,695 | **99.28%** | 85,721 / 85,792 strict words across 328 B300/B200 cubins (328/328 frozen exact) |
+| `tables/sm100a.json.gz` | Blackwell Datacenter (B200) | 1,034 | 38,547 | **99.18%** | 99.924% exact-minus-schedule on 20.0M-instruction corpus (1,134 cubins) |
+| `tables/sm121a.json.gz` | Grace-Blackwell (DGX Spark / GB10) | 1,656 | 49,941 | **98.49%** | 91,927 / 91,927 decode, 91,926 / 91,927 strict re-encode |
 
 Table management commands:
 ```bash
@@ -152,12 +152,18 @@ python3 tools/sync_table.py --unpack          # optionally unpack plain .json co
 
 ---
 
-## Silicon-Verified SM120 Hardware Laws
+## Silicon-Verified Blackwell Hardware Laws & Guardrails
 
-Key hardware behaviors measured directly on RTX 5090 and RTX PRO 6000 silicon and enforced by `cubit`:
+Key hardware behaviors measured directly on RTX 5090, RTX PRO 6000 (SM120), and HGX B300 (SM103a) silicon and enforced natively by `cubit`:
 
 - **Register granule shadow (`BUG-040`/`075`):** Declaring `.regcount N` exposes only `R0..R(N-3)`; touching `R(N-2)` or `R(N-1)` raises `CUDA_ERROR_ILLEGAL_INSTRUCTION` (except kernels using `USETMAXREG`).
 - **Strict multi-register operand alignment (`BUG-037`/`488`):** 64-bit pairs must start on even registers and 128-bit quads on multiples of 4 (including `IMAD.WIDE` 64-bit accumulator `c:c+1`, wide `LDG`/`STG`/`LDS`/`STS`/`LDSM`, `IADD.64`, and MMA fragments). `cubit asm` refuses off-grid operands on SM120.
+- **RD8 / RD9 Universal Yield & Latency Guardrails (`flag_rule` / `dep_stall`):**
+  - **`R2UR -> Stage-0` (`Y=0` + `12c` floor, RD8 Front U C11):** `R2UR` ignores hardware scoreboards; any non-frozen `R2UR` feeding a Tier-3 Stage-0 consumer (`LDCU`, `LDS`, `STS`, `LDG`, `STG`, `LDGSTS`, `ARRIVES`, `SYNCS`, `UTMA*`, `UTC*MMA`) automatically enforces `Y=0` (`0` extra cycles) and Stage-0 latency floors.
+  - **`[Y=1, S12..S15]` prohibition (RD9 Front V / SM120 OPEX):** Non-frozen instructions with `stall >= 12` unconditionally enforce `yield_flag = false` (`S12..S15` with `Y=1` collapses to `<= 1..7c` on B300 and is illegal OPEX on SM120).
+  - **`sm_103a` carry/guard yield guard (`K4-L`):** Clears `Y` on fixed-latency vector predicate holds (`stall >= 3`) feeding `.X` / `SEL` / `@P` consumers.
+- **Barrier-preserving re-scheduling (`CUBIT_KEEP_BARRIERS=1` / `keep_barriers=True`):** Preserves `ptxas`'s `[B:R:W]` scoreboards verbatim (0 instruction insertions, 0 recycle-stale delta) while re-solving fixed-latency/MMA stalls (`mma_spacing`, `mma_acc_latency`) and yield flags.
+- **Fail-closed ELF & opaque-word safety:** PC-sensitive offset-shift guard (refuses silent code-size shifts when `.nv.info` carries PC-relative metadata), opaque `__raw__` stall guards, `BRX`/`BRXU` RA fail-closed guard, `DEPBAR` scoreboard reservation, and native `LDG.E.NA{,.64,.128}` decode/encode across all four Blackwell tables.
 - **Predicate-guard latency floor (`S13`):** A predicate producer feeding a `@P` guard or guarded branch requires a 13-cycle stall floor (`S12` fails on silicon; `S00` acts as a hardware interlock).
 - **Atomics return via write barrier (`BUG-482`):** Consumers of `Rd` from `ATOM`/`ATOMG`/`ATOMS` must wait on the atomic's write barrier.
 - **Exact `.nv.shared` sizing (`BUG-483`):** `.nv.shared` controls the exact per-CTA shared-memory carveout; over-declaring by even 1 KB can halve occupancy across carveout boundaries.
@@ -204,11 +210,12 @@ docs/              Detailed engineering documentation (indexed below)
 
 ---
 
-## Related Projects
+## Related Projects & Blackwell Stack
 
-- **[blackwell-isa](https://github.com/kacper-daftcode/blackwell-isa)** — Machine-readable Blackwell ISA databases and online HTML references vendored by `cubit`.
-- **[sasskit](https://github.com/kacper-daftcode/sasskit)** — Post-compilation Blackwell SASS auditor, deterministic rewriter, certified tuner, and `.nvlop` factory built on `cubit`'s PyO3 v2 API.
-- **[blackwellsmatter.com](https://blackwellsmatter.com)** — Blackwell bare-metal engineering deep-dives and benchmarks powered by `cubit`.
+- **[blackwell-isa](https://github.com/kacper-daftcode/blackwell-isa)** — Machine-readable Blackwell ISA databases (`166,153` variants across SM120 / SM103a / SM100a / SM121a) and online HTML references vendored by `cubit`.
+- **[sasskit](https://github.com/kacper-daftcode/sasskit)** — Post-compilation Blackwell SASS auditor (38 RD1–RD9 rules), 14-pass deterministic rewriter, pure-stdlib TDP/DVFS physics engine (`sasskit.physics`), 4-gate certified tuner, and `.nvlop` factory built on `cubit`'s PyO3 v2 API.
+- **[vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet)** — Production Blackwell LLM inference stacks combining hand-scheduled `cubit` SASS kernels and `sasskit`-certified binary patches.
+- **[blackwellsmatter.com](https://blackwellsmatter.com)** — Blackwell bare-metal engineering deep-dives (#001–#032) and benchmarks powered by `cubit`.
 
 ## License
 

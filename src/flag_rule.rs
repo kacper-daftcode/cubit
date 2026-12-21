@@ -853,6 +853,258 @@ pub fn guard_sm103a_carry_yield(insns: &mut [Instruction]) -> Sm103aCarryYieldRe
     rep
 }
 
+/// Summary of [`guard_r2ur_stage0_and_stall12_yield`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct R2urStage0YieldReport {
+    /// Non-frozen `R2UR` instructions cleared from `Y=1` to `Y=0` for a Stage-0 consumer (RD8 C11).
+    pub cleared_r2ur: usize,
+    /// Non-frozen instructions with `stall >= 12` cleared from `Y=1` to `Y=0` (RD9 Front V / OPEX).
+    pub cleared_stall_ge12: usize,
+    /// `.reuse` flags dropped from words whose `yield_flag` was cleared.
+    pub reuse_dropped: usize,
+}
+
+fn is_r2ur_stage0_consumer_op(op: &str) -> bool {
+    matches!(
+        op,
+        "LDCU"
+            | "LDS"
+            | "STS"
+            | "LDL"
+            | "STL"
+            | "LDG"
+            | "STG"
+            | "LDGSTS"
+            | "ATOMS"
+            | "ATOMG"
+            | "ATOM"
+            | "RED"
+            | "REDG"
+            | "ARRIVES"
+            | "SYNCS"
+            | "UGETNEXTWORKID"
+            | "UTCBAR"
+            | "UTCCP"
+            | "UTCATOMSWS"
+            | "UTCSHIFT"
+            | "UBLKCP"
+            | "UBLKPF"
+            | "UBLKRED"
+            | "CCTL"
+            | "UTMACCTL"
+            | "UTMAREDG"
+            | "STTM"
+            | "LDTM"
+            | "UTMALDG"
+            | "UTMASTG"
+            | "UTMAPF"
+            | "UTCHMMA"
+            | "UTCQMMA"
+            | "UTCIMMA"
+            | "UTCMMA"
+            | "UTCOMMA"
+    )
+}
+
+/// Uniform registers written by an `R2UR` instruction (bit `u` set for `UR<u>`, `u < 63`).
+fn r2ur_dst_ureg_mask(insn: &Instruction) -> u64 {
+    if insn.opcode != "R2UR" || is_never_executed(insn) {
+        return 0;
+    }
+    let is_64 = insn.modifiers.iter().any(|m| m.eq_ignore_ascii_case(".64"));
+    // Both `R2UR URd, Rs` (op 0) and `R2UR Pd, URd, Rs` (op 1).
+    for op in insn.operands.iter().take(2) {
+        if let Operand::UReg { num, is_zero: false, .. } = *op {
+            if num < 63 {
+                let mut m = 1u64 << num;
+                if is_64 && num + 1 < 63 {
+                    m |= 1u64 << (num + 1);
+                }
+                return m;
+            }
+        }
+    }
+    0
+}
+
+/// Uniform registers unconditionally overwritten by `insn` (for killing an earlier `R2UR` def).
+fn uncond_dst_ureg_mask(insn: &Instruction) -> u64 {
+    if is_never_executed(insn) {
+        return 0;
+    }
+    let is_uncond = insn.guard.as_ref().is_none_or(|g| g.pred >= 7);
+    if !is_uncond {
+        return 0;
+    }
+    let op = insn.opcode.as_str();
+    let is_u_writer = op.starts_with('U')
+        || matches!(op, "R2UR" | "S2UR" | "LDCU" | "CS2UR" | "VOTEU");
+    if !is_u_writer {
+        return 0;
+    }
+    let is_64 = insn.modifiers.iter().any(|m| {
+        m.eq_ignore_ascii_case(".64") || m.eq_ignore_ascii_case(".WIDE")
+    });
+    let is_128 = insn.modifiers.iter().any(|m| m.eq_ignore_ascii_case(".128"));
+    for operand in insn.operands.iter().take(2) {
+        if let Operand::UReg { num, is_zero: false, .. } = *operand {
+            if num < 63 {
+                let width: u8 = if is_128 { 4 } else if is_64 { 2 } else { 1 };
+                let mut m = 0u64;
+                for k in 0..width {
+                    if num + k < 63 {
+                        m |= 1u64 << (num + k);
+                    }
+                }
+                return m;
+            }
+        }
+    }
+    0
+}
+
+/// Uniform registers read by a Stage-0 consumer (desc[UR], [..+UR], c[..][UR], and source UReg).
+fn stage0_read_ureg_mask(insn: &Instruction) -> u64 {
+    if is_never_executed(insn) {
+        return 0;
+    }
+    let mut mask = 0u64;
+    let first_is_ur_dst = matches!(
+        insn.opcode.as_str(),
+        "LDCU" | "UGETNEXTWORKID"
+    );
+    let is_64_addr = insn.modifiers.iter().any(|m| m.eq_ignore_ascii_case(".64"));
+    for (idx, op) in insn.operands.iter().enumerate() {
+        match *op {
+            Operand::Desc { ur_idx, .. } => {
+                if ur_idx < 63 {
+                    mask |= 1u64 << ur_idx;
+                    if ur_idx + 1 < 63 {
+                        mask |= 1u64 << (ur_idx + 1);
+                    }
+                }
+            }
+            Operand::Addr { ur_reg: Some(u), ref base_reg_suffix, .. } => {
+                if u < 63 {
+                    mask |= 1u64 << u;
+                    let wide = is_64_addr
+                        || base_reg_suffix
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(".64"));
+                    if wide && u + 1 < 63 {
+                        mask |= 1u64 << (u + 1);
+                    }
+                }
+            }
+            Operand::ConstMem { ur_reg: Some(u), .. } => {
+                if u < 63 {
+                    mask |= 1u64 << u;
+                }
+            }
+            Operand::UReg { num, is_zero: false, .. } => {
+                if idx == 0 && first_is_ur_dst {
+                    continue;
+                }
+                if num < 63 {
+                    mask |= 1u64 << num;
+                    if num + 1 < 63
+                        && matches!(
+                            insn.opcode.as_str(),
+                            "UTCHMMA"
+                                | "UTCQMMA"
+                                | "UTCIMMA"
+                                | "UTCMMA"
+                                | "UTCOMMA"
+                                | "UTMALDG"
+                                | "UTMASTG"
+                                | "UTMAPF"
+                        )
+                    {
+                        mask |= 1u64 << (num + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Universal Blackwell RD8/RD9 yield guardrail (SM120 / SM121a / SM100a / SM103a):
+///
+/// 1. **RD8 Front U C11 (`R2UR -> Stage-0`):** Hardware scoreboards do not interlock `R2UR`, and
+///    feeding a Tier-3 Stage-0 consumer (`LDCU`/`LDS`/`STS`/`LDG`/`STG`/`LDGSTS`/`ARRIVES`/
+///    `SYNCS`/`UTMALDG`/`UTCHMMA`/...) without at least one `Y=0` instruction between `R2UR` and
+///    the consumer silently reads stale uniform data on both SM120 and B300. Whenever a non-frozen
+///    `R2UR` with `yield_flag == true` reaches a Stage-0 consumer within the block with no
+///    intervening `Y=0`, clears `R2UR.ctrl.yield_flag = false` (0 extra cycles).
+/// 2. **RD9 Front V (`RD9_B300_Y1_STALL_GE12` / SM120 OPEX):** Any non-frozen instruction with
+///    `stall >= 12` and `yield_flag == true` collapses to `<= 1..7c` on B300 and is illegal OPEX on
+///    SM120; enforces `yield_flag = false` unconditionally.
+///
+/// Frozen (`hand_sched`) instructions, stalls, wait masks, and barriers are never modified.
+pub fn guard_r2ur_stage0_and_stall12_yield(insns: &mut [Instruction]) -> R2urStage0YieldReport {
+    let n = insns.len();
+    let mut rep = R2urStage0YieldReport::default();
+
+    // Pass 1: enforce stall >= 12 => yield_flag = false on every non-frozen instruction.
+    for ins in insns.iter_mut() {
+        if !ins.hand_sched && ins.ctrl.stall >= 12 && ins.ctrl.yield_flag {
+            ins.ctrl.yield_flag = false;
+            rep.cleared_stall_ge12 += 1;
+            if drop_reuse(ins) {
+                rep.reuse_dropped += 1;
+            }
+        }
+    }
+
+    // Pass 2: RD8 C11 — ensure every non-frozen `R2UR` feeding a Stage-0 consumer has at least
+    // one `Y=0` on `R2UR` or before the consumer.
+    let mut clear_r2ur = vec![false; n];
+    for d in 0..n {
+        if insns[d].hand_sched || !insns[d].ctrl.yield_flag {
+            continue;
+        }
+        let mut live = r2ur_dst_ureg_mask(&insns[d]);
+        if live == 0 {
+            continue;
+        }
+        for c in (d + 1)..n {
+            // If an intervening instruction already carries Y=0, the Stage-0 drain condition holds.
+            if c > d + 1 && !insns[c - 1].ctrl.yield_flag {
+                break;
+            }
+            if is_r2ur_stage0_consumer_op(&insns[c].opcode)
+                && (live & stage0_read_ureg_mask(&insns[c])) != 0
+            {
+                clear_r2ur[d] = true;
+                break;
+            }
+            // Stop at unconditional control transfers (EXIT, RET, unguarded BRA/BRX).
+            let is_uncond_branch = kind(&insns[c]) == Kind::Branch
+                && insns[c].guard.as_ref().is_none_or(|g| g.pred >= 7);
+            if is_uncond_branch {
+                break;
+            }
+            live &= !uncond_dst_ureg_mask(&insns[c]);
+            if live == 0 {
+                break;
+            }
+        }
+    }
+
+    for (i, ins) in insns.iter_mut().enumerate() {
+        if clear_r2ur[i] {
+            ins.ctrl.yield_flag = false;
+            rep.cleared_r2ur += 1;
+            if drop_reuse(ins) {
+                rep.reuse_dropped += 1;
+            }
+        }
+    }
+    rep
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,5 +1474,52 @@ L_end:
         }
         eprintln!("FLAG_RULE_TOTAL: matched {}/{total_words} (bad={total_bad})", total_words - total_bad);
         assert_eq!(total_bad, 0);
+    }
+
+    #[test]
+    fn guard_r2ur_stage0_and_stall12_enforces_rd8_c11_and_rd9_laws() {
+        // 1. R2UR (Y=1) -> intervening Y=1 ALU -> LDG.E.64 desc[UR4] must clear Y on R2UR
+        let mut k1 = vec![
+            mk("R2UR UR4, R8 ;", 0x00, 1, true),
+            mk("IADD3 R6, PT, PT, R6, 0x1, RZ ;", 0x10, 6, true),
+            mk("IADD3 R7, PT, PT, R7, 0x1, RZ ;", 0x20, 6, true),
+            mk("LDG.E.64 R10, desc[UR4][R2.64] ;", 0x30, 1, true),
+        ];
+        let r1 = guard_r2ur_stage0_and_stall12_yield(&mut k1);
+        assert_eq!(r1.cleared_r2ur, 1);
+        assert_eq!(r1.cleared_stall_ge12, 0);
+        assert!(!k1[0].ctrl.yield_flag, "R2UR feeding Stage-0 LDG must have Y=0");
+        assert!(k1[1].ctrl.yield_flag, "intervening ALU stays untouched");
+
+        // 2. Intervening Y=0 already satisfies RD8 C11 -> R2UR stays Y=1
+        let mut k2 = vec![
+            mk("R2UR UR4, R8 ;", 0x00, 1, true),
+            mk("IADD3 R6, PT, PT, R6, 0x1, RZ ;", 0x10, 11, false),
+            mk("LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64] ;", 0x20, 1, true),
+        ];
+        let r2 = guard_r2ur_stage0_and_stall12_yield(&mut k2);
+        assert_eq!(r2.cleared_r2ur, 0);
+        assert!(k2[0].ctrl.yield_flag, "intervening Y=0 already satisfies Stage-0 drain");
+
+        // 3. R2UR -> LDGSTS desc[UR5] (high half of UR4:UR5 pair) with all Y=1 clears Y on R2UR
+        let mut k3 = vec![
+            mk("R2UR UR5, R9 ;", 0x00, 1, true),
+            mk("LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64] ;", 0x10, 1, true),
+        ];
+        let r3 = guard_r2ur_stage0_and_stall12_yield(&mut k3);
+        assert_eq!(r3.cleared_r2ur, 1);
+        assert!(!k3[0].ctrl.yield_flag);
+
+        // 4. RD9_B300_Y1_STALL_GE12: any non-frozen instruction with stall >= 12 gets Y=0,
+        //    while frozen hand_sched instructions remain untouched.
+        let mut k4 = vec![
+            mk("UMOV UR4, 0x1 ;", 0x00, 12, true),
+            mk("UMOV UR5, 0x2 ;", 0x10, 13, true),
+        ];
+        k4[1].hand_sched = true;
+        let r4 = guard_r2ur_stage0_and_stall12_yield(&mut k4);
+        assert_eq!(r4.cleared_stall_ge12, 1);
+        assert!(!k4[0].ctrl.yield_flag);
+        assert!(k4[1].ctrl.yield_flag, "hand_sched word must not be altered");
     }
 }

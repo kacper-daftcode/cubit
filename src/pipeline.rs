@@ -1995,6 +1995,16 @@ fn schedule_directive_kernel_post(
         }
     }
 
+    if !sk.fully_frozen {
+        let rg = crate::flag_rule::guard_r2ur_stage0_and_stall12_yield(&mut sk.insns);
+        if verbose && (rg.cleared_r2ur > 0 || rg.cleared_stall_ge12 > 0) {
+            println!(
+                "  {}: RD8/RD9 yield guard: cleared Y on {} R2UR->Stage-0 and {} stall>=12 word(s), {} reuse flag(s) dropped",
+                def.name, rg.cleared_r2ur, rg.cleared_stall_ge12, rg.reuse_dropped
+            );
+        }
+    }
+
     if sk.sync_classes && !sk.fully_frozen {
         for ins in sk.insns.iter_mut().filter(|x| !x.hand_sched) {
             if !(1..=2).contains(&ins.ctrl.stall) || !ins.ctrl.yield_flag {
