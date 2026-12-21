@@ -382,6 +382,20 @@ WRITTEN_CELLS = [
     {"producer": "UIADD3", "consumer": "FFMA", "role": "u3", "L": 6,
      "basis": "RD6 #020 SM120 silicon floor 6 (+2c cross-file UR->Vec read vs 4c UR->UR)",
      "silicon": "RD6 #020 SM120: UIADD3 (UR) -> FFMA exact 6c floor (S05 stale, S06 fresh)"},
+    # RD7 #024 SM120 MOV -> {FFMA r1/r2/r3, FMUL r1} silicon cells (A121, 2026-12-14: +4 cells -> 631 total;
+    # NEVER lower below L=5: b33 3-column w32/c2w9s/g32 multi-occupancy floor is 5 | 5 | 5).
+    {"producer": "MOV", "consumer": "FFMA", "role": "r1", "L": 5,
+     "basis": "3-column SM120 silicon floor 5 | 5 | 5 (b33 w32/c2w9s/g32=5, w1/w8/w12=4 matching RD7 #024 W=1 FP32 pipe flip; lowers from defaults.data=6)",
+     "silicon": "b33 3-col (Server, WS alone, WS @ 400W): w1/w8/w12=4 (matches RD7 #024 a2b_sm120 W=1 MOV->FFMA=4c vs MOV->IADD3=5c), w32/c2w9s/g32=5 (binding floor 5 | 5 | 5)"},
+    {"producer": "MOV", "consumer": "FFMA", "role": "r2", "L": 5,
+     "basis": "3-column SM120 silicon floor 5 | 5 | 5 (b33 pd_mov_ffma_r2 w32/c2w9s/g32=5, w1/w8/w12=4 matching RD7 #024 W=1 FP32 pipe flip; lowers from defaults.data=6)",
+     "silicon": "b33 3-col pd_mov_ffma_r2: w1/w8/w12=4 (matches RD7 #024 a2b_sm120 W=1 MOV->FFMA=4c), w32/c2w9s/g32=5 (binding floor 5 | 5 | 5)"},
+    {"producer": "MOV", "consumer": "FFMA", "role": "r3", "L": 5,
+     "basis": "3-column SM120 silicon floor 5 | 5 | 5 (b33 w32/c2w9s/g32=5, w1/w8/w12=4 matching RD7 #024 W=1 FP32 pipe flip; lowers from defaults.data=6)",
+     "silicon": "b33 3-col (Server, WS alone, WS @ 400W): w1/w8/w12=4 (matches RD7 #024 a2b_sm120 W=1 MOV->FFMA=4c), w32/c2w9s/g32=5 (binding floor 5 | 5 | 5)"},
+    {"producer": "MOV", "consumer": "FMUL", "role": "r1", "L": 5,
+     "basis": "SM120 silicon floor 5 (symmetric with v6 MOV->FMUL r2=5 & b33 MOV->FFMA=5; lowers from defaults.data=6)",
+     "silicon": "v6 MOV->FMUL r2 S05: 0/32 fail, S04: 32/32 fail; RD7 #024 W=1 FP32 pipe=4c, multi-warp binding=5c"},
 ]
 # Three-column silicon-law updates applied to existing dense census cells (never below ptxas practice on served
 # kernels except where three-column silicon law explicitly supersedes an unmeasured or stale-v6 census floor; a cell

@@ -285,7 +285,7 @@ fn sm120_32bit_atomg_odd_dest_and_imnmx_s64_and_allow_uninit_entry() {
     );
     let run_atomg = run_file_opts(&src_atomg, RaMode::Full, &sm120()).expect("32-bit ATOMG into odd R47 must allocate on sm120");
     let m_atomg = rplan(&run_atomg);
-    assert!(m_atomg[&46] % 2 == 0, "LDC.64 base must stay even: {m_atomg:?}");
+    assert!(m_atomg[&46].is_multiple_of(2), "LDC.64 base must stay even: {m_atomg:?}");
     assert!(m_atomg[&47] == m_atomg[&46] + 1, "R46:R47 pair intact: {m_atomg:?}");
 
     // 2. IMNMX.S64 defines 64-bit pair at operand 2 (not operand 0)

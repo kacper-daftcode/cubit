@@ -119,10 +119,8 @@ fn stsm_gets_read_barrier_and_waits_on_data_and_addr_overwriters() {
         "MOV R44 overwriter must wait on STSM :R{rb_ch}: {mov_r44}\n{frozen}"
     );
     // store_paths must detect an unwaited STSM data overwrite when bare.
-    let bare = format!(
-        ".entry bare_stsm\n    .param u64 io\n    [B------:R-:W-:Y:S01] STSM.16.M88.4 [R41], R44 ;\n    [B------:R-:W-:Y:S01] MOV R47, RZ ;\n    [B------:R-:W-:Y:S05] EXIT ;\n.endentry\n"
-    );
-    let insns = cubit::sass_file::parse_sass_file_str_strict(&bare)
+    let bare = ".entry bare_stsm\n    .param u64 io\n    [B------:R-:W-:Y:S01] STSM.16.M88.4 [R41], R44 ;\n    [B------:R-:W-:Y:S01] MOV R47, RZ ;\n    [B------:R-:W-:Y:S05] EXIT ;\n.endentry\n";
+    let insns = cubit::sass_file::parse_sass_file_str_strict(bare)
         .unwrap()
         .kernels[0]
         .instructions

@@ -1,18 +1,18 @@
-//! Red-first tests for `cr19` (`A119` / `A120`):
-//! 1. Complete 21/21 UDP opcode coverage for Blackwell's single 64-bit-pair URF read port
-//!    (`urf_distinct_64b_source_pairs`, `CostModel::credit_of`, `Tier2CostHints::urf_port_cy`)
+//! Red-first tests for `cr19` (`A119` / `A120`, upgraded to 128-bit quad URF port in `A121`):
+//! 1. Complete 21/21 UDP opcode coverage for Blackwell's single 128-bit-quad URF read port
+//!    (`urf_distinct_128b_source_quads`, `CostModel::credit_of`, `Tier2CostHints::urf_port_cy`)
 //!    on both `tables/cost_sm120.json` and `tables/cost_sm103a.json` (`N-URF1` closure);
-//! 2. Edge cases: `URZ` / `255` exclusion, real `UR63` (`pair 31`), same-pair `UR4+UR5`,
+//! 2. Edge cases: `URZ` / `255` exclusion, real `UR63` (`quad 15`), same-quad `UR4+UR6+UR7`,
 //!    destination `UR` exclusion (incl. `ULOP3 UPd, URd` and `UIMNMX UP0, UP1, URd`),
-//!    `.64`/`.U64`/`.S64`/`UIMAD.WIDE` 64-bit pair expansion, legacy `CostModel` backward
-//!    compatibility, and preservation of `reg_liveness::reg_xfer` invariants;
+//!    `.64`/`.U64`/`.S64`/`UIMAD.WIDE` 64-bit pair expansion across quad boundaries, legacy
+//!    `CostModel` backward compatibility, and preservation of `reg_liveness::reg_xfer` invariants;
 //! 3. `isa10` `sm121a.json` provenance & census verification (`qmma-omma-sm121a-fix-2026-12-13`).
 
 use cubit::{
     ir::Operand,
     parser::parse_sass,
     reg_liveness::reg_xfer,
-    sched::{is_udp_alu_or_mov, urf_distinct_64b_source_pairs, CostModel, Tier2CostHints},
+    sched::{is_udp_alu_or_mov, urf_distinct_128b_source_quads, CostModel, Tier2CostHints},
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -61,7 +61,8 @@ fn cr19_urf_64b_port_covers_all_21_udp_opcodes_on_sm120_and_sm103a() {
         ("UIMAD", "UIMAD UR8, UR4, UR9, URZ", 2),
         ("UIMAD", "UIMAD UR8, UR4, UR9, UR14", 3),
         ("UIMAD", "UIMAD.WIDE UR8, UR4, UR9, UR14", 3),
-        ("UIMAD", "UIMAD.WIDE UR8, UR4, UR5, UR5", 2),
+        ("UIMAD", "UIMAD.WIDE UR8, UR4, UR5, UR5", 1),
+        ("UIMAD", "UIMAD.WIDE UR8, UR4, UR5, UR7", 2),
         // 4. ULEA
         ("ULEA", "ULEA UR8, UR4, 0x2", 1),
         ("ULEA", "ULEA UR8, UR4, UR9, 0x2", 2),
@@ -88,7 +89,8 @@ fn cr19_urf_64b_port_covers_all_21_udp_opcodes_on_sm120_and_sm103a() {
         ("UMOV", "UMOV UR8, 0x42", 0),
         ("UMOV", "UMOV UR8, UR4", 1),
         ("UMOV", "UMOV.64 UR8, UR4", 1),
-        ("UMOV", "UMOV.64 UR8, UR5", 2),
+        ("UMOV", "UMOV.64 UR8, UR5", 1),
+        ("UMOV", "UMOV.64 UR8, UR7", 2),
         // 10. UIMNMX (UP0, UP1, URd at slot 2 excluded!)
         ("UIMNMX", "UIMNMX.U32 UPT, UPT, UR8, UR4, 0x1, UPT, !UPT", 1),
         ("UIMNMX", "UIMNMX.U32 UPT, UPT, UR8, UR4, UR5, UPT, !UPT", 1),
@@ -136,20 +138,20 @@ fn cr19_urf_64b_port_covers_all_21_udp_opcodes_on_sm120_and_sm103a() {
     ];
 
     let mut seen_ops = BTreeSet::new();
-    for &(op, text, want_r64) in cases {
+    for &(op, text, want_r128) in cases {
         seen_ops.insert(op);
         assert!(is_udp_alu_or_mov(op), "{op} must be in is_udp_alu_or_mov");
         let ins = parse_sass(text, 0).unwrap_or_else(|e| panic!("parse `{text}`: {e}"));
         assert_eq!(ins.opcode, op, "parsed opcode mismatch for `{text}`");
 
-        let got_r64 = urf_distinct_64b_source_pairs(&ins);
+        let got_r128 = urf_distinct_128b_source_quads(&ins);
         assert_eq!(
-            got_r64, want_r64,
-            "r_64 mismatch for `{text}` (op={op}): got {got_r64}, want {want_r64}"
+            got_r128, want_r128,
+            "r_128 mismatch for `{text}` (op={op}): got {got_r128}, want {want_r128}"
         );
 
-        let want120 = base_credit(&cm120, text).max(want_r64 as f64);
-        let want103 = base_credit(&cm103, text).max(want_r64 as f64);
+        let want120 = base_credit(&cm120, text).max(want_r128 as f64);
+        let want103 = base_credit(&cm103, text).max(want_r128 as f64);
         let mut d120 = 0usize;
         let mut d103 = 0usize;
         let got120 = cm120.credit_of(&ins, &mut d120);
@@ -178,9 +180,9 @@ fn cr19_urf_64b_port_covers_all_21_udp_opcodes_on_sm120_and_sm103a() {
 
 #[test]
 fn cr19_urf_edge_cases_urz_ur63_same_pair_dest_exclusion_and_legacy_model() {
-    // 1. URZ excluded (is_zero=true), raw num=255 excluded, real UR63 counted as pair 31.
+    // 1. URZ excluded (is_zero=true), raw num=255 excluded, real UR63 counted in quad 15 (UR60..63).
     let all_urz = parse_sass("ULEA UR20, URZ, URZ, 0x2", 0).unwrap();
-    assert_eq!(urf_distinct_64b_source_pairs(&all_urz), 0);
+    assert_eq!(urf_distinct_128b_source_quads(&all_urz), 0);
 
     let mut raw255 = parse_sass("ULEA UR20, UR4, UR9, 0x2", 0).unwrap();
     raw255.operands[2] = Operand::UReg {
@@ -191,34 +193,34 @@ fn cr19_urf_edge_cases_urz_ur63_same_pair_dest_exclusion_and_legacy_model() {
         reuse: false,
         is_zero: false,
     };
-    assert_eq!(urf_distinct_64b_source_pairs(&raw255), 1, "raw UR255 must be excluded");
+    assert_eq!(urf_distinct_128b_source_quads(&raw255), 1, "raw UR255 must be excluded");
 
     let ur62_ur63 = parse_sass("ULEA UR20, UR62, UR63, 0x2", 0).unwrap();
     assert_eq!(
-        urf_distinct_64b_source_pairs(&ur62_ur63),
+        urf_distinct_128b_source_quads(&ur62_ur63),
         1,
-        "UR62 + real UR63 share aligned 64b pair 31"
+        "UR62 + real UR63 share aligned 128b quad 15 (UR60..63)"
     );
     let ur4_ur63 = parse_sass("ULEA UR20, UR4, UR63, 0x2", 0).unwrap();
     assert_eq!(
-        urf_distinct_64b_source_pairs(&ur4_ur63),
+        urf_distinct_128b_source_quads(&ur4_ur63),
         2,
-        "UR4 (pair 2) + real UR63 (pair 31) = 2 pairs"
+        "UR4 (quad 1) + real UR63 (quad 15) = 2 quads"
     );
 
-    // 2. Same-pair UR4+UR5 -> 1; destination UR20 excluded unless ALSO read as source.
-    let same_pair = parse_sass("USHF.L.U32 UR20, UR4, UR5, URZ", 0).unwrap();
-    assert_eq!(urf_distinct_64b_source_pairs(&same_pair), 1);
+    // 2. Same-quad UR4+UR6+UR7 -> 1; destination UR20 excluded unless ALSO read as source.
+    let same_quad = parse_sass("USHF.L.U32 UR20, UR4, UR6, UR7", 0).unwrap();
+    assert_eq!(urf_distinct_128b_source_quads(&same_quad), 1);
 
     let dest_also_src = parse_sass("ULEA UR20, UR20, UR4, 0x2", 0).unwrap();
-    assert_eq!(urf_distinct_64b_source_pairs(&dest_also_src), 2);
+    assert_eq!(urf_distinct_128b_source_quads(&dest_also_src), 2);
 
-    // 3. Legacy CostModel without `urf_64b_pair_read_port` stays strictly backward-compatible.
+    // 3. Legacy CostModel without `urf_128b_quad_read_port` stays strictly backward-compatible.
     let legacy = CostModel::from_str_json(
         r#"{"arch":"sm_120","quantum_cy":4.0,"dep_link_latency_slots":4.0,"credits_default":1.0,"credits":{"ULEA":1.0,"USHF":1.0,"UFFMA":1.0,"UPRMT":1.0}}"#,
     )
     .unwrap();
-    assert!(legacy.urf_64b_pair_read_port.is_none());
+    assert!(legacy.urf_128b_quad_read_port.is_none());
     for text in [
         "ULEA.HI UR8, UPT, UR4, UR9, UR14, 0x2",
         "USHF.L.U32 UR8, UR4, UR9, UR14",

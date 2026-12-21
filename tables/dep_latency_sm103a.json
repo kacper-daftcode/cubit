@@ -4091,11 +4091,67 @@
     },
     {
       "producer": "MOV",
+      "consumer": "FADD",
+      "role": "r1",
+      "L": 5,
+      "basis": "RD7 #024 B300 sm_103a silicon floor 5 (MOV executes on INT32 pipe on B300: MOV->IADD3=4c, MOV->FP32=5c)",
+      "silicon": "RD7 #024 B300 sm_103a (a2b_sm103a): standalone MOV_RI/MOV_RR -> FP32 FMA/FADD pipe S04 stale (reads 0.0), S05 fresh"
+    },
+    {
+      "producer": "MOV",
+      "consumer": "FADD",
+      "role": "r2",
+      "L": 5,
+      "basis": "RD7 #024 B300 sm_103a silicon floor 5 (MOV executes on INT32 pipe on B300: MOV->IADD3=4c, MOV->FP32=5c)",
+      "silicon": "RD7 #024 B300 sm_103a (a2b_sm103a): standalone MOV_RI/MOV_RR -> FP32 FMA/FADD pipe S04 stale (reads 0.0), S05 fresh"
+    },
+    {
+      "producer": "MOV",
+      "consumer": "FFMA",
+      "role": "r1",
+      "L": 5,
+      "basis": "RD7 #024 B300 sm_103a silicon floor 5 (MOV executes on INT32 pipe on B300: MOV->IADD3=4c, MOV->FFMA=5c)",
+      "silicon": "RD7 #024 B300 sm_103a (a2b_sm103a): standalone MOV_RI/MOV_RR -> FFMA S04 stale (5.00), S05 fresh (35.00/26.00)"
+    },
+    {
+      "producer": "MOV",
+      "consumer": "FFMA",
+      "role": "r2",
+      "L": 5,
+      "basis": "RD7 #024 B300 sm_103a silicon floor 5 (MOV executes on INT32 pipe on B300: MOV->IADD3=4c, MOV->FFMA=5c)",
+      "silicon": "RD7 #024 B300 sm_103a (a2b_sm103a): standalone MOV_RI/MOV_RR -> FFMA S04 stale (5.00), S05 fresh (35.00/26.00)"
+    },
+    {
+      "producer": "MOV",
+      "consumer": "FFMA",
+      "role": "r3",
+      "L": 5,
+      "basis": "RD7 #024 B300 sm_103a silicon floor 5 (MOV executes on INT32 pipe on B300: MOV->IADD3=4c, MOV->FFMA=5c)",
+      "silicon": "RD7 #024 B300 sm_103a (a2b_sm103a): standalone MOV_RI/MOV_RR -> FFMA S04 stale (5.00), S05 fresh (35.00/26.00)"
+    },
+    {
+      "producer": "MOV",
+      "consumer": "FMUL",
+      "role": "r1",
+      "L": 5,
+      "basis": "RD7 #024 B300 sm_103a silicon floor 5 (MOV executes on INT32 pipe on B300: MOV->IADD3=4c, MOV->FP32=5c)",
+      "silicon": "RD7 #024 B300 sm_103a (a2b_sm103a): standalone MOV_RI/MOV_RR -> FP32 FMA/FMUL pipe S04 stale, S05 fresh"
+    },
+    {
+      "producer": "MOV",
+      "consumer": "FMUL",
+      "role": "r2",
+      "L": 5,
+      "basis": "RD7 #024 B300 sm_103a silicon floor 5 (MOV executes on INT32 pipe on B300: MOV->IADD3=4c, MOV->FP32=5c)",
+      "silicon": "RD7 #024 B300 sm_103a (a2b_sm103a): standalone MOV_RI/MOV_RR -> FP32 FMA/FMUL pipe S04 stale, S05 fresh"
+    },
+    {
+      "producer": "MOV",
       "consumer": "IADD3",
       "role": "r1",
       "L": 4,
       "basis": "sm_103a silicon floor 4 (v3 floor_global / floor_f2fp_d0 / floor_r2ur_in_d0)",
-      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0)"
+      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0); RD7 #024 B300 sm_103a (a2b_sm103a): MOV executes on INT32 pipe (MOV_RI->IADD3 S04 fresh = 0x41200000, MOV->FP32 = 5c)"
     },
     {
       "producer": "MOV",
@@ -4103,7 +4159,7 @@
       "role": "r2",
       "L": 4,
       "basis": "sm_103a silicon floor 4 (v3 floor_global / floor_f2fp_d0 / floor_r2ur_in_d0)",
-      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0)"
+      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0); RD7 #024 B300 sm_103a (a2b_sm103a): MOV executes on INT32 pipe (MOV_RI->IADD3 S04 fresh = 0x41200000, MOV->FP32 = 5c)"
     },
     {
       "producer": "MOV",
@@ -4111,7 +4167,7 @@
       "role": "r3",
       "L": 4,
       "basis": "sm_103a silicon floor 4 (v3 floor_global / floor_f2fp_d0 / floor_r2ur_in_d0)",
-      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0)"
+      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0); RD7 #024 B300 sm_103a (a2b_sm103a): MOV executes on INT32 pipe (MOV_RI->IADD3 S04 fresh = 0x41200000, MOV->FP32 = 5c)"
     },
     {
       "producer": "MOV",
@@ -4151,7 +4207,7 @@
       "role": "r1",
       "L": 4,
       "basis": "sm_103a silicon floor 4 (v3 floor_global / floor_f2fp_d0 / floor_r2ur_in_d0)",
-      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0)"
+      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0); RD7 #024 B300 sm_103a (a2b_sm103a): MOV executes on INT32 pipe (MOV_RI->IADD3 S04 fresh = 0x41200000, MOV->FP32 = 5c)"
     },
     {
       "producer": "MOV",
@@ -4159,7 +4215,7 @@
       "role": "r2",
       "L": 4,
       "basis": "sm_103a silicon floor 4 (v3 floor_global / floor_f2fp_d0 / floor_r2ur_in_d0)",
-      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0)"
+      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0); RD7 #024 B300 sm_103a (a2b_sm103a): MOV executes on INT32 pipe (MOV_RI->IADD3 S04 fresh = 0x41200000, MOV->FP32 = 5c)"
     },
     {
       "producer": "MOV",
@@ -4167,7 +4223,7 @@
       "role": "r3",
       "L": 4,
       "basis": "sm_103a silicon floor 4 (v3 floor_global / floor_f2fp_d0 / floor_r2ur_in_d0)",
-      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0)"
+      "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0); RD7 #024 B300 sm_103a (a2b_sm103a): MOV executes on INT32 pipe (MOV_RI->IADD3 S04 fresh = 0x41200000, MOV->FP32 = 5c)"
     },
     {
       "producer": "MOV",

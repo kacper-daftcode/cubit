@@ -134,23 +134,29 @@ pub struct CostModel {
     /// for v1/legacy cost models (zero behaviour change).
     #[serde(default)]
     pub anti_pairing: Vec<AntiPairRule>,
-    /// Single 64-bit-pair URF read port model (`UR[2k]:UR[2k+1]`, RD6 #020).
-    /// Absent (`None`) in legacy cost-model fixtures for 100 % backward compatibility.
+    /// Single 128-bit aligned quad URF read port model (`UR[4k:4k+3]`, `UR >> 2`, RD7 #024;
+    /// supersedes #020/cr18 64b-pair spec). Absent (`None`) in legacy cost-model fixtures for
+    /// 100 % backward compatibility.
     #[serde(default)]
-    pub urf_64b_pair_read_port: Option<UrfPortModel>,
+    pub urf_128b_quad_read_port: Option<UrfQuadPortModel>,
 }
 
-/// Blackwell single 64-bit-pair URF read port model (`UR[2k]:UR[2k+1]`, RD6 #020):
-/// effective UDP issue cost is `max(II_ALU, r_64)` where `r_64` is the count of
-/// distinct non-`URZ` aligned 64-bit uniform register pairs read by the instruction.
+/// Blackwell single 128-bit aligned quad URF read port model (`UR[4k:4k+3]`, `UR >> 2`,
+/// RD7 #024): effective UDP issue cost is `max(II_ALU, r_128)` where `r_128` is the count
+/// of distinct non-`URZ` aligned 128-bit uniform register quads read by the instruction.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-pub struct UrfPortModel {
+pub struct UrfQuadPortModel {
     #[serde(default)]
     pub enabled: bool,
+    /// Architectural quad alignment in 32-bit uniform registers (`4` = 128-bit `UR[4k:4k+3]`).
+    #[serde(default = "default_urf_quad_align")]
+    pub quad_alignment: u8,
     #[serde(default)]
-    pub pair_alignment: u8,
-    #[serde(default)]
-    pub cy_by_distinct_pairs: BTreeMap<String, f64>,
+    pub cy_by_distinct_quads: BTreeMap<String, f64>,
+}
+
+fn default_urf_quad_align() -> u8 {
+    4
 }
 
 /// One adjacent-issue (d=1) anti-pairing penalty rule in a cost model.
@@ -367,18 +373,18 @@ impl CostModel {
     }
 
     /// Effective issue-slot cost of one instruction, applying Blackwell's single
-    /// 64-bit-pair URF read port law (`max(II_ALU, r_64)`) to UDP ALU/MOV instructions
-    /// whenever `urf_64b_pair_read_port` is enabled.
+    /// 128-bit aligned quad URF read port law (`max(II_ALU, r_128)`, `UR >> 2`) to
+    /// UDP ALU/MOV instructions whenever `urf_128b_quad_read_port` is enabled.
     pub fn effective_credit_of(&self, ins: &Instruction, defaulted: &mut usize) -> f64 {
         let base = self.lookup_credit(ins, defaulted);
         if self
-            .urf_64b_pair_read_port
+            .urf_128b_quad_read_port
             .as_ref()
             .is_some_and(|p| p.enabled)
             && is_udp_alu_or_mov(ins.opcode.as_str())
         {
-            let r64 = urf_distinct_64b_source_pairs(ins) as f64;
-            base.max(r64)
+            let r128 = urf_distinct_128b_source_quads(ins) as f64;
+            base.max(r128)
         } else {
             base
         }
@@ -387,7 +393,7 @@ impl CostModel {
     /// Issue-slot cost of one instruction. Lookup order: full opcode
     /// (`IMAD.WIDE.MOV`), then base + each single modifier (`IMAD.WIDE`),
     /// then base opcode (`IMAD`), then `credits_default` (counted), followed by
-    /// the single 64-bit-pair URF read port floor when enabled.
+    /// the single 128-bit aligned quad URF read port floor when enabled.
     pub fn credit_of(&self, ins: &Instruction, defaulted: &mut usize) -> f64 {
         self.effective_credit_of(ins, defaulted)
     }
@@ -416,7 +422,7 @@ impl CostModel {
 }
 
 /// True for Uniform Datapath (UDP) ALU and `UMOV` instructions subject to
-/// Blackwell's single 64-bit-pair URF read port (`UR[2k]:UR[2k+1]`).
+/// Blackwell's single 128-bit aligned quad URF read port (`UR[4k:4k+3]`, `UR >> 2`).
 pub fn is_udp_alu_or_mov(op: &str) -> bool {
     matches!(
         op,
@@ -444,24 +450,24 @@ pub fn is_udp_alu_or_mov(op: &str) -> bool {
     )
 }
 
-/// Count distinct non-`URZ` aligned 64-bit uniform register pairs `UR[2k]:UR[2k+1]`
-/// read (source operands only) by `ins`.
+/// Count distinct non-`URZ` aligned 128-bit uniform register quads `UR[4k:4k+3]` (`UR >> 2`)
+/// read (source operands only) by `ins` (RD7 #024: supersedes 64-bit-pair model).
 ///
-/// Handles all 21 UDP ALU/MOV opcodes in [`is_udp_alu_or_mov`] directly from parsed
-/// operands — excluding destination `UR` slots (including slot-1 `URd` on
+/// Preserves complete 21/21 UDP ALU/MOV opcode coverage in [`is_udp_alu_or_mov`] directly
+/// from parsed operands — excluding destination `UR` slots (including slot-1 `URd` on
 /// `ULOP3 UPd, URd, ...` and slot-2 `URd` on `UIMNMX UP0, UP1, URd, ...`), excluding
-/// `URZ` (`is_zero` or `255`), counting real `UR63` as pair `31`, and expanding
+/// `URZ` (`is_zero` or `255`), counting real `UR63` as quad `15` (`63 >> 2`), and expanding
 /// 64-bit `.64`/`.U64`/`.S64` sources and `UIMAD.WIDE` 64-bit addends — while leaving
-/// [`crate::reg_liveness::reg_xfer`] invariants untouched and falling back to it for
-/// non-UDP instructions.
-pub fn urf_distinct_64b_source_pairs(ins: &Instruction) -> usize {
+/// [`crate::reg_liveness::reg_xfer`] invariants untouched and excluding `desc_ns`
+/// descriptor-table indices in the fallback path.
+pub fn urf_distinct_128b_source_quads(ins: &Instruction) -> usize {
     use crate::ir::Operand;
-    let mut pairs = BTreeSet::<u8>::new();
-    let record_ur = |pairs: &mut BTreeSet<u8>, base: u8, width: usize| {
+    let mut quads = BTreeSet::<u8>::new();
+    let record_ur = |quads: &mut BTreeSet<u8>, base: u8, width: usize| {
         for off in 0..width {
             let u = base.saturating_add(off as u8);
             if u < 255 {
-                pairs.insert(u / 2);
+                quads.insert(u >> 2);
             }
         }
     };
@@ -519,28 +525,28 @@ pub fn urf_distinct_64b_source_pairs(ins: &Instruction) -> usize {
                     } else {
                         1
                     };
-                    record_ur(&mut pairs, *num, w);
+                    record_ur(&mut quads, *num, w);
                 }
                 Operand::Addr { ur_reg: Some(u), .. }
                 | Operand::ConstMem { ur_reg: Some(u), .. }
                     if *u < 255 =>
                 {
-                    record_ur(&mut pairs, *u, 1);
+                    record_ur(&mut quads, *u, 1);
                 }
                 _ => {}
             }
         }
-        return pairs.len();
+        return quads.len();
     }
     let xfer = crate::reg_liveness::reg_xfer(ins);
     for sp in xfer
         .spans
         .iter()
-        .filter(|s| !s.is_def && s.dom == crate::reg_liveness::RegDom::UR)
+        .filter(|s| !s.is_def && !s.desc_ns && s.dom == crate::reg_liveness::RegDom::UR)
     {
-        record_ur(&mut pairs, sp.base, sp.width);
+        record_ur(&mut quads, sp.base, sp.width);
     }
-    pairs.len()
+    quads.len()
 }
 
 /// Dependency-edge classes. R/UR/P/UP triples come straight from the
@@ -2379,13 +2385,13 @@ pub struct Tier2CostHints {
     pub pipes: HashMap<String, String>,
     pub pipe_overlap: HashMap<(String, String), f64>,
     pub anti_pairing: Vec<AntiPairRule>,
-    pub urf_64b_pair_read_port: Option<UrfPortModel>,
+    pub urf_128b_quad_read_port: Option<UrfQuadPortModel>,
     credits: BTreeMap<String, f64>,
 }
 
 impl Tier2CostHints {
     /// Parse `var_latency_hide_cy`, `pipes`, `pipe_overlap`, `anti_pairing`, `credits`, and
-    /// `urf_64b_pair_read_port` sections from a cost-model JSON string.
+    /// `urf_128b_quad_read_port` sections from a cost-model JSON string.
     pub fn from_str_json(text: &str) -> Self {
         let mut out = Self::default();
         let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -2431,9 +2437,9 @@ impl Tier2CostHints {
                 out.anti_pairing = rules;
             }
         }
-        if let Some(up) = v.get("urf_64b_pair_read_port") {
-            if let Ok(m) = serde_json::from_value::<UrfPortModel>(up.clone()) {
-                out.urf_64b_pair_read_port = Some(m);
+        if let Some(up) = v.get("urf_128b_quad_read_port") {
+            if let Ok(m) = serde_json::from_value::<UrfQuadPortModel>(up.clone()) {
+                out.urf_128b_quad_read_port = Some(m);
             }
         }
         out
@@ -2509,11 +2515,11 @@ impl Tier2CostHints {
     }
 
     /// Estimated URF read-port occupancy in cycles for a UDP ALU/MOV instruction under
-    /// Blackwell's single 64-bit-pair URF read port law (`max(II_ALU, r_64)`).
+    /// Blackwell's single 128-bit aligned quad URF read port law (`max(II_ALU, r_128)`, `UR >> 2`).
     /// Returns `1.0` for non-UDP instructions or when the port model is disabled.
     pub fn urf_port_cy(&self, ins: &Instruction) -> f64 {
         if !self
-            .urf_64b_pair_read_port
+            .urf_128b_quad_read_port
             .as_ref()
             .is_some_and(|p| p.enabled)
             || !is_udp_alu_or_mov(ins.opcode.as_str())
@@ -2531,7 +2537,7 @@ impl Tier2CostHints {
             .or_else(|| self.credits.get(&ins.opcode))
             .copied()
             .unwrap_or(1.0);
-        base.max(urf_distinct_64b_source_pairs(ins) as f64)
+        base.max(urf_distinct_128b_source_quads(ins) as f64)
     }
 }
 

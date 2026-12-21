@@ -16,7 +16,7 @@ use cubit::{
     pipeline::{self, AsmOptions},
     printer::to_sass_lossless,
     sass_file::parse_sass_file_str_strict,
-    sched::{urf_distinct_64b_source_pairs, CostModel, Tier2CostHints},
+    sched::{urf_distinct_128b_source_quads, CostModel, Tier2CostHints},
     sched_config::{self, SchedConfig},
     table::IsaTable,
 };
@@ -306,20 +306,22 @@ fn cr18_single_64b_urf_read_port_cost_model_sm120_and_sm103a() {
     let h120 = Tier2CostHints::sm120();
     let h103 = Tier2CostHints::sm103a();
 
+    // Migrated to RD7 #024 single 128-bit aligned quad URF read port (UR >> 2, Q_k = UR[4k:4k+3]).
     let cases = [
         ("UMOV UR8, UR4", 1usize, 1.0, 1.0),
         ("UIADD3 UR8, UPT, UPT, UR4, 0x1, URZ", 1usize, 1.0, 2.0),
         ("UIADD3 UR8, UPT, UPT, UR4, UR5, URZ", 1usize, 1.0, 2.0),
+        ("UIADD3 UR8, UPT, UPT, UR4, UR6, UR7", 1usize, 1.0, 2.0),
         ("UIADD3 UR8, UPT, UPT, UR4, UR9, URZ", 2usize, 2.0, 2.0),
         ("UIADD3 UR8, UPT, UPT, UR4, UR9, UR14", 3usize, 3.0, 3.0),
     ];
 
-    for (text, want_r64, want120, want103) in cases {
+    for (text, want_r128, want120, want103) in cases {
         let ins = parse_sass(text, 0).unwrap();
         assert_eq!(
-            urf_distinct_64b_source_pairs(&ins),
-            want_r64,
-            "r_64 mismatch for `{text}`"
+            urf_distinct_128b_source_quads(&ins),
+            want_r128,
+            "r_128 mismatch for `{text}`"
         );
         let mut d120 = 0usize;
         let mut d103 = 0usize;
@@ -345,12 +347,12 @@ fn cr18_single_64b_urf_read_port_cost_model_sm120_and_sm103a() {
         );
     }
 
-    // Legacy CostModel fixture without `urf_64b_pair_read_port` stays backward-compatible.
+    // Legacy CostModel fixture without `urf_128b_quad_read_port` stays backward-compatible.
     let legacy = CostModel::from_str_json(
         r#"{"arch":"sm_120","quantum_cy":4.0,"dep_link_latency_slots":4.0,"credits_default":1.0,"credits":{"UIADD3":1.0}}"#,
     )
     .unwrap();
-    assert!(legacy.urf_64b_pair_read_port.is_none());
+    assert!(legacy.urf_128b_quad_read_port.is_none());
     let mut def = 0usize;
     let ins3 = parse_sass("UIADD3 UR8, UPT, UPT, UR4, UR9, UR14", 0).unwrap();
     assert!((legacy.credit_of(&ins3, &mut def) - 1.0).abs() < 1e-9);

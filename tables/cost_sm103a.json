@@ -70,10 +70,10 @@
   "sts128_throttle_ratio": 0.875,
   "sts64_cy_per_op_sm": 2.0,
   "tmu_l1_read_b_per_cy_sm": 64.0,
-  "udp_alu_1pair": 0.5,
+  "udp_alu_1quad": 0.5,
   "udp_umov": 1.0,
-  "urf_2pair": 0.5,
-  "urf_3pair": 0.3333,
+  "urf_2quad": 0.5,
+  "urf_3quad": 0.3333,
   "utccp_mma_contention_pct": 37.2,
   "utcshift_down_cy_per_op": 12.05,
   "utcshift_mma_switch_bubble_cy": 31.0,
@@ -166,6 +166,74 @@
   "QPIPE|HFMA2": 0.0,
   "note": "Measured on B300 sm_103a (16 warps = 4w/SMSP, 2-src RF-clean balanced overlap probes, 2026-12-07): IMAD|LOP3 reaches 0.94 (vs 0.66 on SM120) and IMAD|SHF reaches 0.923; FFMA2|MUFU.EX2 achieves 1.85x over scalar FFMA|MUFU.EX2 while FFMA2xIMAD and FFMA2xHFMA2 serialize completely (0% overlap)."
  },
+ "energy_pj_iso_dyn": {
+  "CREDUX_MAX_F32_warp": 155.16,
+  "DFMA_op": 65.53,
+  "FFMA2_op": 22.23,
+  "FFMA_op": 11.78,
+  "FHADD_BF16_op": 9.43,
+  "HFMA2_BF16_op": 13.02,
+  "HFMA2_FP16_op": 14.48,
+  "IADD3_op": 11.82,
+  "IADD3_warp": 378.27,
+  "IMAD_WIDE_op": 36.36,
+  "IMAD_op": 11.73,
+  "L1D_HIT_byte": 8.54,
+  "L2_LDG_LOCAL_byte": 34.78,
+  "L2_LDG_XDIE_PEER_SHADOW_byte": 35.26,
+  "L2_RW50_LOCAL_byte": 39.24,
+  "L2_RW50_XDIE_NVHBI_byte": 58.78,
+  "L2_STG_LOCAL_byte": 25.79,
+  "L2_STG_XDIE_NVHBI_byte": 65.57,
+  "LDS128_0WAY_byte": 3.61,
+  "LDTM_16x256b_byte": 1.85,
+  "LDTM_32x32b_byte": 1.12,
+  "LOP3_op": 12.16,
+  "MUFU_EX2_op": 8.47,
+  "MUFU_RCP_op": 10.28,
+  "MUFU_TANH_op": 9.91,
+  "QFMA4_op": 12.53,
+  "REDUX_SUM_S32_warp": 264.74,
+  "SHFL_BFLY_op": 23.1,
+  "SHF_op": 12.17,
+  "STS128_byte": 4.56,
+  "STS64_byte": 5.07,
+  "STTM_16x256b_byte": 2.06,
+  "STTM_32x32b_byte": 1.16,
+  "TC_BF16_flop_37_to_74sm": 0.722,
+  "UDP_UIADD3_warp": 24.4,
+  "UDP_UMOV_warp": 24.0,
+  "_regime": "B300 sm_103a iso-clock 2,031 MHz uncapped (P_nop_active=270.04-272.26 W, dt>=6.85-7.48 s, |PollW-EngW|<=1.0%, 0 spills, memcheck=0; TC_BF16 from uncapped 37->74 SM @ 1,904 MHz; RD7 #027)"
+ },
+ "energy_pj_total_tdp": {
+  "CREDUX_MAX_F32_warp": 608.56,
+  "FFMA2_op": 38.26,
+  "FFMA_op": 20.08,
+  "HBM3E_READ_byte": 161.07,
+  "HFMA2_BF16_op": 27.3,
+  "L1D_HIT_byte": 15.69,
+  "L2_LDG_LOCAL_byte": 47.12,
+  "L2_LDG_XDIE_PEER_SHADOW_byte": 47.56,
+  "L2_RW50_LOCAL_byte": 60.64,
+  "L2_RW50_XDIE_NVHBI_byte": 88.45,
+  "L2_STG_LOCAL_byte": 59.27,
+  "L2_STG_XDIE_NVHBI_byte": 123.25,
+  "LDS128_0WAY_byte": 10.64,
+  "LDS128_32WAY_byte": 58.87,
+  "LDTM_16x256b_byte": 5.65,
+  "LDTM_32x32b_byte": 2.33,
+  "MUFU_EX2_op": 36.71,
+  "MUFU_TANH_op": 66.17,
+  "REDUX_SUM_S32_warp": 2078.36,
+  "STS128_byte": 12.84,
+  "STS64_byte": 12.15,
+  "STTM_16x256b_byte": 5.6,
+  "STTM_32x32b_byte": 2.05,
+  "TC_BF16_flop": 0.608,
+  "TC_FP8_flop": 0.317,
+  "TC_NVFP4_flop": 0.133,
+  "_regime": "Exact EngW / rate (valid across both iso-clock and TDP-throttled pipes; RD7 #027)"
+ },
  "icache_limits": {
   "l0_kb_per_smsp": 5,
   "l15_kb_per_gpc": 128,
@@ -188,11 +256,11 @@
   "b300_icache_32kb": "Keep low-occupancy (W=4..8) 4-role warp-spec roles and branchy state machines <= 32 KB/TPC on sm_103a (halved L1 I$).",
   "b300_sts128_7_8_throttle": "Hardwired sm_103a 7/8 (112.0 B/cy, 32/7 = 4.571 cy/op) throttle on STS.128 / STSM.16.{M88,MT88}.4 even with ELF [Y:S01] rbar=7. Split back-to-back 128b SMEM epilogue stores into 2x STS.64 or 2x STSM.*.2 for +13.93%..+15.67% full-chip speedup (0% SM120 delta).",
   "b300_tma_l2_hot_bdp": "Keep sm_103a L2-hot 1D TMA pipelines >= 192 KB/SM (12 x 16 KB) to hit 31.66 TB/s and beat all LDGSTS.cg.128 configs.",
-  "b300_udp_alu_vs_umov": "sm_103a halves UDP ALU (UIADD3/ULOP3/UIMAD/ULEA/USHF/UISETP) to II=2 (0.50 op/cy/SMSP, 2.052 cy/op) while keeping UMOV at II=1 (1.00 op/cy/SMSP, 1.032 cy/op). 1:1 UDP + FFMA2 = 2.073 cy/pair (100% free shadow under 2-cyc FFMA2). Single 64b URF pair port (UR[2k]:UR[2k+1]) caps 3-pair UDP ops at 3.067 cy/op (0.33 op/cy).",
+  "b300_udp_alu_vs_umov": "sm_103a halves UDP ALU (UIADD3/ULOP3/UIMAD/ULEA/USHF/UISETP) to II=2 (0.50 op/cy/SMSP, 2.052 cy/op) while keeping UMOV at II=1 (1.00 op/cy/SMSP, 1.032 cy/op). 1:1 UDP + FFMA2 = 2.073 cy/pair (100% free shadow under 2-cyc FFMA2). Single 128b aligned QUAD URF read port (UR[4k:4k+3], UR >> 2; supersedes 64b-pair spec) caps 3-quad UDP ops at 3.00 cy/op (0.33 op/cy).",
   "credux_vs_shfl": "Prefer CREDUX.MAX.{F32,S32} (0x2cc: 18c, 1.55 ops/cy/SM -- 1.574 F32 / 1.522 S32, 4.04x faster than SHFL.BFLY+FMNMX); note redux.sync.add.s32 stays on legacy REDUX.SUM.S32 (0x3c4: 44.10c, 0.499/SM).",
   "ffma2_mufu_ex2_ratio": "1x FFMA2 : 2x MUFU.EX2",
   "ffma2_mufu_ex2_target_hw_cy_per_ex2": 5.5,
-  "ffma2_rf_port_wall": "FFMA2_R_R_R_R costs 3.0 cy without .reuse vs 2.125 cy with .reuse + Y=1 (Y=0 disables .reuse entirely, +41.2% RF-port cycles); FFMA2_R_R_UR_R runs at 2.0 cy (uniform broadcast avoids 3rd GPR read port).",
+  "ffma2_rf_port_wall": "FFMA2_R_R_R_R reads 6x32b GPR halves -> 3.07c (W1) / 3.02c (W4) with zero mod-4 pair banking; any 1 .reuse with hi[45]=1, UR source, or duplicate GPR restores 2.07c (W1) / 2.03c (W4). hi[45]=0 kills .reuse back to 3.07c; never blindly strip hi[45]=0 in LDS.128-heavy FFMA2 mainloops (-3.7%..-7.6% regression).",
   "fhadd_b300_smem_reduce": "FHADD / FHADD.BF16 runs on the FP32 pipe at exact 4-cyc latency, 1.00x FP32 rate, 0% overlap with FFMA/HFMA2, full IEEE-754 RNE subnormals (NO FTZ); yields 1.20-1.25x sm_103a SMEM BF16/F16->FP32 reduction speedup.",
   "ldtm_shape_differentiation": {
    "avoid_16x256b": "LDTM.16dp256bit / 16x256b (credit=2.78 equal-16KB floor; STTM.16dp256bit credit=3.24; +6.3%-28.6% FA4 win switching to 32x32b.x32)",
@@ -201,6 +269,7 @@
    "preferred": "LDTM.32x32b.{x16,x32,x64} (435.6 B/cy/SM, credit=1.0; use .MAX.STAT for fused row-max)"
   },
   "mufu_ex2_bf16x2_advisory": "Avoid MUFU.EX2.BF16x2/F16x2 in FA4 softmax on sm_103a: 1.00x raw elem/cy, +30% latency (18.69 vs 14.38 cy), 10,870x worse numerical divergence vs FP32, and -9.86% E2E FA4 regression (0/15 AB/BA wins on 148-SM B300 silicon; 0/36 adoption in shipping B300 kernels).",
+  "rd7_energy_iso_vs_tdp": "Strict separation of iso-clock energy_pj_iso_dyn vs TDP energy_pj_total_tdp (RD7 #027): UDP_UIADD3_warp (24.40 pJ) << IADD3_warp (378.27 pJ, 15.5x); cross-die STG.E.CG.128 over NV-HBI adds +39.78 pJ/B dyn (+63.98 pJ/B tot, +99.01 W) while clean LDG peer-L2 shadow cache adds only +0.48 pJ/B; avoid shadow FFMA under tcgen05 (-9.03% / -162.4 TF at 0% dCyc).",
   "utccp_contention": "Concurrent UTCCP traffic increases tcgen05 MMA stall by +37.2% (credit=2.0); avoid saturating UTCCP inside tight MMA loops.",
   "utcshift_down_elect_sync": "UTCSHIFT.DOWN runs at 12.05c (340 B/cy/SM = 102 TB/s) under elect.sync (avoid if(tid==0) ELECT peel loop = 44.74c) with a ~31c MMA<->SHIFT mode-switch bubble."
  },
@@ -295,22 +364,55 @@
   "derived": "2026-08-20 dispatch-rate measurement campaign on B300 sm_103a (occupancy sweep 128/256/512/1024 threads); later addenda widened the credit/ceiling tables without changing the derivation",
   "sm103a_microarch_update_2026_12_12": "Updated sm_103a SMSP pipe groups, var_latency_hide_cy targets, equal-16KB LDTM/STTM 16dp256bit credits (2.78 / 3.24), UTCCP contention (+37.2% MMA stall), QPIPE x HFMA2 anti-pairing, and FFMA2 RF-port wall.",
   "sm103a_rd5_rd6_silicon_laws_2026_12_13": "RD5-RD6 silicon laws (2026-12-13, Notes #017-#023): halved UDP ALU II=2 vs UMOV II=1, single 64b-pair URF read port max(II_ALU, r_64), FHADD 4c FP32 pipe (NO FTZ), STS.128/STSM.x4 7/8 (112 B/cy, 4.571 cy/op) throttle vs STS.64/STSM.x2, 64 B/cy half-bus TMU (TEX/TLD/TLD4), CREDUX 18c (1.55/SM) vs REDUX 44c (0.50/SM), UTCSHIFT.DOWN 12.05c + 31c MMA<->SHIFT bubble, 32 KB/TPC L1 I$ limit, and LDC 28c / LDCU 10c hide targets.",
+  "sm103a_rd7_silicon_laws_2026_12_13": "RD7 silicon laws (2026-12-13, Notes #024-#027): supersedes #020/cr18 64b-pair URF model with single 128b aligned quad URF port (UR >> 2, 74 clean-room sweeps); 2-bank (R%2) scalar RF, 1-insn opposite-bank overlap, universal zero-write-snoop 6-entry (3x2) RFC at S>=6 with (p, R%2) read-eviction & hi[45]=0 W1 flush; MOV INT32 pipe (MOV->IADD3=4c, MOV->FFMA=5c); FFMA2 6-read 3.0c->2.0c wall & IMAD.WIDE.U32 same-parity 4->5c wall (0 src2 dedup); calibrated iso-clock energy_pj_iso_dyn + TDP energy_pj_total_tdp + ATOMG 76+72 NV-HBI law.",
   "source_raw_md5": "e64f61ba6b40494b5173b4dcccaef1ca"
  },
  "quantum_cy": 7.9,
  "road_class": [
   "IMMA.16832.S8"
  ],
+ "scalar_rf_banking": {
+  "bank_formula": "R % 2",
+  "banks": 2,
+  "cross_bank_overlap_lookahead_insns": 1,
+  "fadd_cross_bank_formula": "(4*k - 2) / (2*k)",
+  "ffma2_six_read_wall_cy": {
+   "mod4_pair_banking": false,
+   "no_reuse_no_ur": 3.0,
+   "one_reuse_or_ur_or_dup": 2.0
+  },
+  "ffma_cross_bank_formula": "max(1.50, (6*k - 4) / (2*k))",
+  "imad_wide_u32_cy": {
+   "dedup_src0_src1": true,
+   "dedup_vs_64b_src2": false,
+   "eo_plus_pair": 4.0,
+   "same_parity_plus_pair": 5.0
+  },
+  "mov_pipe": "INT32",
+  "mov_raw_w1_cy": {
+   "FFMA": 5,
+   "IADD3": 4
+  },
+  "p2_c0_s2_w1_net_cy": 2.0,
+  "port_width_bits": 1024,
+  "read_ports_per_bank": 1,
+  "rfc_entries": 6,
+  "rfc_flush_on_hi45_zero_at_w1": true,
+  "rfc_geometry": "3_operand_ports_x_2_banks",
+  "rfc_stale_threshold_stall": 6,
+  "rfc_write_snoop": false
+ },
  "schema": 1,
- "urf_64b_pair_read_port": {
-  "cy_by_distinct_pairs": {
-   "1": 1.0,
-   "2": 2.03,
-   "3": 3.04
+ "urf_128b_quad_read_port": {
+  "cy_by_distinct_quads": {
+   "1": 2.0,
+   "2": 2.0,
+   "3": 3.0
   },
   "enabled": true,
-  "formula": "max(II_ALU, r_64) where II_ALU=2.0 for sm_103a UDP ALU (UIADD3/ULOP3/UIMAD/ULEA), II_ALU=1.0 for UMOV, and r_64 in {1,2,3} distinct non-URZ 64b aligned UR[2k]:UR[2k+1] source pairs",
-  "pair_alignment": 2
+  "formula": "max(II_ALU, |{UR_i >> 2 | src_i != URZ}|) where II_ALU=2.0 for B300 UDP ALU (UIADD3/UIMAD/ULOP3/ULEA) and 1.0 for UMOV; 1 quad/cycle, no banking, no .reuse, no cross-insn overlap (RD7 #024; supersedes #020/cr18 64b-pair spec)",
+  "index_formula": "UR >> 2",
+  "quad_alignment": 4
  },
  "var_latency_hide_cy": {
   "CREDUX": 18.0,

@@ -14,10 +14,10 @@
   "lsu_shfl_smsp_issue": 0.125,
   "note": "SM120 Blackwell consumer/workstation SMSP issue ceilings (Class A shared 0.50-IPC pipe for IMAD/IDP/HFMA2/FFMA/IADD3; Class S SHF/SGXT/BMSK with A|S=0.94; Port B LOP3/PRMT with A|B=0.66, B|S=0.50; plus TC, LSU, UDP, XU)",
   "port_b_class_s_overlap": 0.5,
-  "udp_alu_1pair": 1.0,
+  "udp_alu_1quad": 1.0,
   "udp_umov": 1.0,
-  "urf_2pair": 0.5,
-  "urf_3pair": 0.3333
+  "urf_2quad": 0.5,
+  "urf_3quad": 0.3333
  },
  "credits": {
   "ATOM": 2,
@@ -418,6 +418,39 @@
   "value": 6.0
  },
  "dep_link_latency_slots": 4,
+ "energy_pj_iso_dyn": {
+  "DFMA_op": 69.43,
+  "FFMA_op_12_to_24sm": 13.12,
+  "FFMA_op_12sm": 11.68,
+  "MUFU_EX2_op": 8.93,
+  "MUFU_RCP_op": 11.98,
+  "MUFU_TANH_op": 11.07,
+  "REDUX_SUM_S32_warp": 278.72,
+  "UDP_UIADD3_warp": 52.63,
+  "UDP_UMOV_warp": 36.29,
+  "_regime": "SM120 uncapped iso-clock 2,858-2,872 MHz only (never biased boost-P_nop TDP-throttled pJ_dyn; RD7 #027)"
+ },
+ "energy_pj_total_tdp": {
+  "FFMA_op": 11.42,
+  "FHADD_BF16_op": 9.15,
+  "GDDR7_READ_byte": 197.66,
+  "HFMA2_BF16_op": 15.49,
+  "HFMA2_FP16_op": 16.31,
+  "HMMA_BF16_flop": 0.936,
+  "IADD3_op": 14.3,
+  "IMAD_op": 14.64,
+  "L1D_HIT_byte": 9.02,
+  "L2_LOCAL_byte": 51.29,
+  "LDS128_0WAY_byte": 6.07,
+  "LDS128_32WAY_byte": 24.28,
+  "MUFU_EX2_op": 30.05,
+  "MUFU_TANH_op": 32.2,
+  "OMMA_NVFP4_flop": 0.218,
+  "STS128_byte": 6.66,
+  "STS64_byte": 6.93,
+  "UDP_UIADD3_warp": 181.36,
+  "_regime": "Exact EngW / rate across TDP-capped pipes on SM120 (RD7 #027)"
+ },
  "model": {
   "assumptions": [
    "Tier-2 intra-block list scheduling operates strictly within basic blocks bounded by labels, control flow, and sync barriers",
@@ -431,8 +464,9 @@
   "sm120_half_lsu_shfl": "SM120 halves LSU (LDS.32/STS.32) and SHFL issue to 0.50 op/cy/SM (0.125/SMSP) with +5c pipeline depth vs sm_103a; consequence: 2-way 32-bit LDS.32/STS.32 bank conflicts are 100% FREE (63.9 == 63.9 B/cy). 4-lane-quad ({4k..4k+3}, <=2 unique/quad) broadcast coalescer applies to LDS.128 (LDSM.x4 exempt).",
   "sm120_ldcu_vs_ldc": "LDCU hits a 4 KB/SM shared L0UC in 10.06-10.56c (miss 43.9c L1.5C); LDC hits a 2 KB/SM shared L1C in 28-29c (29.3c; miss 124.2c) and serializes divergent lanes linearly at +11.0c/unique-addr even within one 64 B line.",
   "sm120_r2ur_fixed_latency": "R2UR is strictly fixed-latency (8c -> UDP ALU, 10c -> Vector, 12c -> ARRIVES) and IGNORES W0/B0 hardware scoreboards.",
+  "sm120_rd7_energy_iso_vs_tdp": "Strict separation of uncapped iso-clock energy_pj_iso_dyn (12-SM FFMA 11.68 pJ/op ~= sm_103a 11.78 pJ/op) vs TDP energy_pj_total_tdp (RD7 #027): avoid shadow MUFU.TANH under HMMA (-21.67% / -95.7 TF); prefer UDP offload (C3A_UDP_UIMAD +4.82% wall) and STS.128 (+6.1% over 2xSTS.64 on SM120).",
   "sm120_shfl_ffma_yield0": "Flipping hi[45] (bit 109) from 1 (NO-YIELD, :Y:) to 0 (YIELD, :-:) on SM120 vector FFMA loops co-resident with SHFL warps cures 16w split-warp lock-in from eta=1.00 -> 1.86 (1.92 at S02, -45.9%..-47.8% wall, +0.40% solo cost).",
-  "sm120_urf_64b_pair_port": "SM120 shares Blackwell's single 64b-pair URF read port (UR[2k]:UR[2k+1]): 1-pair or same-pair (UR4+UR5) runs at 1.028 cy/op, 2 distinct pairs (UR4+UR9) drop to 2.03 cy/op (0.50/cy), 3 distinct pairs drop to 3.04 cy/op (0.33/cy)."
+  "sm120_urf_128b_quad_port": "SM120 shares Blackwell's single 128b aligned QUAD URF read port (Q_k = UR[4k:4k+3], UR >> 2; supersedes 64b-pair spec): 1 quad ((UR4,UR6,UR7)) runs at 1.00 cy/op, 2 distinct quads ((UR10,UR12,UR10)) drop to 2.00 cy/op (0.50/cy), 3 distinct quads ((UR4,UR9,UR14)) drop to 3.00 cy/op (0.33/cy)."
  },
  "pipe_overlap": {
   "CLASS_A|CLASS_A": 0.5,
@@ -565,7 +599,8 @@
  "provenance": {
   "convention": "SM120 SMSP pipe credits, resource spacings, and variable-latency hiding targets aligned with tables/dep_latency_sm120.json",
   "derived": "2026-12-08 SM120 Blackwell SMSP resource and latency cost model for opt-in Tier-2 intra-block list scheduling",
-  "sm120_rd5_rd6_silicon_laws_2026_12_13": "RD5-RD6 SM120 silicon laws (2026-12-13, Notes #017-#023): single 64b-pair URF read port, FHADD 4c FP32 pipe (CLASS_A), R2UR fixed-latency ignoring W0/B0 (8c UDP / 10c Vec), LDC 28c / LDCU 10c / SHFL 29c / REDUX 45c hide targets, 0.50 LSU/SHFL issue cut, and hi[45] yield=0 FFMA||SHFL cure."
+  "sm120_rd5_rd6_silicon_laws_2026_12_13": "RD5-RD6 SM120 silicon laws (2026-12-13, Notes #017-#023): single 64b-pair URF read port, FHADD 4c FP32 pipe (CLASS_A), R2UR fixed-latency ignoring W0/B0 (8c UDP / 10c Vec), LDC 28c / LDCU 10c / SHFL 29c / REDUX 45c hide targets, 0.50 LSU/SHFL issue cut, and hi[45] yield=0 FFMA||SHFL cure.",
+  "sm120_rd7_silicon_laws_2026_12_13": "RD7 SM120 silicon laws (2026-12-13, Notes #024-#027): supersedes #020/cr18 64b-pair URF model with single 128b aligned quad port (UR >> 2); 2-bank scalar RF, 1-insn overlap, universal zero-write-snoop 6-entry RFC at S>=6; W=1 MOV FP32 pipe (MOV->FFMA=4c, MOV->IADD3=5c) with mandatory w32 L=5 floor; IMAD.WIDE.U32 same-parity 4->5c wall (0 src2 dedup); uncapped iso-clock pJ_dyn & TDP pJ_total."
  },
  "quantum_cy": 4.0,
  "resources": {
@@ -617,16 +652,44 @@
    "spacing_wide": 4
   }
  },
+ "scalar_rf_banking": {
+  "bank_formula": "R % 2",
+  "banks": 2,
+  "cross_bank_overlap_lookahead_insns": 1,
+  "fadd_cross_bank_formula": "(4*k - 2) / (2*k)",
+  "ffma_cross_bank_formula": "max(1.50, (6*k - 4) / (2*k))",
+  "imad_wide_u32_cy": {
+   "dedup_src0_src1": true,
+   "dedup_vs_64b_src2": false,
+   "eo_plus_pair": 4.0,
+   "same_parity_plus_pair": 5.0
+  },
+  "mov_pipe": "FP32",
+  "mov_raw_multiwarp_floor_cy": 5,
+  "mov_raw_w1_cy": {
+   "FFMA": 4,
+   "IADD3": 5
+  },
+  "p2_c0_s2_w1_net_cy": 2.495,
+  "port_width_bits": 1024,
+  "read_ports_per_bank": 1,
+  "rfc_entries": 6,
+  "rfc_flush_on_hi45_zero_at_w1": true,
+  "rfc_geometry": "3_operand_ports_x_2_banks",
+  "rfc_stale_threshold_stall": 6,
+  "rfc_write_snoop": false
+ },
  "schema": 2,
- "urf_64b_pair_read_port": {
-  "cy_by_distinct_pairs": {
-   "1": 1.03,
-   "2": 2.03,
-   "3": 3.04
+ "urf_128b_quad_read_port": {
+  "cy_by_distinct_quads": {
+   "1": 1.0,
+   "2": 2.0,
+   "3": 3.0
   },
   "enabled": true,
-  "formula": "max(II_ALU, r_64) where II_ALU=1.0 on SM120; 2 distinct non-URZ 64b pairs (UR[2k]:UR[2k+1]) drop SM120 UDP ALU to 0.50 op/cy (2.022-2.035 cy/op) and 3 pairs to 0.33 op/cy (3.041 cy/op).",
-  "pair_alignment": 2
+  "formula": "max(II_ALU, |{UR_i >> 2 | src_i != URZ}|) where II_ALU=1.0 on SM120; single unbanked 128b aligned QUAD URF read port (Q_k = UR[4k:4k+3], 1 quad/cycle, no banking, no .reuse; (UR4,UR6,UR7)=1.00c, (UR10,UR12,UR10)=2.00c, (UR4,UR9,UR14)=3.00c; RD7 #024 supersedes #020/cr18 64b-pair)",
+  "index_formula": "UR >> 2",
+  "quad_alignment": 4
  },
  "var_latency_hide_cy": {
   "F2F": 16.0,
