@@ -272,3 +272,129 @@ fn keep_barriers_preserves_ptxas_scoreboards_while_lowering_mma_stalls_and_alu_y
         .to_string();
     assert!(err.contains("CUBIT_KEEP_BARRIERS=1 requires fully-frozen SASS"), "{err}");
 }
+
+const TCGEN05_PROLOGUE_SB0_SASS: &str = r#".entry tcgen05_prologue_sb0_k
+    .reg R0-R31
+    .regcount 40
+    .param u64 src_ptr offset=0x0
+    UMOV UR4, 0x10 ;
+    DEPBAR.LE SB0, 0x36 ;
+    UTCATOMSWS.FIND_AND_SET.ALIGN UP0, UR4, UR4 ;
+    LDCU.64 UR6, c[0x0][0x358] ;
+    LDG.E.128 R8, desc[UR6][R2.64] ;
+    IADD3 R8, PT, PT, R8, 0x1, RZ ;
+    STG.E.128 desc[UR6][R16.64], R8 ;
+    EXIT ;
+.endentry
+"#;
+
+const MLA_FMHA_UTMACMDFLUSH_SB1_0X36_SASS: &str = r#".entry mla_fmha_utmacmdflush_sb1_0x36_k
+    .reg R0-R31
+    .regcount 40
+    .param u64 src_ptr offset=0x0
+    UMOV UR4, 0x10 ;
+    DEPBAR.LE SB1, 0x36 ;
+    UTCATOMSWS.FIND_AND_SET.ALIGN UP0, UR4, UR4 ;
+    LDCU.64 UR6, c[0x0][0x358] ;
+    LDG.E.128 R8, desc[UR6][R2.64] ;
+    LDG.E.128 R12, desc[UR6][R4.64] ;
+    IADD3 R8, PT, PT, R8, R12, RZ ;
+    STG.E.128 desc[UR6][R16.64], R8 ;
+    UTMACMDFLUSH ;
+    DEPBAR.LE SB0, 0x1 ;
+    DEPBAR.LE SB0, 0x0 ;
+    EXIT ;
+.endentry
+"#;
+
+fn assemble_and_disasm_frozen_sm103a(src: &str, cfg: &SchedConfig) -> String {
+    let table = cubit::IsaTable::load(std::path::Path::new("tables/sm103a.json"))
+        .expect("load sm103a table");
+    let index = cubit::decoder::DecodeIndex::build(&table);
+    let opts = cubit::pipeline::AsmOptions {
+        template_bytes: None,
+        eiattr_bytes: None,
+        only_kernel: None,
+        mercury_stub: None,
+        allow_regcount_change: false,
+        allow_stale_metadata: false,
+        relocate_metadata: false,
+        driver_abi: 12,
+        verbose: false,
+        output_label: None,
+    };
+    let res = with_config(cfg, || {
+        cubit::pipeline::assemble_directive_to_bytes(&table, src, &opts)
+    })
+    .expect("assemble sm103a standalone");
+    let kernels = cubit::pipeline::disassemble_frozen_kernels(
+        &res.cubin_bytes,
+        &table,
+        &index,
+        None,
+        false,
+        false,
+    )
+    .expect("disassemble sm103a frozen");
+    kernels[0].1.clone()
+}
+
+#[test]
+fn tcgen05_alloc_depbar_0x36_does_not_reserve_sb0_or_sb1_on_sm103a() {
+    // 1. Direct mask assertions for tcgen05.alloc `DEPBAR.LE SBx, 0x36` (A124).
+    let ins_sb0 = cubit::sass_file::parse_sass_file_str_strict(TCGEN05_PROLOGUE_SB0_SASS)
+        .unwrap()
+        .kernels[0]
+        .instructions
+        .clone();
+    assert_eq!(
+        cubit::sync_class::depbar_reserved_mask(&ins_sb0),
+        0x00,
+        "DEPBAR.LE SB0, 0x36 before UTCATOMSWS must not reserve SB0"
+    );
+
+    let ins_mla = cubit::sass_file::parse_sass_file_str_strict(MLA_FMHA_UTMACMDFLUSH_SB1_0X36_SASS)
+        .unwrap()
+        .kernels[0]
+        .instructions
+        .clone();
+    assert_eq!(
+        cubit::sync_class::depbar_reserved_mask(&ins_mla),
+        0x01,
+        "UTMACMDFLUSH + DEPBAR.LE SB1, 0x36 must reserve SB0 only (0x01), not SB1"
+    );
+
+    // 2. End-to-end sm_103a Mode A scheduling verification:
+    //    - tcgen05.alloc SB0 0x36 kernel freely uses SB0 (`:W0:` or `:R0:`);
+    //    - MLA/FMHA kernel keeps SB0 reserved for UTMACMDFLUSH while freely using SB1 (`:W1:` or `:R1:`).
+    let cfg103 = SchedConfig {
+        sync_classes: Some(true),
+        wait_policy: Some(true),
+        sched2: Some(true),
+        sched2_lat: Some("sm103a".into()),
+        sched2_memstall: Some("table".into()),
+        sched2_lower: Some(true),
+        ..Default::default()
+    };
+
+    let frozen_sb0 = assemble_and_disasm_frozen_sm103a(TCGEN05_PROLOGUE_SB0_SASS, &cfg103);
+    assert!(
+        frozen_sb0.lines().any(|l| l.contains(":W0:") || l.contains(":R0:")),
+        "SB0 must remain freely allocatable when only tcgen05.alloc DEPBAR.LE SB0, 0x36 is present:\n{frozen_sb0}"
+    );
+
+    let frozen_mla = assemble_and_disasm_frozen_sm103a(MLA_FMHA_UTMACMDFLUSH_SB1_0X36_SASS, &cfg103);
+    for line in frozen_mla.lines() {
+        if line.contains("UTMACMDFLUSH") || line.contains("DEPBAR") {
+            continue;
+        }
+        assert!(
+            !line.contains(":W0:") && !line.contains(":R0:"),
+            "UTMACMDFLUSH kernel must keep SB0 reserved: {line}\n{frozen_mla}"
+        );
+    }
+    assert!(
+        frozen_mla.lines().any(|l| l.contains(":W1:") || l.contains(":R1:")),
+        "SB1 must remain freely allocatable in UTMACMDFLUSH + DEPBAR.LE SB1, 0x36 kernel:\n{frozen_mla}"
+    );
+}

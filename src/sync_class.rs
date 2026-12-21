@@ -1300,12 +1300,18 @@ pub fn commits_group(insn: &Instruction) -> bool {
 ///
 /// Rules:
 /// - `LDGDEPBAR` / `UTMACMDFLUSH` always commit to hardware `SB0` (reserves bit 0).
-/// - `DEPBAR.* SB<b>, imm` reserves bit `b` whenever the kernel contains an async-copy
-///   producer (`LDGSTS` / `LDGDEPBAR` / `UTMACMDFLUSH`) OR waits on a non-zero count
-///   threshold (`imm > 0`, e.g. `DEPBAR.LE SB0, 0x2`).
+/// - `DEPBAR.LE SB<b>, 0x36` (`0x36 = 54`) is Blackwell's `tcgen05.alloc` (`UTCATOMSWS`)
+///   prologue hardware drain (never paired with async-copy ring buffers) and does not
+///   reserve `SB<b>` kernel-wide.
+/// - Other `DEPBAR.* SB<b>, imm` instructions reserve bit `b` whenever the kernel contains
+///   an async-copy producer (`LDGSTS` / `LDGDEPBAR` / `UTMACMDFLUSH`) OR wait on a non-zero
+///   count threshold (`imm > 0`, e.g. `DEPBAR.LE SB0, 0x2`).
 /// - A lone `DEPBAR.LE SB0, 0x0` drain (no `LDGSTS`/`LDGDEPBAR`/`UTMACMDFLUSH`) does not
 ///   reserve `SB0`, preserving ptxas's free use of `SB0` before `EXIT`.
 pub fn depbar_reserved_mask(insns: &[Instruction]) -> u8 {
+    /// Blackwell `tcgen05.alloc` / `UTCATOMSWS` prologue drain threshold (`0x36 = 54`).
+    const TCGEN05_ALLOC_DEPBAR_THRESHOLD: i64 = 0x36;
+
     let mut mask = 0u8;
     let mut has_async_copy = false;
     for ins in insns {
@@ -1329,6 +1335,9 @@ pub fn depbar_reserved_mask(insns: &[Instruction]) -> u8 {
                     Some(Operand::Imm32(v)) => *v,
                     _ => 0,
                 };
+                if threshold == TCGEN05_ALLOC_DEPBAR_THRESHOLD {
+                    continue;
+                }
                 if has_async_copy || threshold > 0 {
                     mask |= 1u8 << (*sb as u8);
                 }
@@ -1771,5 +1780,64 @@ mod tests {
         // UTMACMDFLUSH -> reserves SB0 (0x01)
         let k5 = parse("    UTMACMDFLUSH ;\n");
         assert_eq!(depbar_reserved_mask(&k5), 0x01);
+    }
+
+    #[test]
+    fn depbar_reserved_mask_excludes_tcgen05_alloc_0x36_prologue() {
+        let parse = |body: &str| {
+            let src = format!(".entry t\n    .param u64 io\n{body}    EXIT ;\n.endentry\n");
+            crate::sass_file::parse_sass_file_str_strict(&src).unwrap().kernels[0].instructions.clone()
+        };
+        // B300 tcgen05.alloc prologue (`DEPBAR.LE SB0, 0x36` before `UTCATOMSWS`, no async-copy
+        // commit/LDGSTS) must NOT reserve SB0 (returns 0x00, not 0x01).
+        let tcgen_sb0 = parse(
+            "    DEPBAR.LE SB0, 0x36 ;\n    UTCATOMSWS.FIND_AND_SET.ALIGN UP0, UR4, UR4 ;\n",
+        );
+        assert_eq!(
+            depbar_reserved_mask(&tcgen_sb0),
+            0x00,
+            "tcgen05.alloc prologue DEPBAR.LE SB0, 0x36 must not reserve SB0"
+        );
+
+        // B300 MLA/FMHA pattern: `UTMACMDFLUSH` + TMA epilogue `DEPBAR.LE SB0, 0x1/0x0` plus
+        // tcgen05.alloc prologue `DEPBAR.LE SB1, 0x36` must reserve SB0 ONLY (0x01), NOT dual-ban SB1 (0x03).
+        let mla_fmha = parse(
+            "    DEPBAR.LE SB1, 0x36 ;\n    UTCATOMSWS.FIND_AND_SET.ALIGN UP0, UR4, UR4 ;\n    UTMACMDFLUSH ;\n    DEPBAR.LE SB0, 0x1 ;\n    DEPBAR.LE SB0, 0x0 ;\n",
+        );
+        assert_eq!(
+            depbar_reserved_mask(&mla_fmha),
+            0x01,
+            "UTMACMDFLUSH + DEPBAR.LE SB1, 0x36 must reserve SB0 only (0x01), not dual-ban SB1"
+        );
+
+        // Even if a kernel also contains LDGSTS, `DEPBAR.LE SBx, 0x36` is never an async-copy drain.
+        let with_ldgsts = parse(
+            "    LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64], P0 ;\n    DEPBAR.LE SB1, 0x36 ;\n    DEPBAR.LE SB0, 0x0 ;\n",
+        );
+        assert_eq!(
+            depbar_reserved_mask(&with_ldgsts),
+            0x01,
+            "DEPBAR.LE SB1, 0x36 must not reserve SB1 even alongside LDGSTS + DEPBAR.LE SB0, 0x0"
+        );
+
+        // All genuine SM120/B300 async-copy cases remain 100% intact.
+        assert_eq!(
+            depbar_reserved_mask(&parse(
+                "    LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64], P0 ;\n    LDGDEPBAR ;\n    DEPBAR.LE SB0, 0x2 ;\n"
+            )),
+            0x01
+        );
+        assert_eq!(
+            depbar_reserved_mask(&parse(
+                "    LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64], P0 ;\n    DEPBAR.LE SB2, 0x0 ;\n"
+            )),
+            0x04
+        );
+        assert_eq!(depbar_reserved_mask(&parse("    DEPBAR.LE SB1, 0x1 ;\n")), 0x02);
+        assert_eq!(
+            depbar_reserved_mask(&parse("    LDG.E R4, desc[UR4][R2.64] ;\n    DEPBAR.LE SB0, 0x0 ;\n")),
+            0x00
+        );
+        assert_eq!(depbar_reserved_mask(&parse("    UTMACMDFLUSH ;\n")), 0x01);
     }
 }

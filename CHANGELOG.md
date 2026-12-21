@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-21 (Exclude `tcgen05.alloc` prologue `DEPBAR.LE SBx, 0x36` from `depbar_reserved_mask`, A124)
+
+- **Skip `threshold == 0x36` (`54`) in `src/sync_class.rs::depbar_reserved_mask()` so Blackwell `tcgen05.alloc` (`UTCATOMSWS`) prologue drains do not globally reserve `SB0`/`SB1` across hot loops** (`src/sync_class.rs`, `tests/depbar_stsm_sched.rs`, `docs/TESTS.md`, `docs/KNOWN_ISSUES.md` A124):
+  - `DEPBAR.LE SB0, 0x36` before `UTCATOMSWS` (with no `LDGDEPBAR`/`UTMACMDFLUSH`/`LDGSTS`) now returns `0x00` instead of banning `SB0` kernel-wide, and `UTMACMDFLUSH` + `DEPBAR.LE SB1, 0x36` now returns `0x01` (`SB0` only) instead of dual-banning `SB0`/`SB1` (`0x03`), restoring full `sm_103a` scoreboard pool parity while preserving every genuine `LDGSTS`/`LDGDEPBAR`/`UTMACMDFLUSH`/`DEPBAR.LE` reservation (`sm_120` 100 % byte-identical).
+
 ## Unreleased — 2026-12-21 (Scalar RF / wide-op cost helpers & strictly opt-in `CUBIT_ENERGY_HINTS=1` via `SchedConfig`, A123)
 
 - **Add pure scalar RF / wide-op cost helpers and strictly opt-in `CUBIT_ENERGY_HINTS=1` (`SchedConfig.energy_hints`) energy-aware Tier-2 tie-breaking & advisories** (`src/sched_config.rs`, `src/sched.rs`, `src/legality.rs`, `tests/cr20_rd7_silicon_laws.rs`, `docs/TESTS.md`, `docs/KNOWN_ISSUES.md` A123):
