@@ -2831,6 +2831,11 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     // `R2UR Pd, URd, Rs`: operand 0 is the predicate result, operand 1 the uniform result
     // (`dest_regs_plain`); the one source is the register behind them.
     let r2ur_pd_urd = op == "R2UR" && matches!(insn.operands.first(), Some(Operand::Pred { .. }));
+    // `ELECT Pd, URd, Pin`: operand 0 is the elected predicate, operand 1 the uniform result
+    // (`dest_regs_plain` under CUBIT_SYNC_CLASSES=1); the election input starts at operand 2.
+    let elect_pd_urd = crate::sync_class::enabled()
+        && op == "ELECT"
+        && matches!(insn.operands.first(), Some(Operand::Pred { .. }));
     // `UFSETP UPd0, UPd1, URa, URb/imm, UPs`: operands 0 and 1 are both uniform predicate
     // destinations (`dest_regs_plain`); sources start at operand 2.
     let ufsetp_2up = op == "UFSETP"
@@ -2846,7 +2851,7 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
     let start = if is_store(op) || is_reduction(op) || op == "BAR" { 0 }
         else if let Some(rd) = atom_rd_index(insn) { rd + 1 }
         else if imnmx_2p_rd { 3 }
-        else if shfl_pd_rd || r2ur_pd_urd || ufsetp_2up || ldtm_2dest
+        else if shfl_pd_rd || r2ur_pd_urd || elect_pd_urd || ufsetp_2up || ldtm_2dest
             || (insn.opcode_full.contains(".256")
                 && matches!(insn.operands.first(), Some(Operand::Reg { .. }))
                 && matches!(insn.operands.get(1), Some(Operand::Reg { .. }))) { 2 }
@@ -3683,11 +3688,18 @@ pub fn schedule(insns: &mut [Instruction], table: Option<&IsaTable>) {
             // Address-feeding loads never join a batch (own barrier — see compute_addr_feeding).
             // Such a load also doesn't anchor a batch the next load could join.
             let solo = addr_feeding[i];
-            let same_class = !st.current_batch_insns.is_empty()
-                && st
-                    .current_batch_insns
-                    .iter()
-                    .all(|&prev| same_completion_class(&insns[prev], &insns[i]));
+            // Under CUBIT_SYNC_CLASSES=1, enforce pairwise `same_completion_class` inside
+            // `schedule()` itself (for standalone `schedule_with_config` callers). On the legacy
+            // default path (`!sync_class::enabled()`), `reallocate_barriers()` immediately
+            // replaces all barriers with unconditional pairwise `same_completion_class` grouping,
+            // so keeping `schedule()`'s legacy batching avoids stamping spurious `S08` text-order
+            // recycle-drain stalls onto non-draining loads (`sync_classes::the_default_path_is_byte_for_byte`).
+            let same_class = !crate::sync_class::enabled()
+                || (!st.current_batch_insns.is_empty()
+                    && st
+                        .current_batch_insns
+                        .iter()
+                        .all(|&prev| same_completion_class(&insns[prev], &insns[i])));
             let reuse = st.current_load_barrier.is_some()
                 && st.current_batch_kind == kind
                 && st.current_batch_count < SCHED2_MAX_BATCH
@@ -13367,17 +13379,36 @@ mod sync_class_symmetry_tests {
         );
         assert_eq!(flow1.count("raw"), 0);
 
-        // 2. `schedule_with_config` + `reallocate_barriers_with_config` must also emit 0!
-        let mut insns2 = base_insns;
+        // 2. `schedule_with_config` + `reallocate_barriers_with_config` must emit 0 with
+        //    BOTH `sync_classes: true` and `sync_classes: false` (unconditional pairwise check
+        //    in `reallocate_barriers_in`).
+        let mut insns2 = base_insns.clone();
         schedule_with_config(&mut insns2, None, cfg);
         reallocate_barriers_with_config(&mut insns2, None, true);
         let flow2 = crate::sb_flow::walk(&insns2, None, false);
         assert_eq!(
             flow2.count("recycle-stale"),
             0,
-            "reallocate_barriers_with_config produced recycle-stale on cross-line LDL.LU: {:?}",
+            "reallocate_barriers_with_config(sync=true) produced recycle-stale on cross-line LDL.LU: {:?}",
             flow2.findings
         );
         assert_eq!(flow2.count("raw"), 0);
+
+        let mut insns3 = base_insns;
+        let cfg_legacy = SchedPassConfig {
+            sched2: true,
+            dep_legaliser_follows: true,
+            sync_classes: false,
+        };
+        schedule_with_config(&mut insns3, None, cfg_legacy);
+        reallocate_barriers_with_config(&mut insns3, None, false);
+        let flow3 = crate::sb_flow::walk(&insns3, None, false);
+        assert_eq!(
+            flow3.count("recycle-stale"),
+            0,
+            "reallocate_barriers_with_config(sync=false) produced recycle-stale on cross-line LDL.LU: {:?}",
+            flow3.findings
+        );
+        assert_eq!(flow3.count("raw"), 0);
     }
 }

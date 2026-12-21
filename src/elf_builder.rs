@@ -4445,7 +4445,7 @@ pub fn verified_decoded_min_regcount(
     use crate::reg_liveness::{reg_xfer, RegDom};
     use crate::table::Extraction;
 
-    if code.is_empty() || code.len() % 16 != 0 {
+    if code.is_empty() || !code.len().is_multiple_of(16) {
         return None;
     }
 

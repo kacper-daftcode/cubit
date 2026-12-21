@@ -174,7 +174,7 @@ Key hardware behaviors measured directly on RTX 5090, RTX PRO 6000 (SM120), and 
 ## Testing & CI
 
 ```bash
-# Fast parallel release test suite (~2 min on 16 cores across 737 integration test binaries)
+# Fast parallel release test suite (~2 min on 16 cores across 770 integration test binaries)
 python3 tools/test_suite.py --release -j "$(nproc)" -t 2
 
 # Doc tests, clippy, and table gates (exact CI checks)
@@ -192,7 +192,7 @@ cargo clippy --release -- -D warnings
 src/               Rust crate (library, CLI binary, optional PyO3 Python extension)
 tables/            Vendored gzipped ISA tables (SM120/SM103a/SM100a/SM121a), dep_latency_*.json, SOURCE.json
 examples/          Runnable SM120 SASS kernels + Cargo audit/analysis utilities (see examples/README.md)
-tests/             737 integration tests + tests/fixtures/ nvdisasm verification fixtures
+tests/             770 integration tests + tests/fixtures/ nvdisasm verification fixtures
 tools/             sync_table.py, tablefmt.py, test_suite.py, audit_*.py, probes/, stallfloor/
 docs/              Detailed engineering documentation (indexed below)
 ```

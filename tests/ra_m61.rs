@@ -136,15 +136,21 @@ fn t61_6_unknown_predicate_family_fails_closed() {
     // pass must refuse the run, not pass it through. (SEL/FSEL/DSEL used to be the
     // example; since 2026-11-04 the Strict transfer knows their selector read for the
     // SM120 stallfix R11 rule. FSETP was the example after that; since 2026-11-10 it is
-    // modelled as ISETP's twin (the sm_120 attention kernel, tests/ra_sm120_attention.rs),
-    // so HSETP2 - the packed-half compare, predicate destinations, not modelled - is the
+    // modelled as ISETP's twin (the sm_120 attention kernel, tests/ra_sm120_attention.rs).
+    // HSETP2 and DSETP were added alongside FSETP in 0e2ffe2, so QSPC - whose register
+    // role is known (`cmp`) while its predicate destination is not modelled - is the
     // unknown family here.)
-    let src = ksrc("    HSETP2.GT.AND P3, PT, R1, R2, PT ;\n");
+    let src = ksrc("    QSPC.E.S P3, RZ, [R4] ;\n");
     let err = run_file(&src, RaMode::Identity).unwrap_err();
     assert!(
         format!("{err:#}").contains("unknown predicate-role"),
-        "HSETP2-with-pred must fail closed: {err:#}"
+        "QSPC-with-pred must fail closed: {err:#}"
     );
+    // HSETP2 and DSETP follow ISETP's `P_P_..._P` shape (0e2ffe2): both go through
+    let src = ksrc("    HSETP2.GT.AND P3, PT, R1, R2, PT ;\n");
+    assert!(run_file(&src, RaMode::Identity).is_ok(), "HSETP2 is ISETP's shape");
+    let src = ksrc("    DSETP.LT.AND P3, PT, R2, R4, PT ;\n");
+    assert!(run_file(&src, RaMode::Identity).is_ok(), "DSETP is ISETP's shape");
     // FSETP's two destinations and its combine input are known now: the run goes through
     let src = ksrc("    FSETP.GT.AND P3, PT, R1, R2, PT ;\n");
     assert!(run_file(&src, RaMode::Identity).is_ok(), "FSETP is ISETP's shape");

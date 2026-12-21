@@ -200,7 +200,7 @@ fn t463_6_census_attribution() {
             src["base_revision"]
                 .as_str()
                 .unwrap()
-                .starts_with("692ea38b148555f624a7a555692b0e8daf8f01ee") /* 2026-11-06 T-11 (was c258f8a, T-10) */,
+                .starts_with("810603b400dd74e91940ab679c56ec7011081e93") /* 2026-11-06 T-11 (was c258f8a, T-10) */,
             "SOURCE pin drift"
         );
     }

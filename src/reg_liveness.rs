@@ -780,14 +780,11 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                         let is_hmma_1688 = insn.opcode == "HMMA"
                             && insn.modifiers.iter().any(|m| m == ".1688");
                         let is_tf32 = insn.modifiers.iter().any(|m| m == ".TF32");
-                        let (bw, eff_align) = if insn.opcode == "HMMA"
+                        let (bw, eff_align) = if (insn.opcode == "HMMA"
                             && insn.modifiers.iter().any(|m| m == ".16816")
-                            && idx == 2
+                            && idx == 2)
+                            || (is_hmma_1688 && ((is_tf32 && idx == 2) || (!is_tf32 && idx == 1)))
                         {
-                            (2, 2)
-                        } else if is_hmma_1688 && is_tf32 && idx == 2 {
-                            (2, 2)
-                        } else if is_hmma_1688 && !is_tf32 && idx == 1 {
                             (2, 2)
                         } else if is_hmma_1688 && !is_tf32 && idx == 2 {
                             (1, 1)

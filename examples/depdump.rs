@@ -24,13 +24,13 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = all.into_iter().filter(|a| a != "--scheduler").collect();
     let text = std::fs::read_to_string(&args[1])?;
     let only = args.get(2).cloned();
-    // the scheduler's key space: GPR number, 256 + predicate, uniform register number, 64 + uniform predicate
+    // the scheduler's key space: GPR number, 256 + predicate, uniform register number, 256 + uniform predicate
     let keys = |v: Vec<(bool, u16)>| -> Vec<serde_json::Value> {
         v.into_iter()
             .map(|(uniform, k)| match (uniform, k) {
                 (false, k) if k >= 256 => serde_json::json!(["p", k - 256]),
                 (false, k) => serde_json::json!(["r", k]),
-                (true, k) if k >= 64 => serde_json::json!(["q", k - 64]),
+                (true, k) if k >= 256 => serde_json::json!(["q", k - 256]),
                 (true, k) => serde_json::json!(["u", k]),
             })
             .collect()
@@ -96,10 +96,26 @@ fn main() -> anyhow::Result<()> {
                             slots.push(serde_json::json!([oi, "u", u]));
                         }
                     }
-                    cubit::ir::Operand::ConstMem { base_reg: Some(b), .. } | cubit::ir::Operand::Desc { base_reg: Some(b), .. }
-                        if *b != 255 =>
-                    {
-                        slots.push(serde_json::json!([oi, "a", b]));
+                    cubit::ir::Operand::ConstMem { base_reg, ur_reg, .. } => {
+                        if let Some(b) = base_reg.filter(|b| *b != 255) {
+                            slots.push(serde_json::json!([oi, "a", b]));
+                        }
+                        if let Some(u) = ur_reg.filter(|u| *u < 255) {
+                            slots.push(serde_json::json!([oi, "u", u]));
+                        }
+                    }
+                    cubit::ir::Operand::Desc { ur_idx, base_reg, .. } => {
+                        if let Some(b) = base_reg.filter(|b| *b != 255) {
+                            slots.push(serde_json::json!([oi, "a", b]));
+                        }
+                        if *ur_idx < 255 {
+                            slots.push(serde_json::json!([oi, "u", ur_idx]));
+                        }
+                    }
+                    cubit::ir::Operand::Label(s) => {
+                        if let Some((u, _)) = cubit::sync_class::desc_label_ur(s) {
+                            slots.push(serde_json::json!([oi, "u", u]));
+                        }
                     }
                     _ => {}
                 }

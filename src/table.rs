@@ -974,6 +974,26 @@ impl IsaTable {
             return out;
         };
 
+        // Collect `and_base` values already owned by non-`encode_only` entries in the base table
+        // for the supplemented families so synthesized rows never shadow measured dotted keys
+        // (e.g. `sm121a` `LDG.E.EF.S8_R_dARI` and `LDG.E.EF.U16_R_dARI`).
+        let mut owned_bases: std::collections::HashSet<u128> = std::collections::HashSet::new();
+        for (k, ike) in entries {
+            if ike.encode_only
+                || !(k.starts_with("FHFMA")
+                    || k.starts_with("LDG")
+                    || k.starts_with("UI2FP")
+                    || k.starts_with("UF2I"))
+            {
+                continue;
+            }
+            for mg in ike.mod_groups.values() {
+                if !mg.encode_only {
+                    owned_bases.insert(mg.and_base);
+                }
+            }
+        }
+
         let f = |shift: u32, bits: u32, token_idx: i32, extraction: Extraction| Field {
             shift,
             bits,
@@ -1021,13 +1041,16 @@ impl IsaTable {
                     (true,  true)  => "BF16".to_string(),
                     (true,  false) => format!("BF16,{rs_name}"),
                 };
-                if existing.is_some_and(|e| e.mod_groups.contains_key(&mg_key)) {
+                let and_base = BASE_FP16 | bf_bit | rs_bits;
+                if existing.is_some_and(|e| e.mod_groups.contains_key(&mg_key))
+                    || owned_bases.contains(&and_base)
+                {
                     continue;
                 }
                 mgs.insert(
                     mg_key,
                     ModGroupEntry {
-                        and_base: BASE_FP16 | bf_bit | rs_bits,
+                        and_base,
                         claim_forbid: Vec::new(),
                         variable_mask: VAR_MASK,
                         fields: fields.clone(),
@@ -1101,13 +1124,16 @@ impl IsaTable {
                                 parts.extend_from_slice(sc_names);
                                 parts.sort_unstable();
                                 let mg_key = parts.join(",");
-                                if ldg_ref.mod_groups.contains_key(&mg_key) {
+                                let and_base = BASE_LDG_DESC | cp_bits | w_bits | ltc_bits | sc_bits;
+                                if ldg_ref.mod_groups.contains_key(&mg_key)
+                                    || owned_bases.contains(&and_base)
+                                {
                                     continue;
                                 }
                                 ldg_mgs.insert(
                                     mg_key,
                                     ModGroupEntry {
-                                        and_base: BASE_LDG_DESC | cp_bits | w_bits | ltc_bits | sc_bits,
+                                        and_base,
                                         claim_forbid: Vec::new(),
                                         variable_mask: ldg_e.variable_mask,
                                         fields: ldg_e.fields.clone(),
@@ -1145,7 +1171,9 @@ impl IsaTable {
                 ];
                 let mut ui2fp_mgs: HashMap<String, ModGroupEntry> = HashMap::new();
                 for &(mg_key, and_base) in &UI2FP_ROWS {
-                    if ui2fp_ref.mod_groups.contains_key(mg_key) {
+                    if ui2fp_ref.mod_groups.contains_key(mg_key)
+                        || owned_bases.contains(&and_base)
+                    {
                         continue;
                     }
                     ui2fp_mgs.insert(
@@ -1214,13 +1242,16 @@ impl IsaTable {
                                 if !ntz_name.is_empty() { parts.push(ntz_name); }
                                 parts.sort_unstable();
                                 let mg_key = parts.join(",");
-                                if existing_uf2i.is_some_and(|e| e.mod_groups.contains_key(&mg_key)) {
+                                let and_base = BASE_UF2I | ftz_bits | dt_bits | rnd_bits | ntz_bits;
+                                if existing_uf2i.is_some_and(|e| e.mod_groups.contains_key(&mg_key))
+                                    || owned_bases.contains(&and_base)
+                                {
                                     continue;
                                 }
                                 uf2i_mgs.insert(
                                     mg_key,
                                     ModGroupEntry {
-                                        and_base: BASE_UF2I | ftz_bits | dt_bits | rnd_bits | ntz_bits,
+                                        and_base,
                                         claim_forbid: Vec::new(),
                                         variable_mask: uf2i_base.variable_mask,
                                         fields: uf2i_base.fields.clone(),

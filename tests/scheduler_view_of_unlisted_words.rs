@@ -81,11 +81,11 @@ fn the_high_half_of_a_wide_address_and_a_guard() {
 /// misses these; the certified sets (`rd` / `ru` of depdump) have the first.
 #[test]
 fn what_the_view_does_not_list() {
-    // the shared destination base of the copy's three-operand form (R77): the two-operand form has it, through
-    // the certified sets; with a predicate operand the certified functions do not know the word. (Its
-    // overwriters are covered by the store-path check; a producer in front of it is not.)
+    // Repaired (0e2ffe2): `pred_liveness(Strict)` now models `LDGSTS`'s predicate operand, so
+    // `certified_xfer` contributes the shared destination base `R77` on the three-operand form
+    // just like the two-operand form.
     let (_, u) = view("LDGSTS.E.BYPASS.128 [R77+0x1000], desc[UR8][R60.64], P1");
-    assert_eq!(u, [r(&[60, 61, P + 1]), ur(&[8, 9])].concat());
+    assert_eq!(u, [r(&[60, 61, 77, P + 1]), ur(&[8, 9])].concat());
     let (_, u) = view("LDGSTS.E.BYPASS.128 [R72], desc[UR12][R22.64]");
     assert_eq!(u, [r(&[22, 23, 72]), ur(&[12, 13])].concat());
     // a 4-bit tensor instruction: one destination register, single-register sources (the 8-bit one above: fragments)

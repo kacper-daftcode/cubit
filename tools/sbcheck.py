@@ -36,7 +36,7 @@ def regs_of(j):
         for pos, kind, n in j["slots"]:
             if kind in ("r", "a") and n != 255:
                 reads.add(("R", n))
-            elif kind == "u" and n not in (63, 255):
+            elif kind == "u" and n != 255:
                 reads.add(("U", n))
         if op == "SYNCS" and ".PHASECHK" in j["mods"]:
             for pos, kind, n in j["slots"]:
@@ -47,14 +47,16 @@ def regs_of(j):
                 if kind == "q":
                     writes.add(("UP", n))
     else:
-        reads |= {("R", r) for r in j["ru"] if r != 255} | {("U", u) for u in j["uu"] if u != 63}
+        reads |= {("R", r) for r in j["ru"] if r != 255} | {("U", u) for u in j["uu"] if u != 255}
         reads |= {("P", p) for p in j["pu"]} | {("UP", p) for p in j["upu"]}
-        writes |= {("R", r) for r in j["rd"] if r != 255} | {("U", u) for u in j["ud"] if u != 63}
+        writes |= {("R", r) for r in j["rd"] if r != 255} | {("U", u) for u in j["ud"] if u != 255}
         writes |= {("P", p) for p in j["pd"]} | {("UP", p) for p in j["upd"]}
-    # late-latched operands: the GPRs a memory instruction reads; a synchronisation word's uniform operands too
-    # (ptxas: `[R2:W3] SYNCS.EXCH.64 URZ, [UR37], UR4` ... `[B--2---] UMOV UR4, UR36`), not the uniform descriptor of a
-    # load / store (`@P0 STG.E.128 desc[UR4][R22.64], R16 [R0]` ... `UMOV UR4, 0xffffffff` without a wait)
-    late = {x for x in reads if x[0] == "R" or (x[0] == "U" and op in SYNC_OWN)}
+    # late-latched operands: the GPRs a memory/sync instruction reads, plus the uniform data/tuple
+    # operands of sync words (ptxas: `[R2:W3] SYNCS.EXCH.64 URZ, [UR37], UR4` ... `[B--2---] UMOV UR4, UR36`),
+    # excluding the uniform descriptor of loads/stores and the Stage-0 uniform address of
+    # `SYNCS.ARRIVE` / `SYNCS.PHASECHK` (consumed at issue, not held by the read barrier; Issue #8 sec. 5-6).
+    sync_u_late = op in SYNC_OWN and not (op == "SYNCS" and (".ARRIVE" in j["mods"] or ".PHASECHK" in j["mods"]))
+    late = {x for x in reads if x[0] == "R" or (x[0] == "U" and sync_u_late)}
     if g and g["pred"] < 7:
         reads.add(("UP" if g["uniform"] else "P", g["pred"]))
     return reads, writes, late

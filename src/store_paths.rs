@@ -24,7 +24,11 @@
 //! This check walks the control-flow graph instead: from every store — and every `LDGSTS` — that
 //! carries a read barrier, along EVERY path (both outcomes of a conditional branch, loops included), up to the
 //! first instruction that writes one of the registers the store reads. A path is protected
-//! when an instruction on it — at or before the overwriter — waits on the store's read barrier.
+//! when an instruction on it — at or before the overwriter — waits on the store's read barrier,
+//! or (for regular stores, not `LDGSTS` or loads) waits on the own scoreboard (`W<b>`/`R<b>`) of
+//! a memory-ordering barrier (`MEMBAR`, `FENCE`, `BAR.SYNC*`) that certainly executed after the
+//! store on that path (ISA memory-model rule: barrier completion requires every prior store of
+//! the thread to have performed, so its address/data operand reads are complete).
 //! Every overwriter reached without such a wait is a finding, reported with the smallest issue
 //! distance (sum of the stall counts) at which a path reaches it.
 //!
@@ -177,6 +181,37 @@ pub(crate) fn executes(ins: &Instruction, facts: Facts) -> bool {
         Some((n, need)) => facts.get(n).is_none_or(|v| v == need),
         None => true,
     }
+}
+
+/// True for a memory-ordering barrier (`MEMBAR`, `FENCE`, `BAR.SYNC*`) whose own scoreboard,
+/// once waited at or before an overwriter, guarantees that every prior store of this thread has
+/// performed — and therefore has already finished reading its address and data registers.
+fn is_store_membar(ins: &Instruction) -> bool {
+    match ins.opcode.as_str() {
+        "MEMBAR" | "FENCE" => true,
+        "BAR" => ins.opcode_full.contains(".SYNC"),
+        _ => false,
+    }
+}
+
+/// Does the instruction certainly execute on a path with these predicate facts?
+fn certainly_executes(ins: &Instruction, facts: Facts) -> bool {
+    if ins.guard.as_ref().is_some_and(|g| g.pred == 7 && g.negated) {
+        return false;
+    }
+    guard_need(ins).is_none_or(|(n, need)| facts.get(n) == Some(need))
+}
+
+/// Scoreboard bitmask set by a memory-ordering barrier itself (`write_bar` and/or `read_bar`).
+fn membar_own_barriers(ins: &Instruction) -> u8 {
+    let mut m = 0u8;
+    if ins.ctrl.write_bar < sp::NUM_BARRIERS as u8 {
+        m |= 1u8 << ins.ctrl.write_bar;
+    }
+    if ins.ctrl.read_bar < sp::NUM_BARRIERS as u8 {
+        m |= 1u8 << ins.ctrl.read_bar;
+    }
+    m
 }
 
 /// The barriers the instruction waits on: its wait mask, or the scoreboard a `DEPBAR` drains.
@@ -697,14 +732,22 @@ impl<'a> Flow<'a> {
     }
 
     /// The overwriters of `reg` reached from store `s` on a path without a wait on one of
-    /// `barriers`, each with the smallest issue distance of such a path.
-    fn walk(&self, s: usize, reg: u8, barriers: u8, mode: Correlate) -> Option<Vec<(usize, u32)>> {
+    /// `barriers` (or, when `allow_membar` is true, on the own scoreboard of a `MEMBAR`/`FENCE`/
+    /// `BAR.SYNC*` encountered after `s`), each with the smallest issue distance of such a path.
+    fn walk(
+        &self,
+        s: usize,
+        reg: u8,
+        barriers: u8,
+        allow_membar: bool,
+        mode: Correlate,
+    ) -> Option<Vec<(usize, u32)>> {
         let start = match mode {
             Correlate::All => self.entry_facts_for(s),
             Correlate::PredOnly => self.entry_facts_for(s).pred_only(),
             Correlate::None => Facts::default(),
         };
-        self.walk_from(s, reg, barriers, mode, start)
+        self.walk_from(s, reg, barriers, allow_membar, mode, start)
     }
 
     /// The overwriters of the source register `reg` of the shuffle `s` reached on a path with
@@ -777,33 +820,45 @@ impl<'a> Flow<'a> {
     }
 
     /// [`Flow::walk`] with the predicate values that are known when `s` has executed.
-    fn walk_from(&self, s: usize, reg: u8, barriers: u8, mode: Correlate, facts: Facts) -> Option<Vec<(usize, u32)>> {
+    fn walk_from(
+        &self,
+        s: usize,
+        reg: u8,
+        barriers: u8,
+        allow_membar: bool,
+        mode: Correlate,
+        facts: Facts,
+    ) -> Option<Vec<(usize, u32)>> {
         let mut found: HashMap<usize, u32> = HashMap::new();
-        let mut seen: HashSet<(usize, Facts)> = HashSet::new();
-        let mut heap: BinaryHeap<Reverse<(u32, usize, Facts)>> = BinaryHeap::new();
+        let mut seen: HashSet<(usize, Facts, u8)> = HashSet::new();
+        let mut heap: BinaryHeap<Reverse<(u32, usize, Facts, u8)>> = BinaryHeap::new();
         let d0 = self.insns[s].ctrl.stall as u32;
         for (j, f) in self.succ_mode(s, facts, mode) {
-            heap.push(Reverse((d0, j, f)));
+            heap.push(Reverse((d0, j, f, barriers)));
         }
-        while let Some(Reverse((d, i, f))) = heap.pop() {
-            if !seen.insert((i, f)) {
+        while let Some(Reverse((d, i, f, rel))) = heap.pop() {
+            if !seen.insert((i, f, rel)) {
                 continue;
             }
             if mode != Correlate::None && seen.len() > FACT_STATE_BUDGET {
                 return None;
             }
             let ins = &self.insns[i];
-            if waits(ins) & barriers != 0 {
+            if waits(ins) & rel != 0 {
                 continue;
             }
             if executes(ins, f) && self.writes_gpr(i, reg) {
                 found.entry(i).and_modify(|e| *e = (*e).min(d)).or_insert(d);
                 continue;
             }
+            let mut rel2 = rel;
+            if allow_membar && is_store_membar(ins) && certainly_executes(ins, f) {
+                rel2 |= membar_own_barriers(ins);
+            }
             let d2 = d + ins.ctrl.stall as u32;
             for (j, g) in self.succ_mode(i, f, mode) {
-                if !seen.contains(&(j, g)) {
-                    heap.push(Reverse((d2, j, g)));
+                if !seen.contains(&(j, g, rel2)) {
+                    heap.push(Reverse((d2, j, g, rel2)));
                 }
             }
         }
@@ -875,6 +930,7 @@ pub(crate) fn unwaited_store_overwrites_with_flow(
         } else {
             (sp::store_addr_gprs(ins), sp::store_data_gprs(ins))
         };
+        let allow_membar = !is_copy;
         for (is_data, regs) in [(false, &addr), (true, &data)] {
             // per overwriter: the smallest distance, and the lowest register it reaches it with
             let mut found: HashMap<usize, (u32, u8)> = HashMap::new();
@@ -883,9 +939,9 @@ pub(crate) fn unwaited_store_overwrites_with_flow(
             sorted.dedup();
             for r in sorted {
                 let hits = flow
-                    .walk(s, r, barriers, Correlate::All)
-                    .or_else(|| flow.walk(s, r, barriers, Correlate::PredOnly))
-                    .or_else(|| flow.walk(s, r, barriers, Correlate::None))
+                    .walk(s, r, barriers, allow_membar, Correlate::All)
+                    .or_else(|| flow.walk(s, r, barriers, allow_membar, Correlate::PredOnly))
+                    .or_else(|| flow.walk(s, r, barriers, allow_membar, Correlate::None))
                     .unwrap_or_default();
                 for (o, d) in hits {
                     let e = found.entry(o).or_insert((d, r));
@@ -1018,9 +1074,9 @@ pub(crate) fn unwaited_rewrites_with_flow(flow: &Flow<'_>, insns: &[Instruction]
         let mut found: HashMap<usize, (u32, u8)> = HashMap::new();
         for r in regs {
             let hits = flow
-                .walk_from(s, r, 1u8 << wb, Correlate::All, start)
-                .or_else(|| flow.walk_from(s, r, 1u8 << wb, Correlate::PredOnly, start.pred_only()))
-                .or_else(|| flow.walk_from(s, r, 1u8 << wb, Correlate::None, Facts::default()))
+                .walk_from(s, r, 1u8 << wb, false, Correlate::All, start)
+                .or_else(|| flow.walk_from(s, r, 1u8 << wb, false, Correlate::PredOnly, start.pred_only()))
+                .or_else(|| flow.walk_from(s, r, 1u8 << wb, false, Correlate::None, Facts::default()))
                 .unwrap_or_default();
             for (o, d) in hits {
                 let e = found.entry(o).or_insert((d, r));
@@ -2696,5 +2752,164 @@ mod tests {
         assert_eq!(flow.written_cache.borrow().len(), 1);
         // Uniform register query must NOT treat vector P0 as disjoint.
         assert!(!flow.are_predicate_disjoint(1, 3, true));
+    }
+
+    #[test]
+    fn waited_membar_fence_barsync_protects_earlier_store_reads() {
+        // Positive 1: FlashKDA section-400 shape (Issue #8 sec. 1):
+        // Hot path waits the store's own R1; cold path passes MEMBAR.ALL.CTA -> FENCE [W2] -> BAR.SYNC [B2]
+        // before reaching the R4 overwrite without a B1 wait.
+        let flashkda = kernel(&[
+            "    [B------:R1:W-:Y:S01] ST.E desc[UR4][R4.64], R10 ;",
+            "    [B------:R-:W-:Y:S05] @!P0 BRA L_hot ;",
+            "    [B------:R-:W-:Y:S05] BSYNC.RECONVERGENT B0 ;",
+            "    [B--2---:R-:W-:Y:S06] MEMBAR.ALL.CTA ;",
+            "    [B--2---:R-:W2:Y:S01] FENCE.VIEW.ASYNC.S ;",
+            "    [B--2---:R-:W-:Y:S03] BAR.SYNC.DEFER_BLOCKING 0x0, 0x0 ;",
+            "    [B------:R-:W-:Y:S01] IMAD.MOV.U32 R4, RZ, RZ, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+            "L_hot:",
+            "    [B-1----:R-:W-:Y:S01] LOP3.LUT R4, R16, 0x78, R0, 0xf8, !PT ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        assert!(
+            unwaited_store_overwrites(&flashkda, false).is_empty(),
+            "waited FENCE [W2] -> BAR.SYNC [B2] must protect earlier ST.E operand reads"
+        );
+
+        // Positive 2: waited MEMBAR with write_bar [W2] protects earlier store.
+        let membar_w = kernel(&[
+            "    [B------:R1:W-:Y:S01] STG.E desc[UR4][R4.64], R10 ;",
+            "    [B------:R-:W2:Y:S06] MEMBAR.ALL.CTA ;",
+            "    [B--2---:R-:W-:Y:S01] NOP ;",
+            "    [B------:R-:W-:Y:S01] MOV R10, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        assert!(unwaited_store_overwrites(&membar_w, false).is_empty());
+
+        // Positive 3: waited MEMBAR with read_bar [R2] protects earlier store.
+        let membar_r = kernel(&[
+            "    [B------:R1:W-:Y:S01] STG.E desc[UR4][R4.64], R10 ;",
+            "    [B------:R2:W-:Y:S06] MEMBAR.ALL.CTA ;",
+            "    [B--2---:R-:W-:Y:S01] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W-:Y:S01] MOV R4, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        assert!(unwaited_store_overwrites(&membar_r, false).is_empty());
+
+        // Positive 4: waited BAR.SYNC [W3] with the wait on the overwriter itself.
+        let barsync_w = kernel(&[
+            "    [B------:R1:W-:Y:S01] STS [R4], R10 ;",
+            "    [B------:R-:W3:Y:S06] BAR.SYNC.DEFER_BLOCKING 0x0, 0x0 ;",
+            "    [B---3--:R-:W-:Y:S01] MOV R10, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        assert!(unwaited_store_overwrites(&barsync_w, false).is_empty());
+
+        // Positive 5: guarded MEMBAR that is known to execute on this path (@!P0 BRA fall-through => P0=true).
+        let guarded_known = kernel(&[
+            "    [B------:R1:W-:Y:S01] ST.E desc[UR4][R4.64], R10 ;",
+            "    [B------:R-:W-:Y:S05] @!P0 BRA L_end ;",
+            "    [B------:R-:W2:Y:S06] @P0 MEMBAR.ALL.CTA ;",
+            "    [B--2---:R-:W-:Y:S01] MOV R4, RZ ;",
+            "L_end:",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        assert!(unwaited_store_overwrites(&guarded_known, false).is_empty());
+
+        // Negative 1: deleting the wait on FENCE's W2 reinstates the FlashKDA WAR finding.
+        let unwaited_fence = kernel(&[
+            "    [B------:R1:W-:Y:S01] ST.E desc[UR4][R4.64], R10 ;",
+            "    [B------:R-:W-:Y:S06] MEMBAR.ALL.CTA ;",
+            "    [B------:R-:W2:Y:S01] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W-:Y:S03] BAR.SYNC.DEFER_BLOCKING 0x0, 0x0 ;",
+            "    [B------:R-:W-:Y:S01] IMAD.MOV.U32 R4, RZ, RZ, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        let f = unwaited_store_overwrites(&unwaited_fence, false);
+        assert_eq!(f.len(), 1, "unwaited FENCE must reinstate WAR: {f:?}");
+        assert_eq!((f[0].store, f[0].overwriter, f[0].reg), (0, 4, 4));
+
+        // Negative 2: wait BEFORE the barrier does NOT protect the store.
+        let wait_before = kernel(&[
+            "    [B------:R1:W-:Y:S01] STG.E desc[UR4][R4.64], R10 ;",
+            "    [B--2---:R-:W-:Y:S01] NOP ;",
+            "    [B------:R-:W2:Y:S06] MEMBAR.ALL.CTA ;",
+            "    [B------:R-:W-:Y:S01] MOV R10, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        let f = unwaited_store_overwrites(&wait_before, false);
+        assert_eq!(f.len(), 1, "wait before MEMBAR must not protect store: {f:?}");
+
+        // Negative 3: barrier's own wait_mask on the same scoreboard does NOT self-satisfy its W2.
+        let self_wait = kernel(&[
+            "    [B------:R1:W-:Y:S01] STG.E desc[UR4][R4.64], R10 ;",
+            "    [B--2---:R-:W2:Y:S01] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W-:Y:S01] MOV R10, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        let f = unwaited_store_overwrites(&self_wait, false);
+        assert_eq!(f.len(), 1, "FENCE [B2:W2] must not self-satisfy its own W2: {f:?}");
+
+        // Negative 4: store AFTER the waited barrier is NOT covered.
+        let store_after = kernel(&[
+            "    [B------:R-:W2:Y:S06] MEMBAR.ALL.CTA ;",
+            "    [B--2---:R-:W-:Y:S01] NOP ;",
+            "    [B------:R1:W-:Y:S01] STG.E desc[UR4][R4.64], R10 ;",
+            "    [B------:R-:W-:Y:S01] MOV R10, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        let f = unwaited_store_overwrites(&store_after, false);
+        assert_eq!(f.len(), 1, "store after waited MEMBAR must still be flagged: {f:?}");
+        assert_eq!((f[0].store, f[0].overwriter, f[0].reg), (2, 3, 10));
+
+        // Negative 5: guarded MEMBAR with unknown predicate does NOT protect.
+        let guarded_unk = kernel(&[
+            "    [B------:R1:W-:Y:S01] STG.E desc[UR4][R4.64], R10 ;",
+            "    [B------:R-:W2:Y:S06] @P3 MEMBAR.ALL.CTA ;",
+            "    [B--2---:R-:W-:Y:S01] MOV R10, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        assert_eq!(unwaited_store_overwrites(&guarded_unk, false).len(), 1);
+
+        // Negative 6: never-executed @!PT MEMBAR does NOT protect.
+        let never_exec = kernel(&[
+            "    [B------:R1:W-:Y:S01] STG.E desc[UR4][R4.64], R10 ;",
+            "    [B------:R-:W2:Y:S06] @!PT MEMBAR.ALL.CTA ;",
+            "    [B--2---:R-:W-:Y:S01] MOV R10, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        assert_eq!(unwaited_store_overwrites(&never_exec, false).len(), 1);
+
+        // Negative 7: BAR.ARV (arrive-only, not BAR.SYNC) does NOT protect.
+        let bar_arv = kernel(&[
+            "    [B------:R1:W-:Y:S01] STS [R4], R10 ;",
+            "    [B------:R-:W2:Y:S08] BAR.ARV 0x1, 0x400 ;",
+            "    [B--2---:R-:W-:Y:S01] MOV R10, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        assert_eq!(unwaited_store_overwrites(&bar_arv, false).len(), 1);
+
+        // Negative 8: loads (WAW via unwaited_rewrites) are NOT covered by a waited MEMBAR.
+        let load_waw = kernel(&[
+            "    [B------:R-:W1:Y:S04] LDG.E R10, desc[UR4][R4.64] ;",
+            "    [B------:R-:W2:Y:S06] MEMBAR.ALL.CTA ;",
+            "    [B--2---:R-:W-:Y:S01] NOP ;",
+            "    [B------:R-:W-:Y:S01] MOV R10, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        let rw = unwaited_rewrites(&load_waw);
+        assert_eq!(rw.len(), 1, "loads must NOT be covered by waited MEMBAR: {rw:?}");
+
+        // Negative 9: async copy (LDGSTS) is NOT covered by a waited MEMBAR.
+        let ldgsts = kernel(&[
+            "    [B------:R1:W-:Y:S01] LDGSTS.E.BYPASS.128 [R77], desc[UR8][R60.64] ;",
+            "    [B------:R-:W2:Y:S06] MEMBAR.ALL.CTA ;",
+            "    [B--2---:R-:W-:Y:S01] NOP ;",
+            "    [B------:R-:W-:Y:S01] MOV R60, RZ ;",
+            "    [B------:R-:W-:Y:S05] EXIT ;",
+        ]);
+        let f = unwaited_store_overwrites(&ldgsts, false);
+        assert_eq!(f.len(), 1, "LDGSTS must NOT be covered by waited MEMBAR: {f:?}");
     }
 }

@@ -154,9 +154,9 @@ fn t_full_zero_change_when_pool_matches_order() {
 #[test]
 fn t_full_unknown_op_fail_closed() {
     // An op outside the operand_roles section must stop the pass (M3 doctrine).
-    // (FSEL originally; BUG-118 roles landing added it -- use DSETP, still
-    // unroled, encoder row present.)
-    let src = ksrc("    DSETP.LT.AND P0, PT, R4, R5, PT ;\n");
+    // (FSEL originally; BUG-118 roles landing added it; DSETP was added as `f64cmp`
+    // in 0e2ffe2 -- use BMSK, still unroled, encoder row `BMSK_R_R_R` present.)
+    let src = ksrc("    BMSK R4, R5, R6 ;\n");
     let e = run_file(&src, RaMode::Full).expect_err("unknown role op must fail closed");
     let msg = format!("{e:#}");
     assert!(msg.contains("unknown register-role"), "msg: {msg}");
