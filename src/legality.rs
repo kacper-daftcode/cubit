@@ -367,6 +367,12 @@ fn format_report_inner(
             }))
             .collect::<Vec<_>>());
     }
+    if crate::sched_config::energy_hints_enabled() {
+        let advs = energy_advisories(insns, &dep_table.arch);
+        if !advs.is_empty() {
+            line["energy_advisories"] = json!(advs);
+        }
+    }
     line
 }
 
@@ -1147,6 +1153,152 @@ pub fn imad_wide_same_parity_warnings(insns: &[Instruction]) -> Vec<usize> {
             }
         }
     }
+    out
+}
+
+/// Opt-in RD7 `#027` calibrated energy advisories (emitted under `line["energy_advisories"]`
+/// ONLY when `CUBIT_ENERGY_HINTS=1` / `SchedConfig.energy_hints == Some(true)`).
+pub fn energy_advisories(insns: &[Instruction], arch: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let is_sm103a = arch == "sm_103a";
+    let has_tcgen05 = insns.iter().any(|ins| {
+        matches!(
+            ins.opcode.as_str(),
+            "UTCHMMA" | "UTCQMMA" | "UTCOMMA" | "UTCMMA"
+        )
+    });
+    let has_hmma = insns
+        .iter()
+        .any(|ins| matches!(ins.opcode.as_str(), "HMMA" | "QMMA" | "OMMA"));
+
+    // 1. Vector IMAD/IADD3 address chains in TC kernels -> UDP offload
+    if has_tcgen05 || has_hmma {
+        if let Some(at) = insns
+            .iter()
+            .position(|ins| matches!(ins.opcode.as_str(), "IMAD" | "IADD3"))
+        {
+            out.push(json!({
+                "kind": "udp_address_offload",
+                "at": at,
+                "text": text(insns, at),
+                "note": "Offload uniform IMAD/IADD3 address chains inside TC loops to UDP (UIMAD/UIADD3): 12-15x lower warp dyn energy on sm_103a (+4.0% @ 0% dCyc), +4.8-8.0% TDP win on sm_120",
+            }));
+        }
+    }
+
+    // 2. Shadow power theft: FFMA under tcgen05 (sm_103a) or MUFU.TANH under HMMA (sm_120)
+    if is_sm103a && has_tcgen05 {
+        if let Some(at) = insns.iter().position(|ins| ins.opcode == "FFMA") {
+            out.push(json!({
+                "kind": "shadow_power_theft",
+                "at": at,
+                "text": text(insns, at),
+                "note": "sm_103a vector FFMA co-issued under tcgen05 steals -9.03% (-162.4 TF) at 0% cycle change",
+            }));
+        }
+    } else if !is_sm103a && has_hmma {
+        if let Some(at) = insns
+            .iter()
+            .position(|ins| ins.opcode == "MUFU" && ins.modifiers.iter().any(|m| m == ".TANH"))
+        {
+            out.push(json!({
+                "kind": "shadow_power_theft",
+                "at": at,
+                "text": text(insns, at),
+                "note": "sm_120 MUFU.TANH co-issued under HMMA steals -21.67% (-95.7 TF) under TDP cap",
+            }));
+        }
+    }
+
+    // 3. SHFL.BFLY + FMNMX warp reductions on sm_103a -> CREDUX.MAX.F32
+    if is_sm103a {
+        for (i, ins) in insns.iter().enumerate() {
+            if ins.opcode == "SHFL" && ins.modifiers.iter().any(|m| m == ".BFLY") {
+                let end = (i + 6).min(insns.len());
+                if insns[i + 1..end].iter().any(|s| s.opcode == "FMNMX") {
+                    out.push(json!({
+                        "kind": "credux_warp_reduction",
+                        "at": i,
+                        "text": text(insns, i),
+                        "note": "Replace SHFL.BFLY + FMNMX warp max reduction with CREDUX.MAX.F32 on sm_103a (2.47x speedup, -54.1% Joules)",
+                    }));
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. F2FP.UNPACK + FFMA pairs -> HFMA2.BF16
+    for (i, ins) in insns.iter().enumerate() {
+        if ins.opcode == "F2FP" && ins.modifiers.iter().any(|m| m.contains("UNPACK")) {
+            let end = (i + 6).min(insns.len());
+            if insns[i + 1..end].iter().any(|s| s.opcode == "FFMA") {
+                out.push(json!({
+                    "kind": "hfma2_bf16_fusion",
+                    "at": i,
+                    "text": text(insns, i),
+                    "note": "Fuse F2FP.UNPACK + FFMA into HFMA2.BF16 (+15.2% sm_103a / +26.5% sm_120)",
+                }));
+                break;
+            }
+        }
+    }
+
+    // 5. STS.128 bursts on sm_103a -> 2x STS.64 (+7.9% wall, -9.8% J); STS.64 bursts on sm_120 -> STS.128 (+6.1%)
+    if is_sm103a {
+        if let Some(b) = sm103a_sts128_throttle_bursts(insns).first() {
+            out.push(json!({
+                "kind": "sts_width_energy_choice",
+                "at": b.start,
+                "count": b.count,
+                "text": text(insns, b.start),
+                "note": "sm_103a STS.128 bursts lose to 2x STS.64 (+7.9% wall, -9.8% Joules; reversed on sm_120)",
+            }));
+        }
+    } else {
+        let mut run = 0usize;
+        let mut start = 0usize;
+        for (i, ins) in insns.iter().enumerate() {
+            if ins.opcode == "STS" && ins.modifiers.iter().any(|m| m == ".64") {
+                if run == 0 {
+                    start = i;
+                }
+                run += 1;
+                if run == 4 {
+                    out.push(json!({
+                        "kind": "sts_width_energy_choice",
+                        "at": start,
+                        "count": run,
+                        "text": text(insns, start),
+                        "note": "sm_120 STS.128 beats 2x STS.64 (+6.1% throughput, 6.66 vs 6.93 pJ/B TDP)",
+                    }));
+                    break;
+                }
+            } else if !is_non_aliasing_addr_alu(ins.opcode.as_str()) {
+                run = 0;
+            }
+        }
+    }
+
+    // 6. Multi-op MUFU.EX2 + MUFU.RCP SiLU sequence -> MUFU.TANH
+    for (i, ins) in insns.iter().enumerate() {
+        if ins.opcode == "MUFU" && ins.modifiers.iter().any(|m| m == ".EX2") {
+            let end = (i + 12).min(insns.len());
+            if insns[i + 1..end]
+                .iter()
+                .any(|s| s.opcode == "MUFU" && s.modifiers.iter().any(|m| m == ".RCP"))
+            {
+                out.push(json!({
+                    "kind": "mufu_tanh_silu",
+                    "at": i,
+                    "text": text(insns, i),
+                    "note": "Prefer MUFU.TANH (9.91 pJ/op dyn sm_103a) over multi-op MUFU.EX2 + MUFU.RCP for SiLU on both chips",
+                }));
+                break;
+            }
+        }
+    }
+
     out
 }
 

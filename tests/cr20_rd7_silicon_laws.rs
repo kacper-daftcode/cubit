@@ -1,16 +1,24 @@
 //! Red-first tests for `cr20` certified RD7 (`#024-#027`) silicon laws (`A121` / `A122` / `A123`):
 //! 1. `A121`: `isa11` vendoring, 128-bit aligned quad URF read port (`UR >> 2`, superseding 64b-pair)
 //!    across all 21/21 UDP opcodes, `cost_{sm103a,sm120}.json`, & sorted `MOV` pipe-flip cells
-//!    (with mandatory SM120 `w32 = 5c` multi-occupancy soundness guard).
+//!    (with mandatory SM120 `w32 = 5c` multi-occupancy soundness guard);
+//! 2. `A122`: 4 read-only P0/P1 soundness linters in `src/legality.rs` (`rfc_zero_write_snoop_hazard`,
+//!    `proxy_fence_and_sttm_hoist_checks`, `ffma2_six_read_port_wall`, `imad_wide_same_parity_warnings`);
+//! 3. `A123`: scalar RF / wide-op cost helpers (`scalar_rf_bank_conflict_cy`, `b300_ffma2_port_wall_cy`,
+//!    `imad_wide_same_parity_cy`) & strictly opt-in `CUBIT_ENERGY_HINTS=1` (`SchedConfig.energy_hints`).
 
 use cubit::{
     dep_stall::{self, DepLatTable},
     legality,
     parser::parse_sass,
     sass_file::parse_sass_file_str_strict,
-    sched::{urf_distinct_128b_source_quads, CostModel, Tier2CostHints},
+    sched::{
+        b300_ffma2_port_wall_cy, imad_wide_same_parity_cy, scalar_rf_bank_conflict_cy,
+        urf_distinct_128b_source_quads, CostModel, Tier2CostHints,
+    },
+    sched_config::{self, SchedConfig},
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -439,4 +447,177 @@ fn cr20_proxy_fence_alias_sts_async_sttm_hoist_ffma2_wall_and_imad_wide_linters(
     let rep_w120 = legality::report("wide_walls", &ins_w, None, &dt120);
     assert!(rep_w120.get("ffma2_six_read_port_wall").is_none(), "ffma2 wall is sm_103a only");
     assert_eq!(rep_w120["imad_wide_same_parity"].as_array().map(|a| a.len()), Some(2));
+}
+
+#[test]
+fn cr20_scalar_rf_bank_overlap_ffma2_wall_and_imad_wide_no_src2_dedup() {
+    let p = |s: &str, y: bool| {
+        let mut ins = parse_sass(s, 0).unwrap();
+        ins.ctrl.yield_flag = y;
+        ins
+    };
+
+    // 1. scalar_rf_bank_conflict_cy: FFMA EEE standalone = 3.0, after FFMA OOO = 2.5,
+    //    FADD EE standalone = 2.0, after FADD OO = 1.0, and .reuse RFC bypass.
+    let ffma_eee = p("FFMA R2, R4, R6, R8", true);
+    let ffma_ooo = p("FFMA R3, R5, R7, R9", true);
+    let fadd_ee = p("FADD R2, R4, R6", true);
+    let fadd_oo = p("FADD R3, R5, R7", true);
+    assert!((scalar_rf_bank_conflict_cy(None, &ffma_eee) - 3.0).abs() < 1e-9);
+    assert!((scalar_rf_bank_conflict_cy(Some(&ffma_ooo), &ffma_eee) - 2.5).abs() < 1e-9);
+    assert!((scalar_rf_bank_conflict_cy(None, &fadd_ee) - 2.0).abs() < 1e-9);
+    assert!((scalar_rf_bank_conflict_cy(Some(&fadd_oo), &fadd_ee) - 1.0).abs() < 1e-9);
+    let prev_reuse = p("FFMA R10, R4.reuse, R6, R8", true);
+    assert!((scalar_rf_bank_conflict_cy(Some(&prev_reuse), &ffma_eee) - 2.0).abs() < 1e-9);
+
+    // 2. b300_ffma2_port_wall_cy: 3 distinct GPRs -> 3.0; .reuse+Y=1 -> 2.0; .reuse+Y=0 -> 3.0; UR/dup -> 2.0.
+    assert!((b300_ffma2_port_wall_cy(&p("FFMA2 R16, R20, R24, R28", true)) - 3.0).abs() < 1e-9);
+    assert!((b300_ffma2_port_wall_cy(&p("FFMA2 R16, R20.reuse, R24, R28", true)) - 2.0).abs() < 1e-9);
+    assert!((b300_ffma2_port_wall_cy(&p("FFMA2 R16, R20.reuse, R24, R28", false)) - 3.0).abs() < 1e-9);
+    assert!((b300_ffma2_port_wall_cy(&p("FFMA2 R16, R20, UR10, R28", true)) - 2.0).abs() < 1e-9);
+    assert!((b300_ffma2_port_wall_cy(&p("FFMA2 R16, R20, R20, R28", true)) - 2.0).abs() < 1e-9);
+
+    // 3. imad_wide_same_parity_cy: EO=4.0, EE=5.0, dup=4.0, ovl_lo/ovl_hi=5.0 (0 src2 dedup!),
+    //    .reuse+Y=1=4.0, alt_EE_OO=4.0.
+    let imad_eo = p("IMAD.WIDE.U32 R8, R16, R17, R24", true);
+    let imad_ee = p("IMAD.WIDE.U32 R8, R16, R20, R24", true);
+    let imad_oo = p("IMAD.WIDE.U32 R8, R17, R21, R24", true);
+    let imad_dup = p("IMAD.WIDE.U32 R8, R16, R16, R24", true);
+    let imad_ovl_lo = p("IMAD.WIDE.U32 R8, R24, R20, R24", true);
+    let imad_ovl_hi = p("IMAD.WIDE.U32 R8, R25, R21, R24", true);
+    let imad_reuse = p("IMAD.WIDE.U32 R8, R16.reuse, R20, R24", true);
+    let imad_reuse_y0 = p("IMAD.WIDE.U32 R8, R16.reuse, R20, R24", false);
+    assert!((imad_wide_same_parity_cy(None, &imad_eo) - 4.0).abs() < 1e-9);
+    assert!((imad_wide_same_parity_cy(None, &imad_ee) - 5.0).abs() < 1e-9);
+    assert!((imad_wide_same_parity_cy(None, &imad_dup) - 4.0).abs() < 1e-9);
+    assert!((imad_wide_same_parity_cy(None, &imad_ovl_lo) - 5.0).abs() < 1e-9);
+    assert!((imad_wide_same_parity_cy(None, &imad_ovl_hi) - 5.0).abs() < 1e-9);
+    assert!((imad_wide_same_parity_cy(None, &imad_reuse) - 4.0).abs() < 1e-9);
+    assert!((imad_wide_same_parity_cy(None, &imad_reuse_y0) - 5.0).abs() < 1e-9);
+    assert!((imad_wide_same_parity_cy(Some(&imad_oo), &imad_ee) - 4.0).abs() < 1e-9);
+    assert!((imad_wide_same_parity_cy(Some(&imad_ee), &imad_ee) - 5.0).abs() < 1e-9);
+}
+
+#[test]
+fn cr20_opt_in_energy_hints_and_zero_default_regression() {
+    // 1. Verify cost_sm103a.json & cost_sm120.json carry certified energy_pj_iso_dyn & energy_pj_total_tdp.
+    let raw103: Value = serde_json::from_str(&std::fs::read_to_string(COST103_PATH).unwrap()).unwrap();
+    let raw120: Value = serde_json::from_str(&std::fs::read_to_string(COST120_PATH).unwrap()).unwrap();
+    let b300_udp = raw103["energy_pj_iso_dyn"]["UDP_UIADD3_warp"].as_f64().unwrap();
+    let b300_iadd = raw103["energy_pj_iso_dyn"]["IADD3_warp"].as_f64().unwrap();
+    assert!(b300_udp * 12.0 < b300_iadd, "B300 UDP must be >12x lower warp dyn energy than IADD3");
+    let stg_xdie = raw103["energy_pj_iso_dyn"]["L2_STG_XDIE_NVHBI_byte"].as_f64().unwrap();
+    let stg_loc = raw103["energy_pj_iso_dyn"]["L2_STG_LOCAL_byte"].as_f64().unwrap();
+    assert!(stg_xdie > 2.5 * stg_loc, "B300 cross-die STG NV-HBI must be >2.5x local");
+    let ldg_xdie = raw103["energy_pj_iso_dyn"]["L2_LDG_XDIE_PEER_SHADOW_byte"].as_f64().unwrap();
+    let ldg_loc = raw103["energy_pj_iso_dyn"]["L2_LDG_LOCAL_byte"].as_f64().unwrap();
+    assert!((ldg_xdie - ldg_loc).abs() < 1.0, "clean LDG peer-L2 shadow cache ~= local");
+    let sm120_ffma = raw120["energy_pj_iso_dyn"]["FFMA_op_12sm"].as_f64().unwrap();
+    let b300_ffma = raw103["energy_pj_iso_dyn"]["FFMA_op"].as_f64().unwrap();
+    assert!(
+        ((sm120_ffma - b300_ffma) / b300_ffma).abs() < 0.015,
+        "uncapped iso-clock SM120 12-SM FFMA (11.68) must be within 1.5% of B300 FFMA (11.78)"
+    );
+
+    // 2. SchedConfig::from_json_value parses energy_hints: true and rejects unknown keys.
+    let cfg_on = SchedConfig::from_json_value(&json!({"energy_hints": true}))
+        .expect("SchedConfig must accept energy_hints: true");
+    assert_eq!(cfg_on.env_value("CUBIT_ENERGY_HINTS").as_deref(), Some("1"));
+    assert!(
+        SchedConfig::from_json_value(&json!({"energy_hints": true, "bogus_energy_key": 1})).is_err(),
+        "SchedConfig must reject unknown keys"
+    );
+
+    // 3. Default (energy_hints: None) emits ZERO energy_advisories; CUBIT_ENERGY_HINTS=1 emits
+    //    UDP / shadow / CREDUX / HFMA2.BF16 / STS.64 vs STS.128 / MUFU.TANH advisories.
+    let dt103 = DepLatTable::from_spec("sm103a", 103).unwrap();
+    let dt120 = DepLatTable::from_spec("sm120", 120).unwrap();
+    let b300_src = "\
+.entry energy_b300
+    .reg R0-R31
+    .param u64 out
+    [B------:R-:W-:Y:S01] UTCHMMA.16x256x16.F32.BF16 tmem[UR4], gdesc[UR6], gdesc[UR8], idesc[UR10], UP0 ;
+    [B------:R-:W-:Y:S01] IMAD R4, R6, R8, R10 ;
+    [B------:R-:W-:Y:S01] FFMA R12, R14, R16, R18 ;
+    [B------:R-:W-:Y:S01] SHFL.BFLY PT, R20, R12, 0x1, 0x1f ;
+    [B------:R-:W-:Y:S01] FMNMX R20, R20, R12, PT ;
+    [B------:R-:W-:Y:S01] F2FP.BF16.E8.UNPACK_B R22, R24, R26 ;
+    [B------:R-:W-:Y:S01] FFMA R22, R22, R14, R16 ;
+    [B------:R-:W-:Y:S01] MUFU.EX2 R24, R22 ;
+    [B------:R-:W-:Y:S01] MUFU.RCP R24, R24 ;
+    [B------:R-:W-:Y:S01] STS.128 [R4+0x0], R8 ;
+    [B------:R-:W-:Y:S01] STS.128 [R4+0x10], R8 ;
+    [B------:R-:W-:Y:S01] STS.128 [R4+0x20], R8 ;
+    [B------:R-:W-:Y:S01] STS.128 [R4+0x30], R8 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let ins_b300 = parse_sass_file_str_strict(b300_src).unwrap().kernels[0].instructions.clone();
+    let cfg_off = SchedConfig::default();
+    let rep_off = sched_config::with_config(&cfg_off, || {
+        legality::report("energy_b300", &ins_b300, None, &dt103)
+    });
+    assert!(
+        rep_off.get("energy_advisories").is_none(),
+        "default path (energy_hints OFF) must emit ZERO energy_advisories: {rep_off}"
+    );
+    let rep_on = sched_config::with_config(&cfg_on, || {
+        legality::report("energy_b300", &ins_b300, None, &dt103)
+    });
+    let advs = rep_on["energy_advisories"]
+        .as_array()
+        .unwrap_or_else(|| panic!("CUBIT_ENERGY_HINTS=1 must surface energy_advisories: {rep_on}"));
+    let kinds: BTreeSet<&str> = advs.iter().filter_map(|a| a["kind"].as_str()).collect();
+    for want in [
+        "udp_address_offload",
+        "shadow_power_theft",
+        "credux_warp_reduction",
+        "hfma2_bf16_fusion",
+        "sts_width_energy_choice",
+        "mufu_tanh_silu",
+    ] {
+        assert!(kinds.contains(want), "missing B300 energy advisory `{want}` in {kinds:?}");
+    }
+
+    // SM120 shadow MUFU.TANH under HMMA + STS.64 burst -> STS.128 recommendation
+    let sm120_src = "\
+.entry energy_sm120
+    .reg R0-R31
+    .param u64 out
+    [B------:R-:W-:Y:S01] HMMA.16816.F32.BF16 R16, R4, R8, R16 ;
+    [B------:R-:W-:Y:S01] MUFU.TANH R12, R14 ;
+    [B------:R-:W-:Y:S01] STS.64 [R4+0x0], R8 ;
+    [B------:R-:W-:Y:S01] STS.64 [R4+0x8], R8 ;
+    [B------:R-:W-:Y:S01] STS.64 [R4+0x10], R8 ;
+    [B------:R-:W-:Y:S01] STS.64 [R4+0x18], R8 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let ins_120 = parse_sass_file_str_strict(sm120_src).unwrap().kernels[0].instructions.clone();
+    let rep_120_on = sched_config::with_config(&cfg_on, || {
+        legality::report("energy_sm120", &ins_120, None, &dt120)
+    });
+    let kinds120: BTreeSet<&str> = rep_120_on["energy_advisories"]
+        .as_array()
+        .expect("sm120 energy_advisories")
+        .iter()
+        .filter_map(|a| a["kind"].as_str())
+        .collect();
+    assert!(kinds120.contains("shadow_power_theft"), "SM120 HMMA + MUFU.TANH shadow theft: {kinds120:?}");
+    assert!(kinds120.contains("sts_width_energy_choice"), "SM120 STS.64 -> STS.128 choice: {kinds120:?}");
+
+    // 4. Tier2CostHints::energy_hint_pj ordering (UDP << CREDUX < REDUX < MUFU.TANH < IADD3 < FFMA2).
+    let h103 = Tier2CostHints::sm103a();
+    let h120 = Tier2CostHints::sm120();
+    let e_udp = h103.energy_hint_pj(&parse_sass("UIADD3 UR8, UPT, UPT, UR4, UR6, UR7", 0).unwrap()).unwrap();
+    let e_credux = h103.energy_hint_pj(&parse_sass("CREDUX.MAX.F32 UR4, R8", 0).unwrap()).unwrap();
+    let e_redux = h103.energy_hint_pj(&parse_sass("REDUX.SUM.S32 UR4, R8", 0).unwrap()).unwrap();
+    let e_tanh = h103.energy_hint_pj(&parse_sass("MUFU.TANH R4, R8", 0).unwrap()).unwrap();
+    let e_iadd = h103.energy_hint_pj(&parse_sass("IADD3 R4, R6, R8, RZ", 0).unwrap()).unwrap();
+    let e_ffma2 = h103.energy_hint_pj(&parse_sass("FFMA2 R16, R20, R24, R28", 0).unwrap()).unwrap();
+    assert!(e_udp < e_credux && e_credux < e_redux && e_redux < e_tanh && e_tanh < e_iadd && e_iadd < e_ffma2,
+        "unexpected B300 per-warp pJ ordering: udp={e_udp}, credux={e_credux}, redux={e_redux}, tanh={e_tanh}, iadd={e_iadd}, ffma2={e_ffma2}");
+    let e120_udp = h120.energy_hint_pj(&parse_sass("UIADD3 UR8, UPT, UPT, UR4, UR6, UR7", 0).unwrap()).unwrap();
+    let e120_ffma = h120.energy_hint_pj(&parse_sass("FFMA R4, R6, R8, R10", 0).unwrap()).unwrap();
+    assert!(e120_udp < e120_ffma, "SM120 UDP ({e120_udp}) must be cheaper than vector FFMA ({e120_ffma})");
 }

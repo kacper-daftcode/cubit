@@ -233,6 +233,9 @@ pub struct SchedConfig {
     /// `CUBIT_VERIFY_FLOW`: enable flow-graph scoreboard verification view.
     #[serde(default)]
     pub verify_flow: Option<bool>,
+    /// `CUBIT_ENERGY_HINTS`: opt-in RD7 `#027` iso-clock energy tie-breaking and legality advisories.
+    #[serde(default)]
+    pub energy_hints: Option<bool>,
 }
 
 fn env_bool_eq1(name: &str) -> Option<bool> {
@@ -316,6 +319,7 @@ impl SchedConfig {
             keep_barriers: env_bool_eq1("CUBIT_KEEP_BARRIERS"),
             cell_rows: std::env::var("CUBIT_CELL_ROWS").ok(),
             verify_flow: env_bool_eq1("CUBIT_VERIFY_FLOW"),
+            energy_hints: env_bool_eq1("CUBIT_ENERGY_HINTS"),
         }
     }
 
@@ -384,6 +388,7 @@ impl SchedConfig {
             "CUBIT_KEEP_BARRIERS" => bool_to_01(self.keep_barriers),
             "CUBIT_CELL_ROWS" => self.cell_rows.clone(),
             "CUBIT_VERIFY_FLOW" => bool_to_01(self.verify_flow),
+            "CUBIT_ENERGY_HINTS" => bool_to_01(self.energy_hints),
             _ => None,
         }
     }
@@ -434,6 +439,12 @@ pub fn is_active() -> bool {
 /// Return a clone of the currently active thread-local [`SchedConfig`], if any.
 pub fn current_config() -> Option<SchedConfig> {
     ACTIVE_CONFIG.with(|slot| slot.borrow().clone())
+}
+
+/// True when opt-in RD7 `#027` energy hints (`CUBIT_ENERGY_HINTS=1` / `SchedConfig.energy_hints`)
+/// are enabled for the active thread or process environment.
+pub fn energy_hints_enabled() -> bool {
+    env_var("CUBIT_ENERGY_HINTS").as_deref() == Some("1")
 }
 
 #[cfg(test)]
@@ -657,6 +668,27 @@ mod tests {
         assert_eq!(ckb.keep_barriers, Some(true));
         with_config(&ckb, || {
             assert_eq!(env_var("CUBIT_KEEP_BARRIERS").as_deref(), Some("1"));
+        });
+    }
+
+    #[test]
+    fn cr20_energy_hints_json_and_thread_local_scoping() {
+        let von = json!({"energy_hints": true});
+        let con = SchedConfig::from_json_value(&von).unwrap();
+        assert_eq!(con.energy_hints, Some(true));
+        with_config(&con, || {
+            assert!(energy_hints_enabled());
+        });
+
+        let voff = json!({"energy_hints": false});
+        let coff = SchedConfig::from_json_value(&voff).unwrap();
+        with_config(&coff, || {
+            assert!(!energy_hints_enabled());
+        });
+
+        let cdef = SchedConfig::default();
+        with_config(&cdef, || {
+            assert!(!energy_hints_enabled());
         });
     }
 }

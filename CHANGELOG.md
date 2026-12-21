@@ -4,6 +4,12 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-21 (Scalar RF / wide-op cost helpers & strictly opt-in `CUBIT_ENERGY_HINTS=1` via `SchedConfig`, A123)
+
+- **Add pure scalar RF / wide-op cost helpers and strictly opt-in `CUBIT_ENERGY_HINTS=1` (`SchedConfig.energy_hints`) energy-aware Tier-2 tie-breaking & advisories** (`src/sched_config.rs`, `src/sched.rs`, `src/legality.rs`, `tests/cr20_rd7_silicon_laws.rs`, `docs/TESTS.md`, `docs/KNOWN_ISSUES.md` A123):
+  1. Pure RD7 `#024` cost helpers in `src/sched.rs`: `scalar_rf_bank_conflict_cy`, `b300_ffma2_port_wall_cy`, and `imad_wide_same_parity_cy` (leaving default-path `CostModel::credit_of` for non-UDP ops untouched).
+  2. Opt-in `CUBIT_ENERGY_HINTS=1` / `SchedConfig.energy_hints: Option<bool>` (`0` raw `std::env::var`, strict unknown-key rejection): parses `energy_pj_iso_dyn` & `energy_pj_total_tdp` in `Tier2CostHints`, uses `energy_hint_pj()` strictly as a final tie-breaker in `schedule_tier2_block()` when enabled, and emits `line["energy_advisories"]` (`udp_address_offload`, `shadow_power_theft`, `credux_warp_reduction`, `hfma2_bf16_fusion`, `sts_width_energy_choice`, `mufu_tanh_silu`) ONLY when `CUBIT_ENERGY_HINTS=1`.
+
 ## Unreleased — 2026-12-21 (Four RD7 `#024–#025` P0/P1 soundness linters in `src/legality.rs` & `store_paths.rs` doc reconciliation, A122)
 
 - **Add four read-only P0/P1 soundness linters to `src/legality.rs` (omitted when empty under `cubit-legality-1`) and reconcile `ReuseFlagFinding` documentation in `src/store_paths.rs`** (`src/legality.rs`, `src/store_paths.rs`, `tests/cr20_rd7_silicon_laws.rs`, `docs/KNOWN_ISSUES.md` A122):

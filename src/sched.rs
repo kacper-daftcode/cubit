@@ -2386,12 +2386,15 @@ pub struct Tier2CostHints {
     pub pipe_overlap: HashMap<(String, String), f64>,
     pub anti_pairing: Vec<AntiPairRule>,
     pub urf_128b_quad_read_port: Option<UrfQuadPortModel>,
+    pub energy_pj_iso_dyn: BTreeMap<String, f64>,
+    pub energy_pj_total_tdp: BTreeMap<String, f64>,
     credits: BTreeMap<String, f64>,
 }
 
 impl Tier2CostHints {
-    /// Parse `var_latency_hide_cy`, `pipes`, `pipe_overlap`, `anti_pairing`, `credits`, and
-    /// `urf_128b_quad_read_port` sections from a cost-model JSON string.
+    /// Parse `var_latency_hide_cy`, `pipes`, `pipe_overlap`, `anti_pairing`, `credits`,
+    /// `urf_128b_quad_read_port`, `energy_pj_iso_dyn`, and `energy_pj_total_tdp` sections
+    /// from a cost-model JSON string.
     pub fn from_str_json(text: &str) -> Self {
         let mut out = Self::default();
         let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -2440,6 +2443,20 @@ impl Tier2CostHints {
         if let Some(up) = v.get("urf_128b_quad_read_port") {
             if let Ok(m) = serde_json::from_value::<UrfQuadPortModel>(up.clone()) {
                 out.urf_128b_quad_read_port = Some(m);
+            }
+        }
+        if let Some(obj) = v.get("energy_pj_iso_dyn").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(f) = val.as_f64() {
+                    out.energy_pj_iso_dyn.insert(k.clone(), f);
+                }
+            }
+        }
+        if let Some(obj) = v.get("energy_pj_total_tdp").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(f) = val.as_f64() {
+                    out.energy_pj_total_tdp.insert(k.clone(), f);
+                }
             }
         }
         out
@@ -2538,6 +2555,274 @@ impl Tier2CostHints {
             .copied()
             .unwrap_or(1.0);
         base.max(urf_distinct_128b_source_quads(ins) as f64)
+    }
+
+    /// Calibrated per-warp energy hint in picojoules (RD7 `#027`) used strictly as an
+    /// opt-in final tie-breaker under `CUBIT_ENERGY_HINTS=1` (`SchedConfig.energy_hints`).
+    /// Prefers uncapped iso-clock `energy_pj_iso_dyn` keys and falls back to exact
+    /// `energy_pj_total_tdp` when a pipe only has TDP-capped measurements.
+    pub fn energy_hint_pj(&self, ins: &Instruction) -> Option<f64> {
+        let dyn_m = &self.energy_pj_iso_dyn;
+        let tdp_m = &self.energy_pj_total_tdp;
+        let warp = |k: &str| dyn_m.get(k).copied().or_else(|| tdp_m.get(k).copied());
+        let op32 = |k: &str| {
+            dyn_m
+                .get(k)
+                .copied()
+                .or_else(|| tdp_m.get(k).copied())
+                .map(|v| v * 32.0)
+        };
+        let op = ins.opcode.as_str();
+        match op {
+            "UMOV" => warp("UDP_UMOV_warp").or_else(|| warp("UDP_UIADD3_warp")),
+            _ if is_udp_alu_or_mov(op) => warp("UDP_UIADD3_warp"),
+            "CREDUX" => warp("CREDUX_MAX_F32_warp"),
+            "REDUX" => warp("REDUX_SUM_S32_warp"),
+            "MUFU" => {
+                if ins.modifiers.iter().any(|m| m == ".TANH") {
+                    op32("MUFU_TANH_op")
+                } else if ins.modifiers.iter().any(|m| m == ".RCP") {
+                    op32("MUFU_RCP_op")
+                } else {
+                    op32("MUFU_EX2_op")
+                }
+            }
+            "FHADD" => op32("FHADD_BF16_op"),
+            "HFMA2" | "HADD2" | "HMUL2" => {
+                if ins.modifiers.iter().any(|m| m.contains("BF16")) {
+                    op32("HFMA2_BF16_op")
+                } else {
+                    op32("HFMA2_FP16_op").or_else(|| op32("HFMA2_BF16_op"))
+                }
+            }
+            "FFMA2" | "FADD2" | "FMUL2" => op32("FFMA2_op"),
+            "FFMA" | "FADD" | "FMUL" => op32("FFMA_op").or_else(|| op32("FFMA_op_12sm")),
+            "QFMA4" | "QADD4" | "QMUL4" => op32("QFMA4_op"),
+            "DFMA" | "DADD" | "DMUL" => op32("DFMA_op"),
+            "IMAD" => {
+                if ins.modifiers.iter().any(|m| m == ".WIDE") {
+                    op32("IMAD_WIDE_op").or_else(|| op32("IMAD_op"))
+                } else {
+                    op32("IMAD_op")
+                }
+            }
+            "IADD3" | "IADD" | "LEA" => warp("IADD3_warp").or_else(|| op32("IADD3_op")),
+            "LOP3" => op32("LOP3_op"),
+            "SHF" => op32("SHF_op"),
+            "SHFL" => op32("SHFL_BFLY_op"),
+            "LDS" => dyn_m
+                .get("LDS128_0WAY_byte")
+                .or_else(|| tdp_m.get("LDS128_0WAY_byte"))
+                .map(|v| v * 512.0),
+            "STS" => {
+                if ins.modifiers.iter().any(|m| m == ".64") {
+                    dyn_m
+                        .get("STS64_byte")
+                        .or_else(|| tdp_m.get("STS64_byte"))
+                        .map(|v| v * 256.0)
+                } else {
+                    dyn_m
+                        .get("STS128_byte")
+                        .or_else(|| tdp_m.get("STS128_byte"))
+                        .map(|v| v * 512.0)
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Extract non-`RZ` source GPRs `(slot, reg, reuse)` of an ALU instruction for Blackwell's
+/// 2-bank (`R % 2`) scalar RF bank-conflict model (RD7 `#024`).
+fn scalar_rf_source_gprs(ins: &Instruction) -> Vec<(usize, u8, bool)> {
+    use crate::ir::Operand;
+    let is_store_or_cmp = matches!(
+        ins.opcode.as_str(),
+        "STS" | "STG" | "STL" | "ST" | "STSM" | "STTM" | "RED" | "REDG"
+            | "ISETP" | "FSETP" | "DSETP" | "HSETP2"
+    );
+    let mut idx = 0usize;
+    while matches!(
+        ins.operands.get(idx),
+        Some(Operand::Pred { .. } | Operand::UPred { .. })
+    ) {
+        idx += 1;
+    }
+    if !is_store_or_cmp
+        && matches!(
+            ins.operands.get(idx),
+            Some(Operand::Reg { .. } | Operand::UReg { .. })
+        )
+    {
+        idx += 1;
+    }
+    while matches!(
+        ins.operands.get(idx),
+        Some(Operand::Pred { .. } | Operand::UPred { .. })
+    ) {
+        idx += 1;
+    }
+    let mut out = Vec::new();
+    let mut slot = 0usize;
+    for op in ins.operands.iter().skip(idx) {
+        if matches!(op, Operand::Pred { .. } | Operand::UPred { .. }) {
+            continue;
+        }
+        if let Operand::Reg { num, reuse, .. } = *op {
+            if num < 255 {
+                out.push((slot, num, reuse));
+            }
+        }
+        slot += 1;
+    }
+    out
+}
+
+/// Pure scalar RF bank-conflict cycle estimator (RD7 `#024`): models Blackwell's 2-bank
+/// (`R % 2`), 1-read-port/bank scalar RF with `.reuse` RFC bypass from `prev` and 1-instruction
+/// opposite-bank overlap lookahead (`max(1.50, (6k-4)/(2k))` for 3-src `FFMA EEE/OOO`,
+/// `(4k-2)/(2k)` for 2-src `FADD EE/OO`).
+pub fn scalar_rf_bank_conflict_cy(prev: Option<&Instruction>, ins: &Instruction) -> f64 {
+    let cur_srcs = scalar_rf_source_gprs(ins);
+    // Any (slot, reg) latched by `prev` with `.reuse` and `yield_flag == true` hits the RFC
+    // when `ins.ctrl.yield_flag == true` and does not consume an RF bank read port.
+    let prev_cached: Vec<(usize, u8)> = prev
+        .filter(|p| p.ctrl.yield_flag && ins.ctrl.yield_flag)
+        .map(|p| {
+            scalar_rf_source_gprs(p)
+                .into_iter()
+                .filter_map(|(s, r, ru)| ru.then_some((s, r)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut evens = BTreeSet::<u8>::new();
+    let mut odds = BTreeSet::<u8>::new();
+    for (slot, r, _ru) in cur_srcs {
+        if prev_cached.contains(&(slot, r)) {
+            continue;
+        }
+        if r % 2 == 0 {
+            evens.insert(r);
+        } else {
+            odds.insert(r);
+        }
+    }
+    let n_even = evens.len();
+    let n_odd = odds.len();
+    let cur_max = n_even.max(n_odd);
+    let raw = (cur_max as f64).max(1.0);
+
+    if cur_max >= 2 && n_even != n_odd {
+        if let Some(p) = prev {
+            let mut pe = BTreeSet::<u8>::new();
+            let mut po = BTreeSet::<u8>::new();
+            for (_, r, _) in scalar_rf_source_gprs(p) {
+                if r % 2 == 0 {
+                    pe.insert(r);
+                } else {
+                    po.insert(r);
+                }
+            }
+            let prev_max = pe.len().max(po.len());
+            let opp_banks =
+                (pe.len() > po.len() && n_odd > n_even) || (po.len() > pe.len() && n_even > n_odd);
+            if prev_max >= 2 && opp_banks {
+                let credit = if cur_max == 2 { 1.0 } else { 0.5 };
+                return (raw - credit).max(1.0);
+            }
+        }
+    }
+    raw
+}
+
+/// Pure `sm_103a` `FFMA2`/`FMUL2`/`FADD2` 6-read GPR port-wall cycle estimator (RD7 `#024`):
+/// returns `3.0` (`3.07c` silicon) for 3 distinct non-`RZ` GPR sources with zero effective `.reuse`
+/// (or `hi[45] == 0`), and `2.0` (`2.07c` silicon) when any `1` `.reuse` (`yield_flag == true`),
+/// uniform/immediate source, or duplicate GPR source is present (zero mod-4 pair banking).
+pub fn b300_ffma2_port_wall_cy(ins: &Instruction) -> f64 {
+    use crate::ir::Operand;
+    if !matches!(ins.opcode.as_str(), "FFMA2" | "FMUL2" | "FADD2") {
+        return 1.0;
+    }
+    let mut gprs = Vec::with_capacity(3);
+    let mut has_reuse = false;
+    for op in ins.operands.iter().skip(1) {
+        match op {
+            Operand::UReg { .. }
+            | Operand::FloatImm(_)
+            | Operand::Imm32(_)
+            | Operand::Imm64(_)
+            | Operand::ConstMem { .. } => return 2.0,
+            Operand::Reg { num, reuse, .. } if *num < 255 => {
+                gprs.push(*num);
+                if *reuse {
+                    has_reuse = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if gprs.len() < 3 {
+        return 2.0;
+    }
+    let distinct: BTreeSet<u8> = gprs.iter().copied().collect();
+    if distinct.len() < 3 || (has_reuse && ins.ctrl.yield_flag) {
+        2.0
+    } else {
+        3.0
+    }
+}
+
+fn imad_wide_same_parity_bank(ins: &Instruction) -> Option<u8> {
+    use crate::ir::Operand;
+    if ins.opcode != "IMAD" || !ins.modifiers.iter().any(|m| m == ".WIDE") {
+        return None;
+    }
+    let srcs: Vec<&Operand> = ins
+        .operands
+        .iter()
+        .skip(1)
+        .filter(|o| !matches!(o, Operand::Pred { .. } | Operand::UPred { .. }))
+        .collect();
+    if srcs.len() < 3 {
+        return None;
+    }
+    if let (
+        Operand::Reg { num: a, reuse: ru0, .. },
+        Operand::Reg { num: b, reuse: ru1, .. },
+        Operand::Reg { num: c, reuse: ru2, .. },
+    ) = (srcs[0], srcs[1], srcs[2])
+    {
+        let effective_reuse = ins.ctrl.yield_flag && (*ru0 || *ru1 || *ru2);
+        // Hardware deduplicates src0 == src1, but performs ZERO dedup against 64-bit GPR src2!
+        if *a < 255 && *b < 255 && *c < 255 && *a != *b && (*a % 2) == (*b % 2) && !effective_reuse
+        {
+            return Some(*a % 2);
+        }
+    }
+    None
+}
+
+/// Pure `IMAD.WIDE.U32` same-parity `4 -> 5c` bank-wall cycle estimator for both `sm_120` and
+/// `sm_103a` (RD7 `#024`): returns `5.0` for distinct same-parity `(src0, src1)` + 64-bit GPR
+/// `src2` with zero effective `.reuse` (ZERO hardware deduplication against `src2`, e.g.
+/// `ovl_lo(24,20,24) = 5.0` and `ovl_hi(25,21,24) = 5.0`), unless `prev` is an opposite-parity
+/// same-bank `IMAD.WIDE` (`alt_EE_OO` at `k = 1` restores `4.0`). Returns `4.0` otherwise.
+pub fn imad_wide_same_parity_cy(prev: Option<&Instruction>, ins: &Instruction) -> f64 {
+    if ins.opcode != "IMAD" || !ins.modifiers.iter().any(|m| m == ".WIDE") {
+        return 1.0;
+    }
+    if let Some(bank) = imad_wide_same_parity_bank(ins) {
+        if prev
+            .and_then(imad_wide_same_parity_bank)
+            .is_some_and(|pb| pb != bank)
+        {
+            return 4.0;
+        }
+        5.0
+    } else {
+        4.0
     }
 }
 
@@ -3908,6 +4193,7 @@ fn schedule_tier2_block(
     let mut last_mma_step: Option<usize> = None;
     let is_sm103a = dep_table.arch == "sm_103a";
     let has_anti = !hints.anti_pairing.is_empty();
+    let use_energy_hints = crate::sched_config::energy_hints_enabled();
 
     for step in 0..m {
         let base_t = if step == 0 { 0 } else { cur_t + 1 };
@@ -4037,6 +4323,15 @@ fn schedule_tier2_block(
                         ovb.partial_cmp(&ova).unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .then_with(|| da.cmp(&db))
+                    .then_with(|| {
+                        if use_energy_hints {
+                            let ea = hints.energy_hint_pj(&block[a]).unwrap_or(f64::INFINITY);
+                            let eb = hints.energy_hint_pj(&block[b]).unwrap_or(f64::INFINITY);
+                            ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
                     .then_with(|| a.cmp(&b))
             });
             safe_pool[0].0
