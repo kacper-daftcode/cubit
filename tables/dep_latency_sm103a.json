@@ -1297,11 +1297,46 @@
   },
   "result_high": {
     "producers": [
-      "IMAD.WIDE"
+      "IMAD.WIDE",
+      "FMUL2",
+      "FFMA2",
+      "FADD2"
     ],
     "floor": 5,
-    "basis": "K4-L L2-1/L2-2/L2-3, K4-L2 M9 & B300 silicon (2026-12-04): IMAD.WIDE low word readable at 3 (R2UR/LEA/LOP3), upper result word requires 5 real stall cycles (L2-3 IMAD.WIDE high -> IADD3: 5/3/0, S04 dirty 652 416/655 360; signed IMAD.WIDE high -> LDG.E [R.64]: S01+S03=4 faulted, S01+S04=5 clean)",
+    "basis": "K4-L L2-1/L2-2/L2-3, K4-L2 M9 & B300 silicon (2026-12-04..2026-12-22): IMAD.WIDE low word readable at 3 (R2UR/LEA/LOP3), upper result word requires 5 real stall cycles; FP32x2 packed pair producers (FMUL2/FFMA2/FADD2 -> Rd:Rd+1) require >= 5c on Rd+1 to any non-paired consumer (live EP2 MegaMoE SiTU bisection: [2158] FMUL2 R8:R9 -> [2160] MOV R16, R9 corrupted output max_abs_diff=7.5..57.6 at 4c, 0.0 bit-exact at 5c), while same-pipe .F32x2 pair forwarding (FADD2->FADD2 / FMUL2->FMUL2 r1h/r2h) keeps K4-L4 silicon-measured L=4",
     "cells": [
+      {
+        "producer": "FADD2",
+        "consumer": "FADD2",
+        "role": "r1h",
+        "L": 4,
+        "basis": "K4-L4 K4L4_05 same-pipe .F32x2 pair forwarding floor 4 (4/0/0 @1w, 4/3/0 @8w)",
+        "silicon": "K4-L4 K4L4_05_fadd2_fadd2_r1: FADD2 R20 -> FADD2 R24, R20.F32x2.HI_LO, R18.F32x2.HI_LO 4/0/0 @1w, 4/3/0 @8w (same-pipe pair)"
+      },
+      {
+        "producer": "FADD2",
+        "consumer": "FADD2",
+        "role": "r2h",
+        "L": 4,
+        "basis": "K4-L Phase 2 same-pipe .F32x2 pair forwarding floor 4 (sibling of FADD2 -> FADD2 r1h)",
+        "silicon": "FADD2 -> FADD2 r2: same-pipe .F32x2 pair forwarding L=4"
+      },
+      {
+        "producer": "FMUL2",
+        "consumer": "FMUL2",
+        "role": "r1h",
+        "L": 4,
+        "basis": "same-pipe .F32x2 pair forwarding floor 4 (ptxas 4c in MegaMoE SiTU, sibling of K4L4_05 FADD2->FADD2)",
+        "silicon": "B300 sm_103a live EP2 MegaMoE: FMUL2 -> FMUL2 .F32x2 same-pipe pair forwarding clean at 4c"
+      },
+      {
+        "producer": "FMUL2",
+        "consumer": "FMUL2",
+        "role": "r2h",
+        "L": 4,
+        "basis": "same-pipe .F32x2 pair forwarding floor 4 (ptxas 4c in MegaMoE SiTU, sibling of K4L4_05 FADD2->FADD2)",
+        "silicon": "B300 sm_103a live EP2 MegaMoE: FMUL2 -> FMUL2 .F32x2 same-pipe pair forwarding clean at 4c"
+      },
       {
         "producer": "IMAD.WIDE",
         "consumer": "IADD3",
@@ -1354,6 +1389,17 @@
       "except": [],
       "basis": "sm_103a fixed-latency PC read (ptxas S07:-, 0 write barriers)",
       "silicon": "B300 sm_103a: LEPC scheduled at fixed S07:- without scoreboard write barrier"
+    },
+    {
+      "producer": "UIMAD",
+      "with": [
+        ".WIDE"
+      ],
+      "without": [],
+      "L": 7,
+      "except": [],
+      "basis": "B300 sm_103a silicon cliff: UIMAD.WIDE (URd:URd+1) -> ANY RAW consumer requires >= 7c (live EP2 MegaMoE bisection [696] UIMAD.WIDE.U32 UR38, UR39, UR7, URZ -> [698] UIMAD UR6, UR39 faulted CUDA 715 at 5c, clean at >= 7c; CUTLASS UIMAD.WIDE -> UMOV 5 FAIL / 6 PASS, ptxas=7)",
+      "silicon": "B300 sm_103a live silicon: UIMAD.WIDE.U32 URd:URd+1 -> UIMAD/UMOV/any RAW consumer requires >= 7c (CUDA 715 / tcgen05 trap below 6c; ptxas=7)"
     }
   ],
   "variable_latency": [
@@ -2053,6 +2099,13 @@
       "silicon": "FADD2 -> FADD2 r2: ctrl ST=0/23684 FR=23684/23684 oth=0, max_fail=3, min_pass=4 across 1w/2w/8w x 2 flips, d0 Y0/Y1 & d1 Y1; L=4"
     },
     {
+      "producer": "FADD2",
+      "consumer": "MOV",
+      "role": "r1",
+      "L": 5,
+      "basis": "conservative soundness floor (B300 sm_103a FP32x2 -> INT32-pipe MOV cross-pipe floor 5, sibling of silicon-proven FMUL2 -> MOV r1 = 5)"
+    },
+    {
       "producer": "FFMA",
       "consumer": "FFMA",
       "role": "r1",
@@ -2187,6 +2240,13 @@
       "L": 4,
       "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
       "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+    },
+    {
+      "producer": "FFMA2",
+      "consumer": "MOV",
+      "role": "r1",
+      "L": 5,
+      "basis": "conservative soundness floor (B300 sm_103a FP32x2 -> INT32-pipe MOV cross-pipe floor 5, sibling of silicon-proven FMUL2 -> MOV r1 = 5)"
     },
     {
       "producer": "FFMA2",
@@ -2480,105 +2540,105 @@
       "producer": "FMUL2",
       "consumer": "FFMA",
       "role": "r1",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> non-FP32x2; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "FFMA",
       "role": "r2",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> non-FP32x2; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "FFMA",
       "role": "r3",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> non-FP32x2; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "FMUL",
       "role": "r1",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> non-FP32x2; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "FMUL",
       "role": "r2",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> non-FP32x2; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "FMUL2",
       "role": "r1",
       "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; same-pipe FP32x2 -> FP32x2)",
+      "silicon": "K4-L L1-6 & MegaMoE SiTU: same-pipe FMUL2 -> FMUL2 4/0/0 @1w, 4/3/0 @8w"
     },
     {
       "producer": "FMUL2",
       "consumer": "FMUL2",
       "role": "r2",
       "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; same-pipe FP32x2 -> FP32x2)",
+      "silicon": "K4-L L1-6 & MegaMoE SiTU: same-pipe FMUL2 -> FMUL2 4/0/0 @1w, 4/3/0 @8w"
     },
     {
       "producer": "FMUL2",
       "consumer": "HFMA2",
       "role": "r1",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> non-FP32x2; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "HFMA2",
       "role": "r2",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> non-FP32x2; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "HFMA2",
       "role": "r3",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> non-FP32x2; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "IADD3",
       "role": "r1",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> INT32 pipe; live EP2 MegaMoE bisection proved FMUL2 -> INT32 pipe requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> INT32 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "IADD3",
       "role": "r2",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> INT32 pipe; live EP2 MegaMoE bisection proved FMUL2 -> INT32 pipe requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> INT32 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "IADD3",
       "role": "r3",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> INT32 pipe; live EP2 MegaMoE bisection proved FMUL2 -> INT32 pipe requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> INT32 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
@@ -2592,33 +2652,33 @@
       "producer": "FMUL2",
       "consumer": "MOV",
       "role": "r1",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a live EP2 MegaMoE bisection: FMUL2 (Rd:Rd+1) -> INT32-pipe MOV requires >= 5c on BOTH Rd and Rd+1 ([2014] FMUL2 R106:R107 -> [2016] MOV R9, R106 corrupted SiTU output max_abs_diff=31.3..57.6 at 4c, 0.0 bit-exact at 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE bisection: [2014] FMUL2 R106:R107 -> [2016] MOV R9, R106 & [2158] FMUL2 R8:R9 -> [2160] MOV R16, R9 failed at 4c (max_abs_diff=7.5..57.6), 0.0 bit-exact at 5c"
     },
     {
       "producer": "FMUL2",
       "consumer": "R2UR",
       "role": "r1",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> R2UR; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "SEL",
       "role": "r1",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> INT32/SEL; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FMUL2",
       "consumer": "SEL",
       "role": "r2",
-      "L": 4,
-      "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-6 & v3 floor_fma_d0)",
-      "silicon": "K4-L L1-6: FMUL -> FMUL 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 654944/655360); v3 FMA-class 4/3/0"
+      "L": 5,
+      "basis": "B300 sm_103a FP32x2 cross-pipe floor 5 (FP2 -> INT32/SEL; live EP2 MegaMoE bisection proved FMUL2 -> non-FP32x2 requires >= 5c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE: FP32x2 -> non-FP32x2 cross-pipe floor locked at L=5"
     },
     {
       "producer": "FSETP",
@@ -4725,6 +4785,21 @@
       "role": "u2",
       "L": 13,
       "basis": "conservative soundness floor (ptxas=13; unmeasured size UR operand of UBLKCP, sibling u1 floor=12)"
+    },
+    {
+      "producer": "R2UR",
+      "consumer": "UBLKPF",
+      "role": "u0",
+      "L": 13,
+      "basis": "B300 sm_103a live EP2 MegaMoE bisection: R2UR / R2UR.OR -> UBLKPF.L2 [URn:URn+1] Stage-0 64-bit address pair requires >= 13c (ptxas=13; [1676] R2UR.OR P1, UR7, R5 -> [1678] UBLKPF.L2 [UR6], UR4 faulted CUDA_ERROR_ILLEGAL_ADDRESS 700 at 6c, clean at 13c)",
+      "silicon": "B300 sm_103a live EP2 MegaMoE bisection: [1676] @P0 R2UR.OR P1, UR7, R5 -> [1678] @!UP0 UBLKPF.L2 [UR6], UR4 faulted CUDA 700 at 6c, clean at 13c (Y=0)"
+    },
+    {
+      "producer": "R2UR",
+      "consumer": "UBLKPF",
+      "role": "u1",
+      "L": 13,
+      "basis": "conservative soundness floor (ptxas=13; size UR operand of UBLKPF, sibling of silicon-proven UBLKPF u0=13)"
     },
     {
       "producer": "R2UR",

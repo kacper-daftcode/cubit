@@ -109,9 +109,12 @@ pub fn with_sync_classes<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 /// `CUBIT_SYNC_CLASSES=1` (from the active thread-local [`crate::sched_config::SchedConfig`]
-/// or process environment).
+/// or process environment). Also implied by `CUBIT_KEEP_BARRIERS=1`, since barrier-preserving
+/// stall re-solving on frozen ptxas SASS requires the full sync-class operand/CFG model and must
+/// never run legacy `apply_convergence_barriers` over frozen `BRA`/`JMP` words.
 pub fn enabled() -> bool {
     crate::sched_config::env_var("CUBIT_SYNC_CLASSES").as_deref() == Some("1")
+        || crate::sched_config::env_var("CUBIT_KEEP_BARRIERS").as_deref() == Some("1")
 }
 
 /// Ordering tokens: pseudo-registers of the barrier allocator (never a real register key —
@@ -459,13 +462,20 @@ pub fn source_regs(insn: &Instruction) -> Vec<(bool, u16)> {
                             "UGETNEXTWORKID" => {
                                 // Both [URn] (addr_ord 0) and [URn+1] (addr_ord 1) are single 32-bit SMEM addrs.
                             }
-                            "UBLKCP" => {
+                            "UBLKCP" | "UBLKRED" => {
                                 // Operand 0 ([UR_dst]): always a 2-UR pair — (smem_dst, mbarrier) for .S.G/.S.S,
                                 // or 64-bit global destination pointer UR_dst:UR_dst+1 for .G.S/.G.G.
                                 // Operand 1 ([UR_src]): 64-bit global source pointer UR_src:UR_src+1 ONLY for .S.G/.G.G
                                 // (single 32-bit smem offset for .G.S/.S.S).
                                 let src_is_global = insn.opcode_full.contains(".S.G") || insn.opcode_full.contains(".G.G");
                                 if (addr_ord == 0 || (addr_ord == 1 && src_is_global)) && *u < 254 {
+                                    push(true, *u as u16 + 1);
+                                }
+                            }
+                            "UBLKPF" => {
+                                // Operand 0 ([UR_gmem]): 64-bit global prefetch address pair URn:URn+1
+                                // (e.g. `UBLKPF.L2 [UR6], UR4` reads UR6:UR7 and UR4).
+                                if addr_ord == 0 && *u < 254 {
                                     push(true, *u as u16 + 1);
                                 }
                             }
@@ -536,6 +546,9 @@ pub fn owns_operands(insn: &Instruction) -> bool {
             "SYNCS"
                 | "ARRIVES"
                 | "UBLKCP"
+                | "UBLKPF"
+                | "UBLKRED"
+                | "UMEMSETS"
                 | "UTMALDG"
                 | "UTMASTG"
                 | "UTMAPF"

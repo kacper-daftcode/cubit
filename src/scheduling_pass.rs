@@ -2848,7 +2848,8 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
         && matches!(insn.operands.first(), Some(Operand::Pred { .. } | Operand::UPred { .. }))
         && matches!(insn.operands.get(1), Some(Operand::Pred { .. } | Operand::UPred { .. }))
         && matches!(insn.operands.get(2), Some(Operand::Reg { .. } | Operand::UReg { .. }));
-    let start = if is_store(op) || is_reduction(op) || op == "BAR" { 0 }
+    let start = if is_store(op) || is_reduction(op) || op == "BAR"
+        || matches!(op, "UBLKPF" | "UBLKRED" | "UMEMSETS") { 0 }
         else if let Some(rd) = atom_rd_index(insn) { rd + 1 }
         else if imnmx_2p_rd { 3 }
         else if shfl_pd_rd || r2ur_pd_urd || elect_pd_urd || ufsetp_2up || ldtm_2dest
@@ -2950,9 +2951,14 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                 }
             }
             Operand::Addr { base_reg: None, ur_reg: Some(u), .. }
-                if (matches!(op, "LDL" | "STL") || crate::sync_class::enabled()) && *u < 255 =>
+                if (matches!(op, "LDL" | "STL" | "UBLKPF" | "UBLKRED" | "UMEMSETS")
+                    || crate::sync_class::enabled())
+                    && *u < 255 =>
             {
                 out.push((true, *u as u16));
+                if matches!(op, "UBLKPF" | "UBLKRED") && *u < 254 {
+                    out.push((true, *u as u16 + 1));
+                }
             }
             Operand::Desc { ur_idx, base_reg, .. } => {
                 if *ur_idx < 255 { out.push((true, *ur_idx as u16)); }

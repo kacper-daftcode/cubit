@@ -890,6 +890,7 @@ fn is_r2ur_stage0_consumer_op(op: &str) -> bool {
             | "UBLKCP"
             | "UBLKPF"
             | "UBLKRED"
+            | "UMEMSETS"
             | "CCTL"
             | "UTMACCTL"
             | "UTMAREDG"
@@ -990,7 +991,11 @@ fn stage0_read_ureg_mask(insn: &Instruction) -> u64 {
                     let wide = is_64_addr
                         || base_reg_suffix
                             .as_deref()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(".64"));
+                            .is_some_and(|s| s.eq_ignore_ascii_case(".64"))
+                        || matches!(
+                            insn.opcode.as_str(),
+                            "UBLKCP" | "UBLKPF" | "UBLKRED" | "CCTL" | "UTMACCTL"
+                        );
                     if wide && u + 1 < 63 {
                         mask |= 1u64 << (u + 1);
                     }

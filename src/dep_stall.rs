@@ -42,6 +42,8 @@ pub(crate) const KEY_UNI: u16 = 300; // uniform registers 300..554 (UR0..UR254)
 pub(crate) const KEY_UPRED: u16 = KEY_UNI + sp::UPRED_KEY; // uniform predicates 556..562 (UP0..UP6)
 pub(crate) const KEY_RES: u16 = 600; // one pseudo-register per resource
 pub(crate) const KEY_BAR: u16 = 700; // the six scoreboards: set by a write / read barrier, used by a wait
+/// Pseudo-key for sm_103a structural drain / control-transfer stall floors (`NOP -> USETMAXREG`, `BRX`).
+pub(crate) const KEY_DRAIN: u16 = 750;
 /// Distances are saturated here: no latency of the table is larger.
 pub(crate) const CAP: u8 = 63;
 const MAX_STALL: u8 = 15;
@@ -127,6 +129,7 @@ fn role_to_string(id: u8) -> String {
 #[derive(Debug, Clone)]
 struct ProducerFormFast {
     producer_id: u16,
+    with: Vec<String>,
     without: Vec<String>,
     l: u8,
     except: Vec<(u16, u8)>,
@@ -174,6 +177,8 @@ struct ResultHighJson {
 #[derive(Debug, Clone, Deserialize)]
 struct ProducerFormJson {
     producer: String,
+    #[serde(default)]
+    with: Vec<String>,
     #[serde(default)]
     without: Vec<String>,
     #[serde(rename = "L")]
@@ -262,6 +267,7 @@ fn is_stage0_uniform_consumer(cc: &str, role: &str) -> bool {
             | "UBLKCP"
             | "UBLKPF"
             | "UBLKRED"
+            | "UMEMSETS"
             | "CCTL"
             | "UTMACCTL"
             | "UTMAREDG"
@@ -298,6 +304,7 @@ fn is_stage0_uniform_consumer_role(cc: &str, role: u8) -> bool {
             | "UBLKCP"
             | "UBLKPF"
             | "UBLKRED"
+            | "UMEMSETS"
             | "CCTL"
             | "UTMACCTL"
             | "UTMAREDG"
@@ -535,6 +542,7 @@ impl DepLatTable {
                 max_prod_form_l = max_prod_form_l.max(f.l);
                 ProducerFormFast {
                     producer_id: intern_class(&mut class_ids, &f.producer),
+                    with: f.with.clone(),
                     without: f.without.clone(),
                     l: f.l,
                     except: f
@@ -1368,11 +1376,11 @@ impl DepLatTable {
                     l = l.max(14);
                 }
             }
-            // sm_103a silicon cliff (5 FAIL / 6 PASS; ptxas=7): `UIMAD.WIDE.U32 -> UMOV`
-            // reading the upper result register `URd+1` requires >= 7 cycles.
+            // sm_103a silicon cliff (live B300 CUTLASS + EP2 MegaMoE bisection): `UIMAD.WIDE`
+            // writes `URd:URd+1` with a 7-cycle RAW latency floor to ANY consumer (UMOV, UIMAD,
+            // UIADD3, etc.; S02/5c fails with CUDA 715 / Xid 13, ptxas=7).
             if self.arch == "sm_103a"
                 && pc == "UIMAD"
-                && dep_class_str(cons) == "UMOV"
                 && prod.modifiers.iter().any(|m| m == ".WIDE")
             {
                 l = l.max(7);
@@ -1428,7 +1436,11 @@ impl DepLatTable {
         let form = self
             .producer_forms
             .iter()
-            .find(|f| f.producer == pc && !f.without.iter().any(|m| prod.modifiers.iter().any(|x| x == m)));
+            .find(|f| {
+                f.producer == pc
+                    && f.with.iter().all(|m| prod.modifiers.iter().any(|x| x == m))
+                    && !f.without.iter().any(|m| prod.modifiers.iter().any(|x| x == m))
+            });
         let mut best: u8 = 0;
         let mut defaulted = false;
         for role in &roles {
@@ -1535,11 +1547,11 @@ impl DepLatTable {
                     l = l.max(14);
                 }
             }
-            // sm_103a silicon cliff (5 FAIL / 6 PASS; ptxas=7): `UIMAD.WIDE.U32 -> UMOV`
-            // reading the upper result register `URd+1` requires >= 7 cycles.
+            // sm_103a silicon cliff (live B300 CUTLASS + EP2 MegaMoE bisection): `UIMAD.WIDE`
+            // writes `URd:URd+1` with a 7-cycle RAW latency floor to ANY consumer (UMOV, UIMAD,
+            // UIADD3, etc.; S02/5c fails with CUDA 715 / Xid 13, ptxas=7).
             if self.arch == "sm_103a"
                 && pc == "UIMAD"
-                && cc == "UMOV"
                 && prod.modifiers.iter().any(|m| m == ".WIDE")
             {
                 l = l.max(7);
@@ -1926,7 +1938,7 @@ fn roles_of_ids_into(
                         && rel <= 6
                         && matches!(
                             cons.opcode.as_str(),
-                            "UTMALDG" | "UTMASTG" | "UTMAPF" | "UBLKCP" | "CCTL" | "UTMACCTL"
+                            "UTMALDG" | "UTMASTG" | "UTMAPF" | "UBLKCP" | "UBLKPF" | "UBLKRED" | "CCTL" | "UTMACCTL"
                         ))
                 {
                     out.push(if pos < 32 { ROLE_U_BASE + pos_u8 } else { ROLE_STAR });
@@ -2140,7 +2152,7 @@ fn roles_of(cons: &Instruction, key: u16) -> Vec<String> {
                         && rel <= 6
                         && matches!(
                             cons.opcode.as_str(),
-                            "UTMALDG" | "UTMASTG" | "UTMAPF" | "UBLKCP" | "CCTL" | "UTMACCTL"
+                            "UTMALDG" | "UTMASTG" | "UTMAPF" | "UBLKCP" | "UBLKPF" | "UBLKRED" | "CCTL" | "UTMACCTL"
                         ))
                 {
                     out.push(format!("u{pos}"));
@@ -2253,6 +2265,7 @@ pub(crate) struct Sem {
     class_id: u16,
     is_mma_class: bool,
     is_warp_mma: bool,
+    is_uimad_wide: bool,
     skip_raw_prod: bool,
     is_settle_word: bool,
     min_gpr_def: u16,
@@ -2326,6 +2339,7 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
             let class_id = t.class_id(class_str);
             let is_mma_class = t.is_mma_class_id(class_id);
             let is_warp_mma = sp::is_warp_mma(ins.opcode.as_str());
+            let is_uimad_wide = ins.opcode == "UIMAD" && ins.modifiers.iter().any(|m| m == ".WIDE");
             let skip_raw_prod = !is_warp_mma && (left_to_its_barrier(ins) || t.is_variable(ins));
             let is_settle_word = (sync_on || t.landing_rows) && !t.only_barriers && crate::sync_class::is_settle_word(ins);
             let min_gpr_def = defs
@@ -2343,6 +2357,7 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
             } else {
                 t.producer_forms_fast.iter().position(|f| {
                     f.producer_id == class_id
+                        && f.with.iter().all(|m| ins.modifiers.iter().any(|x| x == m))
                         && !f.without.iter().any(|m| ins.modifiers.iter().any(|x| x == m))
                 })
             };
@@ -2397,6 +2412,7 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
                 class_id,
                 is_mma_class,
                 is_warp_mma,
+                is_uimad_wide,
                 skip_raw_prod,
                 is_settle_word,
                 min_gpr_def,
@@ -2703,6 +2719,22 @@ pub(crate) fn needs_of_into(
                 out.push(Need { key, def: d, have, need: l, kind: "waw", res: None, defaulted: false });
             }
         }
+        // sm_103a silicon cliff (live B300 EP2 MegaMoE bisection): `UIMAD.WIDE` writes `URd:URd+1`
+        // out of order relative to faster uniform writers (`UMOV`, `UIADD3`, etc.) — overwriting
+        // `URd` or `URd+1` closer than 7 cycles lets `UIMAD.WIDE`'s delayed writeback clobber the
+        // younger writer (`[696] UIMAD.WIDE.U32 UR38, UR39, UR7, URZ` S07->S02 -> `[697] UMOV UR38, UR12`
+        // corrupted UR38 and tripped CUDA_ERROR_ILLEGAL_INSTRUCTION 715 / tcgen05 trap; clean at >= 7c).
+        if t.arch == "sm_103a"
+            && psem.is_uimad_wide
+            && d != c
+            && (KEY_UNI..KEY_UPRED).contains(&key)
+            && csem.defs.contains(&key)
+        {
+            let l = 7u8.saturating_add(t.margin).min(CAP);
+            if !out.iter().any(|n| n.key == key && n.def == d && n.need >= l) {
+                out.push(Need { key, def: d, have, need: l, kind: "waw", res: None, defaulted: false });
+            }
+        }
     }
     // CUBIT_SYNC_CLASSES: what has to have landed before a word that changes the warp's thread
     // set (`BSYNC`, `CALL`, `WARPSYNC.COLLECTIVE`, `NANOSLEEP.SYNCS`, `EXIT`), dispatches through a
@@ -2816,6 +2848,45 @@ pub fn check(insns: &[Instruction], t: &DepLatTable) -> Vec<Violation> {
                         None => nd.kind.to_string(),
                     },
                     defaulted: nd.defaulted,
+                });
+            }
+        }
+    }
+    // sm_103a structural drain / indirect-transfer floors (live B300 MLA 5d88cf & MegaMoE bisection):
+    // 1. `NOP` immediately preceding `USETMAXREG` / `SETMAXREG` is a mandatory 8-cycle drain barrier.
+    // 2. Indirect control transfers (`BRX`/`BRXU`/`JMX`/`JMXU`) require `TRANSFER_STALL = 5`.
+    if !t.only_barriers && t.arch == "sm_103a" {
+        for i in 0..insns.len() {
+            if crate::sync_class::never_executes(&insns[i]) {
+                continue;
+            }
+            if insns[i].opcode == "NOP"
+                && insns
+                    .get(i + 1)
+                    .is_some_and(|w| matches!(w.opcode.as_str(), "USETMAXREG" | "SETMAXREG"))
+                && insns[i].ctrl.stall < 8
+            {
+                out.push(Violation {
+                    producer: i,
+                    consumer: i + 1,
+                    key: KEY_DRAIN,
+                    have: insns[i].ctrl.stall,
+                    need: 8,
+                    kind: "usetmaxreg-drain".to_string(),
+                    defaulted: false,
+                });
+            }
+            if matches!(insns[i].opcode.as_str(), "BRX" | "BRXU" | "JMX" | "JMXU")
+                && insns[i].ctrl.stall < crate::sync_class::TRANSFER_STALL
+            {
+                out.push(Violation {
+                    producer: i,
+                    consumer: i,
+                    key: KEY_DRAIN,
+                    have: insns[i].ctrl.stall,
+                    need: crate::sync_class::TRANSFER_STALL,
+                    kind: "transfer-stall".to_string(),
+                    defaulted: false,
                 });
             }
         }
@@ -3270,6 +3341,36 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
     let sm103_opt = t.arch == "sm_103a";
     let mut needs_buf: Vec<Need> = Vec::new();
 
+    // sm_103a structural drain / indirect-transfer floors before dataflow phases:
+    // keep pre-`USETMAXREG`/`SETMAXREG` drain `NOP`s at >= 8 (no-Y) and `BRX`/`JMX` at >= 5.
+    if !t.only_barriers && sm103_opt {
+        for i in 0..n {
+            if insns[i].hand_sched || crate::sync_class::never_executes(&insns[i]) {
+                continue;
+            }
+            if insns[i].opcode == "NOP"
+                && insns
+                    .get(i + 1)
+                    .is_some_and(|w| matches!(w.opcode.as_str(), "USETMAXREG" | "SETMAXREG"))
+                && insns[i].ctrl.stall < 8
+            {
+                let add = 8 - insns[i].ctrl.stall;
+                insns[i].ctrl.stall = 8;
+                insns[i].ctrl.yield_flag = false;
+                rep.raised += 1;
+                rep.added_cycles += add as usize;
+            }
+            if matches!(insns[i].opcode.as_str(), "BRX" | "BRXU" | "JMX" | "JMXU")
+                && insns[i].ctrl.stall < crate::sync_class::TRANSFER_STALL
+            {
+                let add = crate::sync_class::TRANSFER_STALL - insns[i].ctrl.stall;
+                insns[i].ctrl.stall = crate::sync_class::TRANSFER_STALL;
+                rep.raised += 1;
+                rep.added_cycles += add as usize;
+            }
+        }
+    }
+
     // Phase 1 — the fall-through paths, tight: one forward walk with O(1) prefix-sum distances
     // and exact `max_need` pruning (reset where the text is not an execution path).
     {
@@ -3663,7 +3764,9 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
 
 /// Human-readable form of a violation.
 pub fn describe(insns: &[Instruction], v: &Violation) -> String {
-    let key = if v.key >= KEY_BAR {
+    let key = if v.key == KEY_DRAIN {
+        v.kind.clone()
+    } else if v.key >= KEY_BAR {
         format!("scoreboard {}", v.key - KEY_BAR)
     } else if v.key >= KEY_RES {
         format!("resource {}", v.kind)

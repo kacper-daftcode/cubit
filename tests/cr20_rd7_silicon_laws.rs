@@ -93,7 +93,7 @@ fn cr20_urf_128b_quad_port_supersedes_64b_pair_on_sm120_and_sm103a() {
 #[test]
 fn cr20_mov_pipe_flip_cells_sorted_and_sm120_w32_sound() {
     for (label, path, want_len, want_silicon) in [
-        ("sm103a", DEP103_PATH, 912usize, Some(807usize)),
+        ("sm103a", DEP103_PATH, 916usize, Some(808usize)),
         ("sm120", DEP120_PATH, 631usize, None),
     ] {
         let j: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();

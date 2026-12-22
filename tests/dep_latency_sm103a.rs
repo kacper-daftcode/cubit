@@ -116,7 +116,10 @@ fn sm103a_table_carries_all_32_k4l_and_k4l2_silicon_cells_and_yield_hazard_guard
     assert_eq!(doc["defaults"]["guard"], 13);
     assert_eq!(doc["defaults"]["uguard"], 10);
     assert_eq!(doc["defaults"]["uniform"], 10);
-    assert_eq!(doc["result_high"]["producers"], serde_json::json!(["IMAD.WIDE"]));
+    assert_eq!(
+        doc["result_high"]["producers"],
+        serde_json::json!(["IMAD.WIDE", "FMUL2", "FFMA2", "FADD2"])
+    );
     assert_eq!(doc["result_high"]["floor"], 5);
 
     // Every one of the 22 K4-L + 10 K4-L2 silicon cells is recorded with provenance.
@@ -1571,8 +1574,9 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     let cells = doc["cells"].as_array().expect("cells array");
 
     // 726 prior cells + A102/A103 (+146 -> 872) + A106 K4-L (-1 mis-roled UTCBAR u1 + 11 measured -> 882)
-    // + A112 K4-L Phase 2 (+15 new + 1 upgraded silicon -> 897).
-    assert_eq!(cells.len(), 912, "expected 912 cells in {TABLE_PATH}, got {}", cells.len());
+    // + A112 K4-L Phase 2 (+15 new + 1 upgraded silicon -> 897) + 8 FHADD (-> 905)
+    // + 7 RD7 MOV->FP32 (-> 912) + 4 live B300 EP2 MegaMoE silicon cells (FADD2/FFMA2 -> MOV r1, R2UR -> UBLKPF u0/u1 -> 916).
+    assert_eq!(cells.len(), 916, "expected 916 cells in {TABLE_PATH}, got {}", cells.len());
     let keys: Vec<(&str, &str, &str)> = cells
         .iter()
         .map(|c| {
@@ -1587,7 +1591,7 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     sorted_keys.sort();
     assert_eq!(keys, sorted_keys, "{TABLE_PATH} cells must stay strictly sorted by (producer, consumer, role)");
     sorted_keys.dedup();
-    assert_eq!(sorted_keys.len(), 912, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
+    assert_eq!(sorted_keys.len(), 916, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
 
     // K4-L..K4-L4 source-cell provenance stays honestly unchanged at 75 source cells / 252 rows.
     let exp = &doc["provenance"]["k4l4_export"];
@@ -1729,7 +1733,7 @@ fn sm103a_table_carries_conservative_ldtm_u2_cells() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    assert_eq!(cells.len(), 912, "expected 912 cells in {TABLE_PATH}, got {}", cells.len());
+    assert_eq!(cells.len(), 916, "expected 916 cells in {TABLE_PATH}, got {}", cells.len());
     let exp = &doc["provenance"]["k4l4_export"];
     assert_eq!(exp["total_source_cells"].as_u64(), Some(75));
     assert_eq!(exp["total_exported_rows"].as_u64(), Some(252));

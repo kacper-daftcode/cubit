@@ -1706,13 +1706,51 @@ fn schedule_directive_kernel_pre(
             .map(|x| (x.ctrl.wait_mask, x.ctrl.read_bar, x.ctrl.write_bar))
             .collect();
 
-        for insn in &mut insns_with_ctrl {
+        let next_is_setmaxreg: Vec<bool> = (0..insns_with_ctrl.len())
+            .map(|i| {
+                insns_with_ctrl
+                    .get(i + 1)
+                    .is_some_and(|w| matches!(w.opcode.as_str(), "USETMAXREG" | "SETMAXREG"))
+            })
+            .collect();
+        let dt_ref = dep_table.as_ref();
+
+        for (i, insn) in insns_with_ctrl.iter_mut().enumerate() {
             if insn.opcode == "__raw__" {
                 continue;
             }
             insn.hand_sched = false;
             let op = insn.opcode.as_str();
+            let is_unbarriered_varlat = insn.ctrl.write_bar == 7
+                && (dt_ref.is_some_and(|dt| dt.is_variable(insn))
+                    || matches!(
+                        op,
+                        "MUFU"
+                            | "LDTM"
+                            | "STTM"
+                            | "LDC"
+                            | "LDCU"
+                            | "ULDC"
+                            | "UBLKCP"
+                            | "UBLKPF"
+                            | "UBLKRED"
+                            | "UMEMSETS"
+                            | "UTMALDG"
+                            | "UTMASTG"
+                            | "UTMAPF"
+                            | "UTMACCTL"
+                            | "UTMACMDFLUSH"
+                            | "UGETNEXTWORKID"
+                            | "CCTL"
+                            | "REDS"
+                            | "CREDUX"
+                            | "BREV"
+                    ));
+            let is_usetmaxreg_drain_nop = op == "NOP" && next_is_setmaxreg[i];
             let preserve_sync_stall = scheduling_pass::is_control_flow(op)
+                || crate::sync_class::is_unlisted_transfer(insn)
+                || is_unbarriered_varlat
+                || is_usetmaxreg_drain_nop
                 || matches!(
                     op,
                     "DEPBAR"
@@ -1724,9 +1762,13 @@ fn schedule_directive_kernel_pre(
                         | "SYNCS"
                         | "ARRIVES"
                         | "WARPSYNC"
+                        | "ENDCOLLECTIVE"
                         | "NANOSLEEP"
                         | "YIELD"
+                        | "ERRBAR"
                         | "CGAERRBAR"
+                        | "USETMAXREG"
+                        | "SETMAXREG"
                 );
             if !preserve_sync_stall {
                 insn.ctrl.stall = 1;

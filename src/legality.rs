@@ -1412,6 +1412,11 @@ fn keyed(line: &Value, list: &'static str) -> std::collections::BTreeMap<String,
                 None,
                 format!("{} ; / {} ;", s("other_text").trim_end_matches(';').trim_end(), s("at_text").trim_end_matches(';').trim_end()),
             ),
+            "flow" => (
+                format!("{} [{}] -> [{}] {}", s("kind"), n("other"), n("at"), s("register")),
+                f["distance"].as_u64(),
+                format!("{} ; / {} ;", s("other_text").trim_end_matches(';').trim_end(), s("at_text").trim_end_matches(';').trim_end()),
+            ),
             // a flag whose register is written inside its window is wrong at any distance: by key
             "reuse" => (
                 format!("reuse-flag {} [{}] -> [{}] {} (slot {})", s("path"), n("flagged"), n("reader"), s("register"), s("slot")),
@@ -1466,7 +1471,12 @@ pub fn compare(seed: &Value, candidate: &Value) -> Difference {
         d.not_comparable = Some("the two lines were made with different dependency tables".to_string());
         return d;
     }
-    for list in ["scoreboard", "store_paths", "dep", "reuse"] {
+    let lists: &[&'static str] = if seed.get("flow").is_some() && candidate.get("flow").is_some() {
+        &["scoreboard", "flow", "store_paths", "dep", "reuse"]
+    } else {
+        &["scoreboard", "store_paths", "dep", "reuse"]
+    };
+    for &list in lists {
         let s = keyed(seed, list);
         for (key, (cand, text)) in keyed(candidate, list) {
             match s.get(&key) {
