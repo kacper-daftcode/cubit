@@ -1809,49 +1809,6 @@ fn schedule_directive_kernel_post(
         }
     }
 
-    if let Some(n) = scheduling_pass::yield_hold() {
-        if !sk.fully_frozen {
-            let nests = scheduling_pass::yield_hold_nests();
-            let nodiv = scheduling_pass::yield_hold_nodiv();
-            let frame = scheduling_pass::yield_hold_frame();
-            let cleared =
-                scheduling_pass::apply_yield_hold_opts(&mut sk.insns, n, nests, nodiv, frame);
-            if verbose && cleared > 0 {
-                println!(
-                    "  {}: yield hold: {} word(s) give up the yield flag (stall 1 ..= {}{}{}{})",
-                    def.name,
-                    cleared,
-                    n,
-                    if nests { ", in the nests alone" } else { "" },
-                    if nodiv { ", skipping BRA.DIV loops" } else { "" },
-                    if frame { ", the frame's words too" } else { "" }
-                );
-            }
-        }
-    } else if env_var("CUBIT_YIELD_HOLD").is_none()
-        && sk.flag_rule.is_none()
-        && scheduling_pass::sm120_preset_active(Some(table))
-        && !sk.fully_frozen
-    {
-        // CR15-R1: under `CUBIT_SM120_PRESET=1`, warp-specialized persistent GEMMs
-        // (`max_regs >= 148`, carrying both tensor loops and non-tensor natural loops)
-        // automatically apply disjoint `2n:nodiv` on non-tensor loops alongside `auto->holds`.
-        let max_regs = crate::tensor_yield::max_gpr_count(&sk.insns);
-        let has_tloop = scheduling_pass::tensor_loop_words(&sk.insns)
-            .iter()
-            .any(|&x| x);
-        if max_regs >= 148 && has_tloop {
-            let cleared =
-                scheduling_pass::apply_yield_hold_opts(&mut sk.insns, 2, true, true, false);
-            if verbose && cleared > 0 {
-                println!(
-                    "  {}: yield hold (preset 2n:nodiv): {} word(s) give up the yield flag (stall 1 ..= 2, in the nests alone, skipping BRA.DIV loops)",
-                    def.name, cleared
-                );
-            }
-        }
-    }
-
     // CR15-R1: `yield_hold_nests()` (`<n>n` / `<n>n:nodiv`) touches only non-tensor loops while
     // `tensor_yield` touches only tensor loops — 100 % disjoint, so `preset_auto_ty` composes.
     let preset_auto_ty = env_var("CUBIT_TENSOR_YIELD").is_none()
@@ -2002,6 +1959,57 @@ fn schedule_directive_kernel_post(
                 "  {}: RD8/RD9 yield guard: cleared Y on {} R2UR->Stage-0 and {} stall>=12 word(s), {} reuse flag(s) dropped",
                 def.name, rg.cleared_r2ur, rg.cleared_stall_ge12, rg.reuse_dropped
             );
+        }
+    }
+
+    // A125: run `apply_yield_hold_opts` strictly AFTER `guard_r2ur_stage0_and_stall12_yield`
+    // (and after `tensor_yield` / OPEX legalisation / `settle_reuse` / `flag_rule`):
+    // - `apply_yield_hold_opts` only ever clears `yield_flag: true -> false` on non-barrier,
+    //   non-`.reuse` words at `stall 1..=n`, so it is monotone in `Y=0` and cannot violate
+    //   RD8 (`R2UR -> Stage-0` needs >= 1 `Y=0`) or RD9 (`stall >= 12 => Y=0`).
+    // - Running `guard_r2ur` first guarantees THE SWITCH'S LAW: `CUBIT_YIELD_HOLD` never
+    //   pre-clears an intervening word causing `guard_r2ur` to skip an `R2UR` that the base
+    //   schedule (`s2_wp`) cleared to `Y=0` and stripped `.reuse` from.
+    if let Some(n) = scheduling_pass::yield_hold() {
+        if !sk.fully_frozen {
+            let nests = scheduling_pass::yield_hold_nests();
+            let nodiv = scheduling_pass::yield_hold_nodiv();
+            let frame = scheduling_pass::yield_hold_frame();
+            let cleared =
+                scheduling_pass::apply_yield_hold_opts(&mut sk.insns, n, nests, nodiv, frame);
+            if verbose && cleared > 0 {
+                println!(
+                    "  {}: yield hold: {} word(s) give up the yield flag (stall 1 ..= {}{}{}{})",
+                    def.name,
+                    cleared,
+                    n,
+                    if nests { ", in the nests alone" } else { "" },
+                    if nodiv { ", skipping BRA.DIV loops" } else { "" },
+                    if frame { ", the frame's words too" } else { "" }
+                );
+            }
+        }
+    } else if env_var("CUBIT_YIELD_HOLD").is_none()
+        && sk.flag_rule.is_none()
+        && scheduling_pass::sm120_preset_active(Some(table))
+        && !sk.fully_frozen
+    {
+        // CR15-R1: under `CUBIT_SM120_PRESET=1`, warp-specialized persistent GEMMs
+        // (`max_regs >= 148`, carrying both tensor loops and non-tensor natural loops)
+        // automatically apply disjoint `2n:nodiv` on non-tensor loops alongside `auto->holds`.
+        let max_regs = crate::tensor_yield::max_gpr_count(&sk.insns);
+        let has_tloop = scheduling_pass::tensor_loop_words(&sk.insns)
+            .iter()
+            .any(|&x| x);
+        if max_regs >= 148 && has_tloop {
+            let cleared =
+                scheduling_pass::apply_yield_hold_opts(&mut sk.insns, 2, true, true, false);
+            if verbose && cleared > 0 {
+                println!(
+                    "  {}: yield hold (preset 2n:nodiv): {} word(s) give up the yield flag (stall 1 ..= 2, in the nests alone, skipping BRA.DIV loops)",
+                    def.name, cleared
+                );
+            }
         }
     }
 

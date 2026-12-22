@@ -17,6 +17,7 @@
 //!     and 2 (944): 2.47 µs; the same clause on the schedule of today's table (955 words): 2.57 µs faster than
 //!     that schedule without it and 0.27 % below ptxas's own build of the kernel;
 //!   - off the 223 qualifying words of the tensor loop as well: 11 µs a call SLOWER than without those.
+//!
 //! So the rule has two halves, and both are measured on that one kernel: the frame's words give the flag up,
 //! the tensor loop's keep it. Why a yield costs in the one place and pays in the other no instrument here
 //! says; the kernel's r33 form has not been read under the rule.
@@ -484,4 +485,119 @@ fn nodiv_skips_non_tensor_loops_whose_exclusive_body_holds_bra_div() {
     let (on, log) = build(NESTS_NODIV, &[("CUBIT_YIELD_HOLD", "2n:nodiv")]);
     assert_eq!(off, on, "2n:nodiv without CUBIT_SYNC_CLASSES moved the default schedule");
     assert!(!log.contains("yield hold"), "{log}");
+}
+
+/// A non-tensor loop (`L_nest`) containing `R2UR` instructions (carrying `.reuse` on `S01` and
+/// a non-`.reuse` `R2UR`) separated from their Stage-0 `LDG.E desc[UR4]` consumer by qualifying
+/// `HOLD_OPCODES` words. Under `CUBIT_YIELD_HOLD=0` (base `s2_wp`) the RD8/RD9 yield guard
+/// clears `R2UR` to `Y=0` and drops `.reuse`; enabling `CUBIT_YIELD_HOLD={1,2,1n,2n}` must
+/// strictly obey THE SWITCH'S LAW (only ever clearing `Y` on qualifying words, never gaining
+/// `Y=1` and never differing in `.reuse` or any non-yield field; A125).
+const R2UR_STAGE0_NEST: &str = "\
+.entry yield_hold_r2ur_stage0
+    .reg R0-R31
+    .param ptr out
+    LDCU.64 UR8, c[0x0][0x358] ;
+    LDC.64 R2, c[0x0][0x380] ;
+    LDC R4, c[0x0][0x388] ;
+    LDC R5, c[0x0][0x38c] ;
+    MOV R6, R4 ;
+    MOV R7, R5 ;
+    MOV R21, RZ ;
+    MOV R18, RZ ;
+    MOV R19, RZ ;
+L_nest:
+    R2UR UR4, R6.reuse ;
+    IMAD R14, R4, 0x10, R5 ;
+    R2UR UR5, R7.reuse ;
+    MOV R15, R6 ;
+    MOV R16, R7 ;
+    MOV R17, R4 ;
+    MOV R22, R5 ;
+    MOV R23, R4 ;
+    MOV R24, R5 ;
+    MOV R25, R6 ;
+    MOV R26, R7 ;
+    MOV R27, R4 ;
+    MOV R28, R5 ;
+    MOV R29, R4 ;
+    MOV R30, R5 ;
+    IADD3 R18, PT, PT, R18, 0x3, RZ ;
+    IADD3 R19, PT, PT, R19, 0x5, RZ ;
+    LDG.E R10, desc[UR4][R2.64] ;
+    IADD3 R21, PT, PT, R21, 0x1, RZ ;
+    ISETP.NE.AND P1, PT, R21, 0x4, PT ;
+    @P1 BRA L_nest ;
+    FADD R9, R10, R18 ;
+    STG.E desc[UR8][R2.64], R9 ;
+    EXIT ;
+.endentry
+";
+
+#[test]
+fn r2ur_stage0_obeys_switch_law_under_yield_hold() {
+    for (name, env) in recipes() {
+        let (base, _) = build(R2UR_STAGE0_NEST, &env);
+        let (zero, _) = build(R2UR_STAGE0_NEST, &with(&env, &[("CUBIT_YIELD_HOLD", "0")]));
+        assert_eq!(base, zero, "{name}: CUBIT_YIELD_HOLD=0 must match unset byte-for-byte");
+
+        let r2urs: Vec<usize> = base
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.opcode() == "R2UR")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(r2urs.len(), 2, "{name}: expected 2 R2UR words in R2UR_STAGE0_NEST: {base:?}");
+        for &idx in &r2urs {
+            assert!(
+                !base[idx].flag && !base[idx].text.contains(".reuse"),
+                "{name}: base schedule must clear RD8 R2UR[{idx}] to Y=0 and drop .reuse: {:?}",
+                base[idx]
+            );
+        }
+
+        for (val, n) in [("1", 1u32), ("2", 2), ("1n", 1), ("2n", 2)] {
+            let (cand, log) = build(
+                R2UR_STAGE0_NEST,
+                &with(
+                    &env,
+                    &[
+                        ("CUBIT_YIELD_HOLD", val),
+                        ("CUBIT_VERIFY", "1"),
+                        ("CUBIT_DEP_VERIFY", "1"),
+                        ("CUBIT_VERIFY_FLOW", "1"),
+                    ],
+                ),
+            );
+            assert_eq!(base.len(), cand.len(), "{name}, CUBIT_YIELD_HOLD={val}: word count changed");
+            let mut cleared = 0usize;
+            for (i, (a, b)) in base.iter().zip(&cand).enumerate() {
+                assert_eq!(
+                    (&a.wait, &a.rb, &a.wb, a.stall, &a.text),
+                    (&b.wait, &b.rb, &b.wb, b.stall, &b.text),
+                    "{name}, CUBIT_YIELD_HOLD={val}, word [{i}]: non-yield field or .reuse changed (THE SWITCH'S LAW): base={a:?}, cand={b:?}"
+                );
+                assert!(
+                    a.flag || !b.flag,
+                    "{name}, CUBIT_YIELD_HOLD={val}, word [{i}]: word GAINED yield flag Y=1 (THE SWITCH'S LAW): base={a:?}, cand={b:?}"
+                );
+                if a.flag && !b.flag {
+                    assert!(
+                        a.qualifies(n),
+                        "{name}, CUBIT_YIELD_HOLD={val}, word [{i}]: non-qualifying word lost Y: base={a:?}, cand={b:?}"
+                    );
+                    cleared += 1;
+                }
+            }
+            assert!(cleared > 0, "{name}, CUBIT_YIELD_HOLD={val}: expected at least one qualifying word cleared");
+            assert!(
+                log.contains("DEP_VERIFY 0 below a table cell, 0 waits closer than the arming distance to their barrier's setter, 0 below a resource spacing, 0 below a default"),
+                "{name}, CUBIT_YIELD_HOLD={val}: DEP_VERIFY failed:\n{log}"
+            );
+            assert!(
+                log.contains("CUBIT_VERIFY_FLOW: 0 unprotected RAW, 0 broken WAR,"),
+                "{name}, CUBIT_YIELD_HOLD={val}: CUBIT_VERIFY_FLOW failed:\n{log}"
+            );
+        }
+    }
 }

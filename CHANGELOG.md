@@ -4,6 +4,11 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-22 (Run RD8/RD9 yield guard before `apply_yield_hold_opts`, A125)
+
+- **Run `flag_rule::guard_r2ur_stage0_and_stall12_yield()` strictly before `scheduling_pass::apply_yield_hold_opts()` in `src/pipeline.rs::schedule_directive_kernel_post()` so `CUBIT_YIELD_HOLD` obeys `THE SWITCH'S LAW` without dropping RD8/RD9 coverage** (`src/pipeline.rs`, `tests/yield_hold.rs`, `docs/TESTS.md`, `docs/KNOWN_ISSUES.md` A125):
+  - Places `apply_yield_hold_opts()` (both explicit `CUBIT_YIELD_HOLD={1,2,1n,2n,1n:nodiv,2n:nodiv}` and `CUBIT_SM120_PRESET=1` `2n:nodiv`) strictly after `guard_r2ur_stage0_and_stall12_yield()` (and after `tensor_yield`, OPEX legalisation, `settle_reuse`, `flag_rule`, and `guard_sm103a_carry_yield`), right before the final `.reuse` safety sweep. Because `apply_yield_hold_opts()` only clears `Y=1 -> Y=0` on non-barrier, non-`.reuse` words at `stall 1..=n`, RD8/RD9 invariants remain 100 % enforced on every pipeline exit while `CUBIT_YIELD_HOLD` can no longer pre-clear an intervening word and cause `guard_r2ur` to skip `R2UR` words that the base schedule cleared to `Y=0` (and stripped `.reuse` from).
+
 ## Unreleased — 2026-12-21 (Exclude `tcgen05.alloc` prologue `DEPBAR.LE SBx, 0x36` from `depbar_reserved_mask`, A124)
 
 - **Skip `threshold == 0x36` (`54`) in `src/sync_class.rs::depbar_reserved_mask()` so Blackwell `tcgen05.alloc` (`UTCATOMSWS`) prologue drains do not globally reserve `SB0`/`SB1` across hot loops** (`src/sync_class.rs`, `tests/depbar_stsm_sched.rs`, `docs/TESTS.md`, `docs/KNOWN_ISSUES.md` A124):
