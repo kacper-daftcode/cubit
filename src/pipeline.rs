@@ -2194,6 +2194,7 @@ pub fn assemble_directive_to_bytes(
     if opts.driver_abi != 12 && opts.driver_abi != 13 {
         bail!("--driver-abi must be 12 or 13 (got {})", opts.driver_abi);
     }
+    crate::sb_dealias::preset_request().map_err(anyhow::Error::msg)?;
 
     let mut sass_file =
         parse_sass_file_str_strict(sass_text).context("failed to parse .sass file")?;
@@ -2704,6 +2705,7 @@ pub fn legality_report_for_sass(
     sass_text: &str,
     dep_table_spec: Option<&str>,
 ) -> Result<Vec<serde_json::Value>> {
+    crate::sb_dealias::preset_request().map_err(anyhow::Error::msg)?;
     let mut sass_file =
         parse_sass_file_str_strict(sass_text).context("failed to parse .sass file")?;
     for def in &mut sass_file.kernels {

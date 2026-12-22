@@ -1928,6 +1928,7 @@ fn cmd_asm(
     if driver_abi != 12 && driver_abi != 13 {
         bail!("--driver-abi must be 12 or 13 (got {driver_abi})");
     }
+    cubit::sb_dealias::preset_request().map_err(anyhow::Error::msg)?;
 
     let table = IsaTable::load(table_path)?;
     let sass_text = std::fs::read_to_string(sass_path)

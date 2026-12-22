@@ -955,6 +955,7 @@ fn stallfix_run<'py>(
 #[cfg(feature = "python")]
 #[pyfunction]
 fn verify_report<'py>(py: Python<'py>, text: &str) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    crate::sb_dealias::preset_request().map_err(pyo3::exceptions::PyValueError::new_err)?;
     let table = get_table();
     let f = crate::sass_file::parse_sass_file_str_strict(text)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("parse error: {e:#}")))?;

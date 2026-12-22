@@ -278,6 +278,26 @@ def test_sched_config_validation_and_env_isolation() -> None:
     with pytest.raises(ValueError, match="CUBIT_SCHED2_LAT needs CUBIT_SCHED2=1"):
         cubit.asm_standalone(sass, config={"sched2_lat": "sm120"})
 
+    # Fail-closed guard for sm120_preset without sync_classes=True and wait_policy=True (A126)
+    preset_msg = "CUBIT_SM120_PRESET=1 requires CUBIT_SYNC_CLASSES=1 and CUBIT_WAIT_POLICY=1"
+    for bad_preset in [
+        {"sm120_preset": "1"},
+        {"sm120_preset": True},
+        {"sm120_preset": "1", "sync_classes": True},
+        {"sm120_preset": True, "wait_policy": True},
+    ]:
+        with pytest.raises(ValueError, match=preset_msg):
+            cubit.asm_standalone(sass, config=bad_preset)
+        with pytest.raises(ValueError, match=preset_msg):
+            cubit.legality_report(sass, config=bad_preset)
+    for ok_preset in [
+        {"sm120_preset": "1", "sync_classes": True, "wait_policy": True},
+        {"sm120_preset": "0"},
+        {"sm120_preset": False},
+    ]:
+        out_b, _ = cubit.asm_standalone(sass, config=ok_preset)
+        assert len(out_b) > 0
+
     # Process env vars must NOT pollute calls that use with_config (config=None or config={})
     base_bytes, _ = cubit.asm_standalone(sass, config=None)
     old_sc = os.environ.get("CUBIT_SYNC_CLASSES")

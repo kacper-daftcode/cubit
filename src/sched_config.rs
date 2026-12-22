@@ -323,13 +323,33 @@ impl SchedConfig {
         }
     }
 
+    /// Validate configuration invariants fail-closed (e.g. `CUBIT_SM120_PRESET=1`
+    /// requires both `CUBIT_SYNC_CLASSES=1` and `CUBIT_WAIT_POLICY=1`).
+    pub fn validate(&self) -> anyhow::Result<()> {
+        with_config(self, || {
+            crate::sb_dealias::preset_request().map_err(anyhow::Error::msg)?;
+            Ok(())
+        })
+    }
+
+    /// Snapshot the process environment into a [`SchedConfig`] and validate
+    /// all fail-closed invariants (see [`SchedConfig::validate`]).
+    pub fn from_env_checked() -> anyhow::Result<Self> {
+        let cfg = Self::from_env();
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Deserialize a [`SchedConfig`] from a JSON object, failing closed on any
-    /// unknown field or invalid value type.
+    /// unknown field, invalid value type, or invalid flag combination.
     pub fn from_json_value(v: &serde_json::Value) -> anyhow::Result<Self> {
         if !v.is_object() {
             anyhow::bail!("SchedConfig must be a JSON object");
         }
-        serde_json::from_value(v.clone()).map_err(|e| anyhow::anyhow!("invalid SchedConfig: {e}"))
+        let cfg: Self = serde_json::from_value(v.clone())
+            .map_err(|e| anyhow::anyhow!("invalid SchedConfig: {e}"))?;
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Map a `CUBIT_*` variable name to its string value under this config.
@@ -690,5 +710,46 @@ mod tests {
         with_config(&cdef, || {
             assert!(!energy_hints_enabled());
         });
+    }
+
+    #[test]
+    fn cr21_sm120_preset_validate_and_json_fail_closed() {
+        let req = "CUBIT_SM120_PRESET=1 requires CUBIT_SYNC_CLASSES=1 and CUBIT_WAIT_POLICY=1";
+        for bad in [
+            SchedConfig { sm120_preset: Some("1".into()), ..Default::default() },
+            SchedConfig {
+                sync_classes: Some(true),
+                sm120_preset: Some("1".into()),
+                ..Default::default()
+            },
+            SchedConfig {
+                wait_policy: Some(true),
+                sm120_preset: Some("1".into()),
+                ..Default::default()
+            },
+        ] {
+            let err = bad.validate().expect_err("missing prerequisites must fail closed");
+            assert!(err.to_string().contains(req), "got: {err}");
+        }
+        for bad_j in [
+            json!({"sm120_preset": "1"}),
+            json!({"sm120_preset": true, "sync_classes": true}),
+            json!({"sm120_preset": "1", "wait_policy": true}),
+        ] {
+            let err = SchedConfig::from_json_value(&bad_j).expect_err("bad json preset");
+            assert!(err.to_string().contains(req), "got: {err}");
+        }
+        for good in [
+            SchedConfig {
+                sync_classes: Some(true),
+                wait_policy: Some(true),
+                sm120_preset: Some("1".into()),
+                ..Default::default()
+            },
+            SchedConfig { sm120_preset: Some("0".into()), ..Default::default() },
+            SchedConfig::default(),
+        ] {
+            assert!(good.validate().is_ok(), "expected ok for {good:?}");
+        }
     }
 }

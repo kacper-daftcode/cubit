@@ -138,13 +138,32 @@ pub fn sm120_color_request() -> Result<bool, String> {
 }
 
 /// Validate `CUBIT_SM120_PRESET` (opt-in): unset / `""` / `"0"` -> `false`, `"1"` or `"beat"` ->
-/// `true` (active only on `sm_120` together with `CUBIT_SYNC_CLASSES=1` and `CUBIT_WAIT_POLICY=1`),
-/// anything else -> refusal by name.
+/// `true` (requiring BOTH `CUBIT_SYNC_CLASSES=1` and `CUBIT_WAIT_POLICY=1`, failing closed
+/// instead of silently disabling the preset when either prerequisite is missing), anything else ->
+/// refusal by name.
 pub fn preset_request() -> Result<bool, String> {
     match crate::sched_config::env_var("CUBIT_SM120_PRESET") {
         None => Ok(false),
         Some(v) if v.is_empty() || v == "0" => Ok(false),
-        Some(v) if v == "1" || v == "beat" => Ok(true),
+        Some(v) if v == "1" || v == "beat" => {
+            let sync_on = crate::sync_class::enabled();
+            let wait_on =
+                crate::sched_config::env_var("CUBIT_WAIT_POLICY").as_deref() == Some("1");
+            if !sync_on || !wait_on {
+                let mut missing = Vec::new();
+                if !sync_on {
+                    missing.push("CUBIT_SYNC_CLASSES=1");
+                }
+                if !wait_on {
+                    missing.push("CUBIT_WAIT_POLICY=1");
+                }
+                return Err(format!(
+                    "CUBIT_SM120_PRESET={v} requires CUBIT_SYNC_CLASSES=1 and CUBIT_WAIT_POLICY=1 (missing: {}; refusing to silently disable SM120 preset)",
+                    missing.join(", ")
+                ));
+            }
+            Ok(true)
+        }
         Some(v) => Err(format!(
             "CUBIT_SM120_PRESET={v}: expected `1`, `beat`, or `0` (`1`: SM120 Beat-Vendor barrier + auto-yield preset on sm_120 when CUBIT_SYNC_CLASSES=1 CUBIT_WAIT_POLICY=1); unset = off"
         )),

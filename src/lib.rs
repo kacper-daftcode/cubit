@@ -88,6 +88,7 @@ pub use table::IsaTable;
 /// Returns `(bytes, count)` where `bytes` is raw 128-bit instruction bytes (little-endian)
 /// and `count` is the number of instructions assembled.
 pub fn assemble(code: &str, base_addr: u32, table: &IsaTable) -> anyhow::Result<(Vec<u8>, usize)> {
+    sb_dealias::preset_request().map_err(anyhow::Error::msg)?;
     // BUG-042 (fail-closed): strict parsing — an unparseable segment used to
     // vanish from the stream under Ok(..), desynchronising the byte count
     // from the source line count.
