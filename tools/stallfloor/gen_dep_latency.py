@@ -442,9 +442,11 @@ LAW_CELL_UPDATES = {
                    "stale control 100.00% not-good)",
     },
 }
-# Single-GPU SM120 silicon-measured cells (batch b114: NVIDIA RTX PRO 6000 Blackwell Server Edition, sm_120,
-# driver 610.43.02, 1w 81 920 & 8w 655 360 thread-runs/rung across d0/d1/d2, 22/22 100% stale-control sensitivity,
-# 0 memcheck errors, 0 certified probe Xids; honestly classified as single-GPU SM120 silicon, NOT 3-column law).
+# Stage-17 three-column SM120 silicon-law closure (batch b116: Server Edition pr-sch-116 |
+# Workstation Edition Card-6 FREE j116f | Workstation Edition Card-6 400-W CAPPED j116c,
+# 30 requests / 1 452 kernels, OCC6 six occupancies, 0 diffs across all 6 occupancies & 3 columns,
+# 15/15 stale controls 100.00% stale, 0 errors, 0 Xids; closes 100% of the remaining 14 single-GPU
+# b114 SM120 cells to three-column silicon law with zero latency-value mutations).
 SINGLE_GPU_B114_PROVENANCE = (
     "SM120 single-GPU silicon probes (b114, RTX PRO 6000 Blackwell Server Edition, sm_120, driver 610.43.02; "
     "not 3-column law): 20 cells + 2 exact calibration controls (IMAD -> IMAD r1 = 4, IADD3 -> IMAD r1 = 5), "
@@ -454,54 +456,62 @@ SINGLE_GPU_B114_PROVENANCE = (
     "dense census cells (UMOV -> UMOV 4 -> 1, UIADD3 -> UMOV 7 -> 6), confirms 3-column ULEA -> LDS u1 = 8 (8/6/4), "
     "and confirms 64-bit CS2R -> IADD3 lo/hi (6/4/2 & 6/4/0, keeping ptxas producer_form L=7)"
 )
+LAW_B116_PROVENANCE = (
+    "SM120 three-column silicon law (b116, Server Edition pr-sch-116 | Workstation Edition Card-6 FREE j116f | "
+    "Workstation Edition Card-6 400-W CAPPED j116c, six occupancies, 0 diffs across all 6 occupancies & 3 columns, "
+    "15/15 stale controls 100.00% stale, 0 errors, 0 Xids): upgrades all 14 remaining single-GPU b114 cells "
+    "(R2UR -> UFFMA/UIMAD/UMOV, UF2FP -> UIADD3/UMOV, UFADD/UFFMA/UFMUL -> UFFMA, UFFMA -> FFMA, "
+    "UFSETP/VOTEU -> UIADD3 g, UIADD3 -> UMOV, ULEA -> LDL, UMOV -> UMOV) to three-column silicon law with zero "
+    "latency-value mutations (bridge pc_mov_iadd_r1 = 5 | 5 | 5 confirmed)"
+)
 SINGLE_GPU_B114_WRITTEN_CELLS = [
     {"producer": "R2UR", "consumer": "UFFMA", "role": "u1", "L": 8,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): R2UR -> UFFMA u1 floor 8/6/4 @1w/8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 8 (d0/d1/d2 = 8/6/4 @1w & @8w; d0 S07 dirty 594 752/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): R2UR -> UFFMA u1 three-column floor 8 | 8 | 8",
+     "silicon": "floor 8 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 8 | 8 | 8 across six occupancies, <8 >= 96.43% not-good, >=8 100.00% good, stale control 100.00% stale)"},
     {"producer": "R2UR", "consumer": "UIMAD", "role": "u1", "L": 8,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): R2UR -> UIMAD u1 floor 8/6/4 @1w/8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 8 (d0/d1/d2 = 8/6/4 @1w & @8w; d0 S07 dirty 648 064/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): R2UR -> UIMAD u1 three-column floor 8 | 8 | 8",
+     "silicon": "floor 8 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 8 | 8 | 8 across six occupancies, <8 >= 96.43% not-good, >=8 100.00% good, stale control 100.00% stale)"},
     {"producer": "R2UR", "consumer": "UMOV", "role": "u1", "L": 10,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): R2UR -> UMOV u1 floor 10/8/6 @1w/8w (+2 cy UMOV read-port asymmetry)",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 10 (d0/d1/d2 = 10/8/6 @1w & @8w; d0 S09 dirty 655 360/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): R2UR -> UMOV u1 three-column floor 10 | 10 | 10 (+2 cy UMOV read-port asymmetry)",
+     "silicon": "floor 10 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 10 | 10 | 10 across six occupancies, <10 >= 99.98% not-good, >=10 100.00% good, stale control 100.00% stale)"},
     {"producer": "UF2FP", "consumer": "UIADD3", "role": "u1", "L": 4,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UF2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C -> UIADD3 u1 floor 4/0/0 @1w, 4/3/0 @8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 651 552/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): UF2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C -> UIADD3 u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 99.95% not-good, >=4 100.00% good, stale control 100.00% stale)"},
     {"producer": "UF2FP", "consumer": "UMOV", "role": "u1", "L": 6,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UF2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C -> UMOV u1 floor 6/4/0 @1w, 6/4/2 @8w (+2 cy UMOV read-port asymmetry)",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 6 (d0/d1/d2 = 6/4/0 @1w, 6/4/2 @8w; d0 S05 dirty 642 592/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): UF2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C -> UMOV u1 three-column floor 6 | 6 | 6 (+2 cy UMOV read-port asymmetry)",
+     "silicon": "floor 6 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 6 | 6 | 6 across six occupancies, <6 >= 71.89% not-good, >=6 100.00% good, stale control 100.00% stale)"},
     {"producer": "UFADD", "consumer": "UFFMA", "role": "u1", "L": 4,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFADD -> UFFMA u1 floor 4/0/0 @1w, 4/3/0 @8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 646 272/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): UFADD -> UFFMA u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 86.31% not-good, >=4 100.00% good, stale control 100.00% stale)"},
     {"producer": "UFFMA", "consumer": "FFMA", "role": "u2", "L": 6,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFFMA -> FFMA u2 cross-domain floor 6/4/0 @1w, 6/5/3 @8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 6 (d0/d1/d2 = 6/4/0 @1w, 6/5/3 @8w; d0 S05 dirty 655 104/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): UFFMA -> FFMA u2 cross-domain three-column floor 6 | 6 | 6",
+     "silicon": "floor 6 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 6 | 6 | 6 across six occupancies, <6 >= 98.73% not-good, >=6 100.00% good, stale control 100.00% stale)"},
     {"producer": "UFFMA", "consumer": "UFFMA", "role": "u1", "L": 4,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFFMA -> UFFMA u1 floor 4/0/0 @1w, 4/3/0 @8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 650 976/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): UFFMA -> UFFMA u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 86.31% not-good, >=4 100.00% good, stale control 100.00% stale)"},
     {"producer": "UFMUL", "consumer": "UFFMA", "role": "u1", "L": 4,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFMUL -> UFFMA u1 floor 4/0/0 @1w, 4/3/0 @8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 4 (d0/d1/d2 = 4/0/0 @1w, 4/3/0 @8w; d0 S03 dirty 645 088/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): UFMUL -> UFFMA u1 three-column floor 4 | 4 | 4",
+     "silicon": "floor 4 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 4 | 4 | 4 across six occupancies, <4 >= 86.71% not-good, >=4 100.00% good, stale control 100.00% stale)"},
     {"producer": "UFSETP", "consumer": "UIADD3", "role": "g", "L": 10,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UFSETP.GT.FTZ.AND UP1 -> @UP1 UIADD3 g floor 10/8/6 @1w/8w (never UP0)",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 10 (d0/d1/d2 = 10/8/6 @1w & @8w, measured on UP1 never UP0; d0 S09 dirty 655 360/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): UFSETP.GT.FTZ.AND UP1 -> @UP1 UIADD3 g three-column floor 10 | 10 | 10 (never UP0)",
+     "silicon": "floor 10 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 10 | 10 | 10 across six occupancies, measured on UP1 never UP0, <10 >= 98.80% not-good, >=10 100.00% good, stale control 100.00% stale)"},
     {"producer": "ULEA", "consumer": "LDL", "role": "u1", "L": 8,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): ULEA -> LDL [UR] u1 floor 8/6/4 @1w/8w (matches ULEA -> LDS u1 = 8)",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 8 (d0/d1/d2 = 8/6/4 @1w & @8w; d0 S07 dirty 654 144/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): ULEA -> LDL [UR] u1 three-column floor 8 | 8 | 8 (matches ULEA -> LDS u1 = 8)",
+     "silicon": "floor 8 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 8 | 8 | 8 across six occupancies, 64-B local frame EIATTR=0x40, <8 >= 98.68% not-good, >=8 100.00% good, stale control 100.00% stale)"},
     {"producer": "VOTEU", "consumer": "UIADD3", "role": "g", "L": 5,
-     "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): VOTEU.ALL UP1 -> @UP1 UIADD3 g floor 5/3/0 @1w, 5/4/0 @8w",
-     "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 5 (d0/d1/d2 = 5/3/0 @1w, 5/4/0 @8w; d0 S04 dirty 655 360/655 360 @8w, stale control 100.00% stale)"},
+     "basis": "silicon law (b116, promoted from b114): VOTEU.ALL UP1 -> @UP1 UIADD3 g three-column floor 5 | 5 | 5",
+     "silicon": "floor 5 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 5 | 5 | 5 across six occupancies, <5 100.00% not-good, >=5 100.00% good, stale control 100.00% stale)"},
 ]
 SINGLE_GPU_B114_CELL_UPDATES = {
     ("UMOV", "UMOV", "u1"): {
         "L": 1,
-        "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UMOV -> UMOV u1 floor 0/0/0 @1w/8w (L=1 min issue spacing; supersedes ptxas census min 2 x 11 of 238 clamped to 4)",
-        "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 0/0/0 @1w & @8w (L=1 minimum issue spacing, clean S01..S15, stale control 100.00% stale)",
+        "basis": "silicon law (b116, promoted from b114): UMOV -> UMOV u1 three-column floor 1 | 1 | 1 (supersedes ptxas census min 2 x 11 of 238 clamped to 4)",
+        "silicon": "floor 1 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 1 | 1 | 1 across six occupancies, >=1 100.00% good, no rung below, stale control 100.00% stale)",
     },
     ("UIADD3", "UMOV", "u1"): {
         "L": 6,
-        "basis": "single-GPU SM120 silicon (b114, Server Edition, 1w/8w, not 3-column law): UIADD3 -> UMOV u1 floor 6/4/0 @1w, 6/4/2 @8w (+2 cy UMOV read-port asymmetry; supersedes ptxas census min 7 x 74 of 979)",
-        "silicon": "single-GPU SM120 silicon (Server Edition, 1w/8w, not 3-column law): floor 6 (d0/d1/d2 = 6/4/0 @1w, 6/4/2 @8w; d0 S05 dirty 655 104/655 360 @8w, stale control 100.00% stale)",
+        "basis": "silicon law (b116, promoted from b114): UIADD3 -> UMOV u1 three-column floor 6 | 6 | 6 (+2 cy UMOV read-port asymmetry; supersedes ptxas census min 7 x 74 of 979)",
+        "silicon": "floor 6 on two card models (Server Edition, Workstation Edition alone, Workstation Edition at its 400-W limit: 6 | 6 | 6 across six occupancies, <6 >= 99.97% not-good, >=6 100.00% good, stale control 100.00% stale)",
     },
 }
 # cells on a measured floor: ptxas's census MINIMUM of a pair that the dense-cell rule leaves to a default (fewer than MIN_AT
@@ -1316,6 +1326,7 @@ def main():
         "exempts STG r1 in 64-bit CS2R producer_forms, and keeps F2FP.UNPACK -> STS r1h = 1 (1 | 1 | 1) behind "
         "CUBIT_CELL_ROWS to preserve pinned SM120 attention cubins and memstall byte-identity"
     )
+    doc["provenance"]["silicon"].append(LAW_B116_PROVENANCE)
     doc["comment"] += PRODUCER_FORMS_COMMENT
     doc["producer_forms"] = PRODUCER_FORMS
     out_cells.sort(key=lambda c: (c["producer"], c["consumer"], c["role"]))

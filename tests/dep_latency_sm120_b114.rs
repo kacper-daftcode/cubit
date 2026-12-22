@@ -160,21 +160,26 @@ fn b114_single_gpu_silicon_cells_present_with_honest_provenance() {
         if matches!((p, c, role), ("I2FP", "FMUL", "r1") | ("USHF", "UIMAD", "u1")) {
             // Promoted from single-GPU b114 to 3-column silicon law in b115b.
             assert!(
-                basis.contains("three-column") && sil.contains(&format!("{l} | {l} | {l}")),
-                "{p} -> {c} {role} promoted to 3-column law: basis={basis:?} silicon={sil:?}"
+                basis.contains("b115b") && basis.contains("three-column") && sil.contains(&format!("{l} | {l} | {l}")),
+                "{p} -> {c} {role} promoted to 3-column law (b115b): basis={basis:?} silicon={sil:?}"
             );
             continue;
         }
+        // Promoted from single-GPU b114 to 3-column silicon law in Stage-17 b116 (A128).
         assert!(
-            basis.contains("single-GPU") && sil.contains("single-GPU") && sil.contains("not 3-column law"),
-            "{p} -> {c} {role} must be honestly classified as single-GPU SM120 silicon (not 3-column law): basis={basis:?} silicon={sil:?}"
+            basis.contains("silicon law (b116")
+                && basis.contains("three-column")
+                && sil.contains("two card models")
+                && sil.contains(&format!("{l} | {l} | {l}"))
+                && sil.contains("100.00% stale"),
+            "{p} -> {c} {role} must carry b116 3-column silicon law provenance: basis={basis:?} silicon={sil:?}"
         );
         assert!(
-            !basis.contains("three-column")
-                && !basis.contains("silicon law")
-                && !sil.contains("three-column")
-                && !sil.contains("silicon law"),
-            "{p} -> {c} {role} must NOT claim three-column silicon law: basis={basis:?} silicon={sil:?}"
+            !basis.contains("not 3-column law")
+                && !sil.contains("not 3-column law")
+                && !basis.contains("single-GPU")
+                && !sil.contains("single-GPU"),
+            "{p} -> {c} {role} must no longer claim single-GPU / not 3-column law: basis={basis:?} silicon={sil:?}"
         );
     }
 
