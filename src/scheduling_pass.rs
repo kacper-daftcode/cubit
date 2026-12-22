@@ -6654,6 +6654,18 @@ fn reallocate_barriers_in(
     let lds_debatch_on: bool = !sm10x_mode_a
         && eff_regcount >= 64
         && crate::sb_dealias::lds_debatch_request().unwrap_or(false);
+    // A127 Pinpoint B: under `SbKind::Wide` without `CUBIT_DRAM_WAVE_COALESCE=1` (e.g.
+    // `woa_v3c_mt2` `nea_sbrb_r3_r6_hold4` and `sparse_mla_dec` `ca_nea_r3_r5`), pre-colouring
+    // `lds_batch` reshuffles `Wide` colouring under 6-SB contention before `wait_drained` reclaims
+    // dead waits (cutting long-flight `LDS`/`MUFU` uses and adding extra wait instructions).
+    // Gate pre-colouring `CR17-R3` strictly to `sm120_v5`, non-`Wide`, or
+    // `CUBIT_DRAM_WAVE_COALESCE=1`, while running the upgraded post-`wait_drained` `CR17-R3` pass
+    // for all `lds_debatch_on` modes (`0` cuts on `mt2`/`sparse_mla_dec`, 100 % parity on
+    // `mt4`/`mt3`/`sk1`/`mt1`).
+    let lds_debatch_pre: bool = lds_debatch_on
+        && (sm120_v5
+            || effective_sb_kind(table) != Some(SbKind::Wide)
+            || crate::sb_dealias::dram_wave_coalesce_request().unwrap_or(false));
     let mut lds_batch: Vec<Option<usize>> = vec![None; n];
     let mut lds_lead: Vec<usize> = (0..n).collect();
     // (the first readers of the results of `set`, found as the batching below finds a group's)
@@ -6902,8 +6914,10 @@ fn reallocate_barriers_in(
         // CR17-R3 (`CUBIT_LDS_DEBATCH=1`, gated `regcount >= 64`): inside a straight-line basic
         // block, un-batch consecutive plain `LDS` loads whose earliest forward consumers are
         // staggered by `>= 3` estimated cycles (twin of `const_alone`), grouping only loads
-        // whose earliest consumers sit `< 3` cycles apart.
-        if lds_debatch_on
+        // whose earliest consumers sit `< 3` cycles apart. Gated via `lds_debatch_pre` (`A127`)
+        // so `Wide` without `DRAM_WAVE_COALESCE` avoids pre-colouring reshuffles and runs
+        // `CR17-R3` strictly post-`wait_drained`.
+        if lds_debatch_pre
             && group.len() > 1
             && plain_shared_load(&insns[i])
             && lds_batch[i].is_none()
@@ -8599,7 +8613,7 @@ fn reallocate_barriers_in(
     // CR16-R3 / CR17-R2 / CR17-R3: identify loops whose SB0 carries `:R0` so non-global `wb`
     // (and `DRAM_W` under `Wide + NEA`) keep SB0 free for `:R0` instead of cross-aliasing.
     let loops_with_sb0_rb: std::collections::HashSet<usize> = if kind_mode == Some(SbKind::Wide)
-        && (shfl_sts_elide || (!sm10x_mode_a && (no_early_alias || lds_debatch_on)))
+        && (shfl_sts_elide || (!sm10x_mode_a && (no_early_alias || lds_debatch_pre)))
     {
         (0..uses.len())
             .filter(|&v| {
@@ -9668,11 +9682,11 @@ fn reallocate_barriers_in(
             };
         }
         // CR17-R3 / CR17-R4: keep `SB5` clear of `LDS`/`LDSM`/`MUFU` inside `DRAM_W` loops
-        // (under `CUBIT_LDS_DEBATCH=1`) and clear of all non-`DRAM_W` `wb` inside `wave_loops`.
+        // (under `CUBIT_LDS_DEBATCH=1` pre-colouring) and clear of all non-`DRAM_W` `wb` inside `wave_loops`.
         let avoid_sb5 = !sm10x_mode_a
             && !uses[u].is_rb
             && gform == 0
-            && ((lds_debatch_on
+            && ((lds_debatch_pre
                 && uses[u].setters.iter().any(|&s| {
                     s < ltop.len()
                         && dram_loops.contains(&ltop[s])
@@ -9796,7 +9810,7 @@ fn reallocate_barriers_in(
                             .as_ref()
                             .is_some_and(|k| sidx.iter().any(|&i| k.rb[i] & (1 << b) != 0))
                 };
-                let sb0_last = lds_debatch_on
+                let sb0_last = lds_debatch_pre
                     && !uses[u].is_rb
                     && uses[u]
                         .setters
@@ -9866,7 +9880,7 @@ fn reallocate_barriers_in(
                         let c = lds_cut_on(b);
                         (avoid_sb5 && b == 5, rb_busy_on(b), c > 0, c, b)
                     });
-            } else if lds_debatch_on
+            } else if lds_debatch_pre
                 && !uses[u].is_rb
                 && uses[u]
                     .setters
@@ -9940,7 +9954,7 @@ fn reallocate_barriers_in(
         // `DRAM_W` loop, and with zero overlapping `:R`) whose earliest forward wait lies at/after
         // `u`'s earliest wait (closest to `u`'s consumer, matching vendor `W0..W3, W4-tail` layout).
         if chosen.is_none()
-            && lds_debatch_on
+            && lds_debatch_pre
             && !uses[u].is_rb
             && uses[u].setters.iter().all(|&s| plain_shared_load(&insns[s]))
         {
@@ -11064,229 +11078,28 @@ fn reallocate_barriers_in(
         drained_kept = [out.kept, out.tables, out.fields];
     }
 
-    // ---- CR17-R3 (`CUBIT_LDS_DEBATCH=1`, gated `regcount >= 64`, SM120 G1) ----
+    // ---- CR17-R3 (`CUBIT_LDS_DEBATCH=1`, gated `regcount >= 64`, SM120 G1 + A127) ----
     // Runs AFTER `wait_drained::apply()` for BOTH `Wide` and `v5` colouring so dead prologue /
     // K-loop waits have already been elided and free scoreboards (`SB4`/`SB5` outside `DRAM_W`
-    // loops) are reclaimed for staggered straight-line `LDS`/`MUFU` loads whose wait sits
-    // `>= 3` estimated post-SCHED2 cycles ahead of their earliest real consumer (`0` RAW/WAR).
+    // loops) are reclaimed for staggered straight-line loads whose wait sits `>= 3` estimated
+    // post-SCHED2 cycles ahead of their earliest real consumer (`0` RAW/WAR).
     if !sm10x_mode_a && !trial && lds_debatch_on {
         if let Some(c) = cfg.as_ref() {
-            let mut bb_starts: Vec<usize> = vec![0];
-            for k in 1..n {
-                let straight_in = c.succ[k - 1].len() == 1
-                    && c.succ[k - 1][0] == k
-                    && c.pred[k].len() == 1
-                    && c.pred[k][0] == k - 1
-                    && !is_cfg_break_op(insns[k - 1].opcode.as_str());
-                if !straight_in {
-                    bb_starts.push(k);
-                }
-            }
-            bb_starts.push(n);
-
-            let est_stall_r3: Vec<usize> = (0..n)
-                .map(|k| {
-                    let base = insns[k].ctrl.stall.max(1) as usize;
-                    if k + 1 >= n {
-                        return base;
-                    }
-                    let op_k = insns[k].opcode.as_str();
-                    let op_next = insns[k + 1].opcode.as_str();
-                    let mut est = base;
-                    if !insn_needs_write_bar(&insns[k], table, true)
-                        && !writes[k].is_empty()
-                        && reads[k + 1].iter().any(|r| writes[k].contains(r))
-                    {
-                        let writes_pred = writes[k]
-                            .iter()
-                            .any(|&w| (w & 0x7fff) >= PRED_KEY && reads[k + 1].contains(&w));
-                        est = est.max(if writes_pred {
-                            if is_control_flow(op_next) { 9 } else { 13 }
-                        } else {
-                            4
-                        });
-                    }
-                    let is_mem = |op: &str| {
-                        matches!(
-                            op,
-                            "LDS" | "LDSM" | "STS" | "STSM" | "LDG" | "STG" | "LDL" | "STL" | "LD" | "ST" | "SHFL"
-                        )
-                    };
-                    if is_mem(op_k) && is_mem(op_next) {
-                        est = est.max(4);
-                    }
-                    est
-                })
-                .collect();
-
-            let compute_pend = |insns: &[Instruction]| -> Vec<u8> {
-                let mut in_m = vec![0u8; n];
-                let mut work: Vec<usize> = (0..n).collect();
-                let mut in_q = vec![true; n];
-                while let Some(u) = work.pop() {
-                    in_q[u] = false;
-                    let mut m = in_m[u];
-                    let ins = &insns[u];
-                    if !crate::sync_class::never_executes(ins) {
-                        if !guarded[u] {
-                            let mut wm = ins.ctrl.wait_mask;
-                            if ins.opcode == "DEPBAR" {
-                                if let Some(Operand::Imm32(v)) = ins.operands.first() {
-                                    if (0..NUM_BARRIERS as i64).contains(v) {
-                                        wm |= 1 << *v;
-                                    }
-                                }
-                            }
-                            m &= !wm;
-                        }
-                        if ins.ctrl.write_bar < NUM_BARRIERS as u8 {
-                            m |= 1 << ins.ctrl.write_bar;
-                        }
-                        if ins.ctrl.read_bar < NUM_BARRIERS as u8 {
-                            m |= 1 << ins.ctrl.read_bar;
-                        }
-                    }
-                    for &s in &c.succ[u] {
-                        let merged = in_m[s] | m;
-                        if merged != in_m[s] {
-                            in_m[s] = merged;
-                            if !in_q[s] {
-                                in_q[s] = true;
-                                work.push(s);
-                            }
-                        }
-                    }
-                }
-                in_m
-            };
-
-            for win in bb_starts.windows(2) {
-                let (blo, bhi) = (win[0], win[1]);
-                if bhi - blo < 6 {
-                    continue;
-                }
-                let mut touched_old: u8 = 0;
-                for _pass in 0..64 {
-                    let pend = compute_pend(insns);
-                    let mut cands: Vec<(usize, usize, usize, u8, usize)> = Vec::new();
-                    for k in blo..bhi {
-                        if insns[k].hand_sched
-                            || guarded[k]
-                            || crate::sync_class::never_executes(&insns[k])
-                            || !matches!(insns[k].opcode.as_str(), "LDS" | "MUFU")
-                        {
-                            continue;
-                        }
-                        let old_b = insns[k].ctrl.write_bar;
-                        if old_b >= NUM_BARRIERS as u8 || writes[k].is_empty() {
-                            continue;
-                        }
-                        // Never relocate an `LDS` that may be FIFO-covering an earlier `W-` `LDS`/`LDSM`
-                        // (`CUBIT_LOAD_COVER`) in the same basic block.
-                        if insns[k].opcode == "LDS" {
-                            let mut covers_bare = false;
-                            for m in (blo..k).rev() {
-                                if crate::sync_class::never_executes(&insns[m]) {
-                                    continue;
-                                }
-                                let opm = insns[m].opcode.as_str();
-                                if matches!(opm, "LDS" | "LDSM") {
-                                    if insns[m].ctrl.write_bar >= NUM_BARRIERS as u8 {
-                                        covers_bare = true;
-                                        break;
-                                    } else if opm == "LDS" && !guarded[m] {
-                                        break;
-                                    }
-                                }
-                            }
-                            if covers_bare {
-                                continue;
-                            }
-                        }
-                        let Some(w_idx) = ((k + 1)..bhi)
-                            .find(|&j| (insns[j].ctrl.wait_mask & (1 << old_b)) != 0)
-                        else {
-                            continue;
-                        };
-                        let Some(real_c) = ((k + 1)..bhi).find(|&j| {
-                            !crate::sync_class::never_executes(&insns[j])
-                                && (reads[j].iter().any(|r| writes[k].contains(r))
-                                    || writes[j].iter().any(|w| writes[k].contains(w)))
-                        }) else {
-                            continue;
-                        };
-                        if real_c <= w_idx
-                            || !can_wait[real_c]
-                            || insns[real_c].hand_sched
-                            || guarded[real_c]
-                        {
-                            continue;
-                        }
-                        let lost_cyc: usize = est_stall_r3[w_idx..real_c].iter().sum();
-                        if lost_cyc < 3 {
-                            continue;
-                        }
-                        cands.push((lost_cyc, real_c - w_idx, k, old_b, real_c));
-                    }
-                    cands.sort_by_key(|&(lc, di, k, _, _)| {
-                        (std::cmp::Reverse(lc), std::cmp::Reverse(di), k)
-                    });
-                    let mut moved = false;
-                    for &(_, _, k, old_b, real_c) in &cands {
-                        if insns[k].ctrl.write_bar != old_b {
-                            continue;
-                        }
-                        let in_dram_lp = k < ltop.len() && dram_loops.contains(&ltop[k]);
-                        let pref: &[u8] = if in_dram_lp {
-                            &[1, 2, 3, 4, 0]
-                        } else {
-                            &[1, 2, 3, 4, 5, 0]
-                        };
-                        let chosen = pref.iter().copied().find(|&sb| {
-                            if sb == old_b
-                                || (depbar_res & (1 << sb)) != 0
-                                || insns[k].ctrl.read_bar == sb
-                                || (pend[k] & (1 << sb)) != 0
-                            {
-                                return false;
-                            }
-                            (k..=real_c).all(|m| {
-                                insns[m].ctrl.write_bar != sb
-                                    && insns[m].ctrl.read_bar != sb
-                                    && (insns[m].ctrl.wait_mask & (1 << sb)) == 0
-                                    && insns[m].opcode != "DEPBAR"
-                            })
-                        });
-                        if let Some(sb) = chosen {
-                            insns[k].ctrl.write_bar = sb;
-                            insns[real_c].ctrl.wait_mask |= 1 << sb;
-                            touched_old |= 1 << old_b;
-                            moved = true;
-                            break;
-                        }
-                    }
-                    if !moved {
-                        break;
-                    }
-                }
-                if touched_old != 0 {
-                    let pend = compute_pend(insns);
-                    for sb in 0..NUM_BARRIERS as u8 {
-                        let bit = 1u8 << sb;
-                        if (touched_old & bit) == 0 || (pend[blo] & bit) != 0 {
-                            continue;
-                        }
-                        for j in blo..bhi {
-                            if !insns[j].hand_sched
-                                && (insns[j].ctrl.wait_mask & bit) != 0
-                                && (pend[j] & bit) == 0
-                            {
-                                insns[j].ctrl.wait_mask &= !bit;
-                            }
-                        }
-                    }
-                }
-            }
+            apply_post_wait_drained_cr17_r3(
+                insns,
+                table,
+                &PostR3Ctx {
+                    cfg: c,
+                    reads: &reads,
+                    writes: &writes,
+                    guarded: &guarded,
+                    can_wait: &can_wait,
+                    ltop: &ltop,
+                    dram_loops: &dram_loops,
+                    depbar_res,
+                    full_post_r3: !lds_debatch_pre,
+                },
+            );
         }
     }
 
@@ -13416,5 +13229,1332 @@ mod sync_class_symmetry_tests {
             flow3.findings
         );
         assert_eq!(flow3.count("raw"), 0);
+    }
+
+    #[test]
+    fn cr21_post_wait_drained_phase_a_rb_antialias_exact_and_sound() {
+        // Exact `@2628 [R1:W2] MUFU.RCP -> @2631 [W1] LDS R77 -> @2633 [B-1----] MOV R40 ->
+        // ... -> IADD3 R60, R77` pattern where `SB0` is free over `[MUFU..MOV R40]` while
+        // `SB2..SB5` are occupied. Phase A MUST move `MUFU.RCP :R1 -> :R0`, shift `LDS R77`'s
+        // `B1` wait from `MOV R40` straight to `IADD3 R60, R77`, and leave 0 RAW / 0 WAR.
+        let src = ".entry rb_aa_unit\n\
+            [B------:R1:W2:Y:S01] MUFU.RCP R41, R40 ;\n\
+            [B------:R-:W1:Y:S02] LDS R77, [R20+0x40] ;\n\
+            [B-1----:R-:W-:Y:S01] MOV R40, 0x40000000 ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x1, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x2, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x3, RZ ;\n\
+            [B--2---:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R41, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R77, R40 ;\n\
+            [B------:R-:W-:Y:S05] EXIT ;\n";
+        let mut insns = crate::sass_file::parse_sass_file_str_strict(src)
+            .unwrap()
+            .kernels[0]
+            .instructions
+            .clone();
+        for ins in &mut insns {
+            ins.hand_sched = false;
+        }
+        let c = crate::cfg_flow::Cfg::build(&insns);
+        let rk = |u: bool, r: u16| if u { r | 0x8000 } else { r };
+        let reads: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| src_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let writes: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| dest_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let guarded = vec![false; insns.len()];
+        let can_wait = vec![true; insns.len()];
+        let ltop = vec![usize::MAX; insns.len()];
+        let dram_loops = std::collections::HashSet::new();
+
+        apply_post_wait_drained_cr17_r3(
+            &mut insns,
+            None,
+            &PostR3Ctx {
+                cfg: &c,
+                reads: &reads,
+                writes: &writes,
+                guarded: &guarded,
+                can_wait: &can_wait,
+                ltop: &ltop,
+                dram_loops: &dram_loops,
+                depbar_res: 0,
+                full_post_r3: true,
+            },
+        );
+
+        assert_eq!(insns[0].ctrl.read_bar, 0, "MUFU.RCP :R1 must relocate to free SB0");
+        assert_eq!(insns[1].ctrl.write_bar, 1, "LDS R77 keeps :W1");
+        assert_eq!(
+            insns[2].ctrl.wait_mask,
+            1 << 0,
+            "MOV R40 must wait ONLY R0 (not prematurely drain LDS R77 W1!)"
+        );
+        assert_ne!(
+            insns[7].ctrl.wait_mask & (1 << 1),
+            0,
+            "IADD3 R60, R77 must receive shifted W1 wait"
+        );
+        let flow = crate::sb_flow::walk(&insns, None, false);
+        assert_eq!(flow.count("raw"), 0, "0 RAW: {:?}", flow.findings);
+        assert_eq!(flow.count("war"), 0, "0 WAR: {:?}", flow.findings);
+
+        // Soundness guard: if an earlier `LDS R76` on `W1` is also pending at `MOV R40`,
+        // Phase A may move `MUFU :R1 -> :R0` ONLY while keeping `B1` at `MOV R40` (or moving
+        // `LDS R77` safely), NEVER dropping `LDS R76`'s wait (`0` RAW / `0` WAR)!
+        let src_other = ".entry rb_aa_other_setter\n\
+            [B------:R-:W1:Y:S01] LDS R76, [R20+0x00] ;\n\
+            [B------:R1:W2:Y:S01] MUFU.RCP R41, R40 ;\n\
+            [B------:R-:W1:Y:S02] LDS R77, [R20+0x40] ;\n\
+            [B-1----:R-:W-:Y:S01] IADD3 R40, PT, PT, R76, 0x1, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x2, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x3, RZ ;\n\
+            [B--2---:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R41, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R77, R40 ;\n\
+            [B------:R-:W-:Y:S05] EXIT ;\n";
+        let mut insns2 = crate::sass_file::parse_sass_file_str_strict(src_other)
+            .unwrap()
+            .kernels[0]
+            .instructions
+            .clone();
+        for ins in &mut insns2 {
+            ins.hand_sched = false;
+        }
+        let c2 = crate::cfg_flow::Cfg::build(&insns2);
+        let reads2: Vec<Vec<u16>> = insns2
+            .iter()
+            .map(|i| src_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let writes2: Vec<Vec<u16>> = insns2
+            .iter()
+            .map(|i| dest_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let guarded2 = vec![false; insns2.len()];
+        let can_wait2 = vec![true; insns2.len()];
+        let ltop2 = vec![usize::MAX; insns2.len()];
+        apply_post_wait_drained_cr17_r3(
+            &mut insns2,
+            None,
+            &PostR3Ctx {
+                cfg: &c2,
+                reads: &reads2,
+                writes: &writes2,
+                guarded: &guarded2,
+                can_wait: &can_wait2,
+                ltop: &ltop2,
+                dram_loops: &dram_loops,
+                depbar_res: 0,
+                full_post_r3: true,
+            },
+        );
+        assert_ne!(
+            insns2[3].ctrl.wait_mask & (1 << 1),
+            0,
+            "earlier LDS R76 consumer MUST retain B1"
+        );
+        let flow2 = crate::sb_flow::walk(&insns2, None, false);
+        assert_eq!(flow2.count("raw"), 0, "0 RAW: {:?}", flow2.findings);
+        assert_eq!(flow2.count("war"), 0, "0 WAR: {:?}", flow2.findings);
+    }
+
+    #[test]
+    fn cr21_post_wait_drained_phase_a_self_rb_eq_wb_never_breaks_war() {
+        // Defect #2 regression guard: when `insns[i]` itself carries `[R1:W1]` (self `read_bar ==
+        // old_b`), Phase A `sole_on_old` MUST NOT drop `B1` from `MOV R20` (1-cycle WAR even under
+        // default `sb_flow::walk(..., false)`!).
+        let src = ".entry self_rb_eq_wb\n\
+            [B------:R1:W2:Y:S01] MUFU.RCP R41, R40 ;\n\
+            [B------:R1:W1:Y:S01] LDS R77, [R20+0x40] ;\n\
+            [B-1----:R-:W-:Y:S01] MOV R20, 0x100 ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x1, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x2, RZ ;\n\
+            [B--2---:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R41, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R77, R20 ;\n\
+            [B------:R-:W-:Y:S05] EXIT ;\n";
+        let mut insns = crate::sass_file::parse_sass_file_str_strict(src)
+            .unwrap()
+            .kernels[0]
+            .instructions
+            .clone();
+        for ins in &mut insns {
+            ins.hand_sched = false;
+        }
+        let c = crate::cfg_flow::Cfg::build(&insns);
+        let rk = |u: bool, r: u16| ((u as u16) << 9) | r;
+        let reads: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| src_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let writes: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| dest_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let guarded = vec![false; insns.len()];
+        let can_wait = vec![true; insns.len()];
+        let ltop = vec![usize::MAX; insns.len()];
+        let dram_loops = std::collections::HashSet::new();
+
+        let before = crate::sb_flow::walk(&insns, None, false);
+        assert_eq!((before.count("raw"), before.count("war")), (0, 0));
+
+        apply_post_wait_drained_cr17_r3(
+            &mut insns,
+            None,
+            &PostR3Ctx {
+                cfg: &c,
+                reads: &reads,
+                writes: &writes,
+                guarded: &guarded,
+                can_wait: &can_wait,
+                ltop: &ltop,
+                dram_loops: &dram_loops,
+                depbar_res: 0,
+                full_post_r3: true,
+            },
+        );
+
+        assert_ne!(
+            insns[2].ctrl.wait_mask & (1 << 1),
+            0,
+            "MOV R20 MUST retain B1 for LDS R77's own R1"
+        );
+        let flow_def = crate::sb_flow::walk(&insns, None, false);
+        assert_eq!(flow_def.count("raw"), 0, "default RAW: {:?}", flow_def.findings);
+        assert_eq!(flow_def.count("war"), 0, "default WAR: {:?}", flow_def.findings);
+        let flow_rb = crate::sb_flow::walk(&insns, None, true);
+        assert_eq!(flow_rb.count("raw"), 0, "rbprobe RAW: {:?}", flow_rb.findings);
+        assert_eq!(flow_rb.count("war"), 0, "rbprobe WAR: {:?}", flow_rb.findings);
+    }
+
+    #[test]
+    fn cr21_post_wait_drained_phase_a_6sb_tail_share_and_bare_cover() {
+        // Exact 6-SB saturated `@2628 [R1:W5] MUFU -> @2631 [W1] LDS R77` shape with a preceding
+        // bare (`W-`) `LDS R81`, same-pipe `LDS R85 [W4]` drained at `w_sb` (and `W4` reused right
+        // after `w_sb`!), and 0/6 free SBs over `[MUFU..FMNMX R83]`:
+        // Phase A tail-sharing MUST move `LDS R77` onto `W4` (respecting `bare_lds_cover_limit` and
+        // `k..target_w` span), lengthening flight from 2 -> >= 14 cy with 0 RAW / 0 WAR!
+        let src = ".entry pa_6sb_tail_share\n\
+            [B------:R-:W2:Y:S01] LDS R164, [R48+0x10] ;\n\
+            [B------:R-:W3:Y:S01] LDS R165, [R48+0x20] ;\n\
+            [B------:R-:W4:Y:S01] LDS R85, [R48+0x30] ;\n\
+            [B------:R-:W0:Y:S01] MUFU.RCP R150, R150 ;\n\
+            [B------:R-:W-:Y:S01] LDS R81, [R48+0x40] ;\n\
+            [B------:R1:W5:Y:S01] MUFU.RCP R78, R83 ;\n\
+            [B------:R-:W1:Y:S01] LDS R77, [R48+0x50] ;\n\
+            [B-1----:R-:W-:Y:S01] FMNMX.FTZ R83, R80, -448, !PT ;\n\
+            [B0-----:R-:W-:Y:S04] FMUL.FTZ R76, R76, R150 ;\n\
+            [B-----5:R-:W-:Y:S04] FMUL.FTZ R50, R50, R78 ;\n\
+            [B--2---:R-:W2:Y:S04] MUFU.RCP R61, R164 ;\n\
+            [B---3--:R-:W0:Y:S04] MUFU.RCP R62, R165 ;\n\
+            [B----4-:R-:W3:Y:S04] MUFU.RCP R74, R85 ;\n\
+            [B------:R-:W4:Y:S04] MUFU.RCP R47, R77 ;\n\
+            [B--2---:R-:W-:Y:S04] FMUL.FTZ R68, R68, R61 ;\n\
+            [B0--34-:R-:W-:Y:S04] IADD3 R60, PT, PT, R47, R81, R62 ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R74, R68 ;\n\
+            [B------:R-:W-:Y:S05] EXIT ;\n";
+        let mut insns = crate::sass_file::parse_sass_file_str_strict(src)
+            .unwrap()
+            .kernels[0]
+            .instructions
+            .clone();
+        for ins in &mut insns {
+            ins.hand_sched = false;
+        }
+        let c = crate::cfg_flow::Cfg::build(&insns);
+        let rk = |u: bool, r: u16| ((u as u16) << 9) | r;
+        let reads: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| src_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let writes: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| dest_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let guarded = vec![false; insns.len()];
+        let can_wait = vec![true; insns.len()];
+        let ltop = vec![usize::MAX; insns.len()];
+        let dram_loops = std::collections::HashSet::new();
+
+        apply_post_wait_drained_cr17_r3(
+            &mut insns,
+            None,
+            &PostR3Ctx {
+                cfg: &c,
+                reads: &reads,
+                writes: &writes,
+                guarded: &guarded,
+                can_wait: &can_wait,
+                ltop: &ltop,
+                dram_loops: &dram_loops,
+                depbar_res: 0,
+                full_post_r3: true,
+            },
+        );
+
+        assert_eq!(
+            insns[6].ctrl.write_bar, 4,
+            "6-SB Phase A tail-share MUST move LDS R77 onto same-pipe W4 (@12 MUFU.RCP R74, R85)"
+        );
+        assert_ne!(
+            insns[7].ctrl.wait_mask & (1 << 1),
+            0,
+            "FMNMX R83 MUST retain B1 for MUFU :R1"
+        );
+        let flow_rb = crate::sb_flow::walk(&insns, None, true);
+        assert_eq!(flow_rb.count("raw"), 0, "0 RAW: {:?}", flow_rb.findings);
+        assert_eq!(flow_rb.count("war"), 0, "0 WAR: {:?}", flow_rb.findings);
+
+        // Negative WAR guard: if `R49` (address of `R-` `LDS R77`) is overwritten before `w_sb`,
+        // Phase A tail-sharing MUST refuse so `RBPROBE=1` remains 0 broken WAR!
+        let src_war = src
+            .replace("LDS R77, [R48+0x50] ;", "LDS R77, [R49+0x50] ;")
+            .replace(
+                "[B0-----:R-:W-:Y:S04] FMUL.FTZ R76, R76, R150 ;",
+                "[B0-----:R-:W-:Y:S04] MOV R49, 0x200 ;",
+            );
+        let mut insns_w = crate::sass_file::parse_sass_file_str_strict(&src_war)
+            .unwrap()
+            .kernels[0]
+            .instructions
+            .clone();
+        for ins in &mut insns_w {
+            ins.hand_sched = false;
+        }
+        let cw = crate::cfg_flow::Cfg::build(&insns_w);
+        let rw: Vec<Vec<u16>> = insns_w
+            .iter()
+            .map(|i| src_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let ww: Vec<Vec<u16>> = insns_w
+            .iter()
+            .map(|i| dest_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        apply_post_wait_drained_cr17_r3(
+            &mut insns_w,
+            None,
+            &PostR3Ctx {
+                cfg: &cw,
+                reads: &rw,
+                writes: &ww,
+                guarded: &guarded,
+                can_wait: &can_wait,
+                ltop: &ltop,
+                dram_loops: &dram_loops,
+                depbar_res: 0,
+                full_post_r3: true,
+            },
+        );
+        assert_eq!(
+            insns_w[6].ctrl.write_bar, 1,
+            "war_safe_to_defer MUST block tail-sharing R- LDS R77 past MOV R48"
+        );
+        let flow_w = crate::sb_flow::walk(&insns_w, None, true);
+        assert_eq!(flow_w.count("raw"), 0, "0 RAW: {:?}", flow_w.findings);
+        assert_eq!(flow_w.count("war"), 0, "0 WAR: {:?}", flow_w.findings);
+    }
+
+    #[test]
+    fn cr21_post_wait_drained_surplus_sb_reclamation_and_short_tail_share() {
+        // Exact 6-SB saturated `loop3` shape (`@2525..@2562`):
+        // - `LDS R44..R47` all start on `W1 -> MUFU R153` (`< 32 cy` on `R46`/`R47`)
+        // - `LDS R147 [W2]` -> late, `LDS R152 [W4]` -> late (`>= 36 cy` even for `R150`)
+        // - `MUFU R153 [B1:R0:W3]`, `LDS R150 [W1]` (surplus pure-LDS on `old_b=1`),
+        //   `MUFU R154 [R0:W5]` (short single-setter on `SB5`)
+        // Surplus-SB reclamation merges `LDS R150` `W1 -> W4`, slides `MUFU R154` `W5 -> W1`
+        // (empty `SB1`, `0` recycle), and frees `SB5` for `LDS R47` + short-flight `LDS R46`!
+        let src = ".entry loop3_reclaim\n\
+            [B------:R-:W1:Y:S04] LDS R44, [R48+0x00] ;\n\
+            [B------:R-:W1:Y:S04] LDS R45, [R48+0x20] ;\n\
+            [B------:R-:W1:Y:S04] LDS R46, [R48+0x40] ;\n\
+            [B------:R-:W1:Y:S04] LDS R47, [R48+0x60] ;\n\
+            [B------:R-:W2:Y:S04] LDS R147, [R48+0xa0] ;\n\
+            [B------:R-:W4:Y:S04] LDS R152, [R48+0xc0] ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0xa, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0xb, RZ ;\n\
+            [B-1----:R0:W3:Y:S03] MUFU.RCP R153, R44 ;\n\
+            [B------:R-:W1:Y:S04] LDS R150, [R48+0xe0] ;\n\
+            [B------:R0:W5:Y:S03] MUFU.RCP R154, R45 ;\n\
+            [B0-----:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x1, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0xc, RZ ;\n\
+            [B------:R0:W2:Y:S04] MUFU.RCP R155, R46 ;\n\
+            [B---3--:R-:W-:Y:S04] FMUL.FTZ R82, R82, R153 ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x2, RZ ;\n\
+            [B------:R-:W3:Y:S04] MUFU.RCP R156, R47 ;\n\
+            [B0-----:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x3, RZ ;\n\
+            [B-----5:R-:W-:Y:S04] FMUL.FTZ R142, R142, R154 ;\n\
+            [B--2---:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R147, R155 ;\n\
+            [B---3--:R-:W-:Y:S04] FMUL.FTZ R85, R85, R156 ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x4, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x5, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x6, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x7, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x8, RZ ;\n\
+            [B----4-:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R152, RZ ;\n\
+            [B-1----:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R150, RZ ;\n\
+            [B------:R-:W-:Y:S05] EXIT ;\n";
+        let mut insns = crate::sass_file::parse_sass_file_str_strict(src)
+            .unwrap()
+            .kernels[0]
+            .instructions
+            .clone();
+        for ins in &mut insns {
+            ins.hand_sched = false;
+        }
+        let c = crate::cfg_flow::Cfg::build(&insns);
+        let rk = |u: bool, r: u16| ((u as u16) << 9) | r;
+        let reads: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| src_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let writes: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| dest_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let guarded = vec![false; insns.len()];
+        let can_wait = vec![true; insns.len()];
+        let ltop = vec![usize::MAX; insns.len()];
+        let dram_loops = std::collections::HashSet::new();
+
+        apply_post_wait_drained_cr17_r3(
+            &mut insns,
+            None,
+            &PostR3Ctx {
+                cfg: &c,
+                reads: &reads,
+                writes: &writes,
+                guarded: &guarded,
+                can_wait: &can_wait,
+                ltop: &ltop,
+                dram_loops: &dram_loops,
+                depbar_res: 0,
+                full_post_r3: true,
+            },
+        );
+
+        assert_eq!(insns[2].ctrl.write_bar, 5, "LDS R46 must debatch onto reclaimed SB5");
+        assert_eq!(insns[3].ctrl.write_bar, 5, "LDS R47 must debatch onto reclaimed SB5");
+        assert_eq!(insns[9].ctrl.write_bar, 4, "surplus LDS R150 must merge onto pure-LDS W4");
+        assert_eq!(insns[10].ctrl.write_bar, 1, "MUFU R154 must slide cleanly onto empty SB1");
+        assert_ne!(
+            insns[13].ctrl.wait_mask & (1 << 5),
+            0,
+            "MUFU R155 must wait SB5 for LDS R46/R47"
+        );
+        let flow_def = crate::sb_flow::walk(&insns, None, false);
+        assert_eq!(flow_def.count("raw"), 0, "0 RAW: {:?}", flow_def.findings);
+        assert_eq!(flow_def.count("war"), 0, "0 WAR: {:?}", flow_def.findings);
+        let flow_rb = crate::sb_flow::walk(&insns, None, true);
+        assert_eq!(flow_rb.count("raw"), 0, "0 RAW rb: {:?}", flow_rb.findings);
+        assert_eq!(flow_rb.count("war"), 0, "0 WAR rb: {:?}", flow_rb.findings);
+    }
+}
+
+struct PostR3Ctx<'a> {
+    cfg: &'a crate::cfg_flow::Cfg,
+    reads: &'a [Vec<u16>],
+    writes: &'a [Vec<u16>],
+    guarded: &'a [bool],
+    can_wait: &'a [bool],
+    ltop: &'a [usize],
+    dram_loops: &'a std::collections::HashSet<usize>,
+    depbar_res: u8,
+    full_post_r3: bool,
+}
+
+/// True iff deferring `insns[k]`'s write-barrier wait from `old_b` to `target_w` introduces zero
+/// WAR hazards on any late-latched operand of `insns[k]` (including `R-` loads that relied on
+/// `old_b`'s earlier wait as `raw_stop`, verified under `CUBIT_VERIFY_RBPROBE=1`).
+///
+/// Any overwriter `u` in `(k + 1)..target_w` of a late operand of `insns[k]` is safe ONLY if
+/// `insns[k]` carries an independent read barrier `rb < NUM_BARRIERS && rb != old_b` that is
+/// drained by an unguarded wait (or `DEPBAR`) at or before `u`.
+fn war_safe_to_defer(
+    insns: &[Instruction],
+    table: Option<&IsaTable>,
+    k: usize,
+    target_w: usize,
+    writes: &[Vec<u16>],
+    guarded: &[bool],
+) -> bool {
+    let ins = &insns[k];
+    let op = ins.opcode.as_str();
+    let mut late: Vec<u8> = if insn_is_store(ins, table) {
+        let mut v = store_addr_gprs(ins);
+        for r in store_data_gprs(ins) {
+            if !v.contains(&r) {
+                v.push(r);
+            }
+        }
+        v
+    } else if is_warp_mma(op) {
+        mma_src_gprs(ins)
+    } else if is_long_latency(op) {
+        let mut v = load_addr_gprs(ins);
+        for r in atom_data_gprs(ins) {
+            if !v.contains(&r) {
+                v.push(r);
+            }
+        }
+        if v.is_empty() {
+            let dests = dest_gprs(ins);
+            for (u, r) in src_regs(ins) {
+                if !u && r < 255 && !dests.contains(&(r as u8)) && !v.contains(&(r as u8)) {
+                    v.push(r as u8);
+                }
+            }
+        }
+        v
+    } else if insn_needs_write_bar(ins, table, true) {
+        let dests = dest_gprs(ins);
+        let mut v = Vec::new();
+        for (u, r) in src_regs(ins) {
+            if !u && r < 255 && !dests.contains(&(r as u8)) && !v.contains(&(r as u8)) {
+                v.push(r as u8);
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    late.retain(|&r| r != 255);
+    if late.is_empty() {
+        return true;
+    }
+    let old_b = ins.ctrl.write_bar;
+    let rb = ins.ctrl.read_bar;
+    let has_safe_rb = rb < NUM_BARRIERS as u8 && rb != old_b;
+    for u in (k + 1)..target_w {
+        if crate::sync_class::never_executes(&insns[u]) {
+            continue;
+        }
+        if has_safe_rb && !guarded[u] {
+            let mut wm = insns[u].ctrl.wait_mask;
+            if insns[u].opcode == "DEPBAR" {
+                if let Some(Operand::Imm32(v)) = insns[u].operands.first() {
+                    if (0..NUM_BARRIERS as i64).contains(v) {
+                        wm |= 1 << *v;
+                    }
+                }
+            }
+            if (wm & (1 << rb)) != 0 {
+                return true;
+            }
+        }
+        if late.iter().any(|&r| writes[u].contains(&(r as u16))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Post-`wait_drained` `CR17-R3` (`CUBIT_LDS_DEBATCH=1`, gated `regcount >= 64`, SM120 G1 + A127):
+///
+/// - Phase A (`full_post_r3`): relocates short-lived `:R` barriers in `[blo..i)` that alias and
+///   prematurely cut an overlapping `LDS`/`LDSM`/`MUFU` `:W` (`@2628 :R1 -> @2631 LDS :W1`),
+///   shifting `old_b`'s wait straight to `real_c` when `i` is the sole remaining setter on `old_b`.
+/// - Phase B: full-convergence staggered-consumer de-batching onto free SBs (`LDS`/`MUFU`, plus
+///   `SHFL`/`LDC`/`LDCU` when `full_post_r3`) and strict same-pipe `LDS`/`MUFU` tail-sharing
+///   fallback under 6-SB saturation (`DRAM_W`-loop `SB5` reservation, `CR16-P0b` pipe isolation,
+///   and `CUBIT_LOAD_COVER` bare-SMEM protection preserved 100 %).
+fn apply_post_wait_drained_cr17_r3(
+    insns: &mut [Instruction],
+    table: Option<&IsaTable>,
+    ctx: &PostR3Ctx<'_>,
+) {
+    const PEND_RB: u8 = 1 << 0;
+    const PEND_LDS: u8 = 1 << 1;
+    const PEND_MUFU: u8 = 1 << 2;
+    const PEND_OTHER_WB: u8 = 1 << 3;
+    const PEND_HAND: u8 = 1 << 4;
+
+    let n = insns.len();
+    let c = ctx.cfg;
+    let reads = ctx.reads;
+    let writes = ctx.writes;
+    let guarded = ctx.guarded;
+    let can_wait = ctx.can_wait;
+    let ltop = ctx.ltop;
+    let dram_loops = ctx.dram_loops;
+    let depbar_res = ctx.depbar_res;
+    let full_post_r3 = ctx.full_post_r3;
+
+    let mut bb_starts: Vec<usize> = vec![0];
+    for k in 1..n {
+        let straight_in = c.succ[k - 1].len() == 1
+            && c.succ[k - 1][0] == k
+            && c.pred[k].len() == 1
+            && c.pred[k][0] == k - 1
+            && !is_cfg_break_op(insns[k - 1].opcode.as_str());
+        if !straight_in {
+            bb_starts.push(k);
+        }
+    }
+    bb_starts.push(n);
+
+    let est_stall_r3: Vec<usize> = (0..n)
+        .map(|k| {
+            let base = insns[k].ctrl.stall.max(1) as usize;
+            if k + 1 >= n {
+                return base;
+            }
+            let op_k = insns[k].opcode.as_str();
+            let op_next = insns[k + 1].opcode.as_str();
+            let mut est = base;
+            if !insn_needs_write_bar(&insns[k], table, true)
+                && !writes[k].is_empty()
+                && reads[k + 1].iter().any(|r| writes[k].contains(r))
+            {
+                let writes_pred = writes[k]
+                    .iter()
+                    .any(|&w| (w & 0x7fff) >= PRED_KEY && reads[k + 1].contains(&w));
+                est = est.max(if writes_pred {
+                    if is_control_flow(op_next) { 9 } else { 13 }
+                } else {
+                    4
+                });
+            }
+            let is_mem = |op: &str| {
+                matches!(
+                    op,
+                    "LDS" | "LDSM" | "STS" | "STSM" | "LDG" | "STG" | "LDL" | "STL" | "LD" | "ST" | "SHFL"
+                )
+            };
+            if is_mem(op_k) && is_mem(op_next) {
+                est = est.max(4);
+            }
+            est
+        })
+        .collect();
+
+    // Post-settle cycle estimate for flight thresholds (before `settle_recycle_drains` lowers
+    // pass-1 `S08` recycle drains back to table latency, raw `ctrl.stall` overstates short flights).
+    let settled_cyc = |insns: &[Instruction], lo: usize, hi: usize| -> usize {
+        (lo..hi)
+            .map(|j| {
+                let s = insns[j].ctrl.stall.max(1) as usize;
+                if s >= 8 && matches!(insns[j].opcode.as_str(), "LDS" | "LDSM" | "MUFU" | "SHFL") {
+                    4
+                } else {
+                    s
+                }
+            })
+            .sum()
+    };
+
+    let compute_pend_detail = |insns: &[Instruction]| -> Vec<[u8; NUM_BARRIERS]> {
+        let mut in_m = vec![[0u8; NUM_BARRIERS]; n];
+        let mut work: Vec<usize> = (0..n).collect();
+        let mut in_q = vec![true; n];
+        while let Some(u) = work.pop() {
+            in_q[u] = false;
+            let mut m = in_m[u];
+            let ins = &insns[u];
+            if !crate::sync_class::never_executes(ins) {
+                if !guarded[u] {
+                    let mut wm = ins.ctrl.wait_mask;
+                    if ins.opcode == "DEPBAR" {
+                        if let Some(Operand::Imm32(v)) = ins.operands.first() {
+                            if (0..NUM_BARRIERS as i64).contains(v) {
+                                wm |= 1 << *v;
+                            }
+                        }
+                    }
+                    for sb in 0..NUM_BARRIERS {
+                        if (wm & (1 << sb)) != 0 {
+                            m[sb] = 0;
+                        }
+                    }
+                }
+                if (ins.ctrl.write_bar as usize) < NUM_BARRIERS {
+                    let sb = ins.ctrl.write_bar as usize;
+                    let kind_bit = match ins.opcode.as_str() {
+                        "LDS" | "LDSM" => PEND_LDS,
+                        "MUFU" => PEND_MUFU,
+                        _ => PEND_OTHER_WB,
+                    };
+                    m[sb] |= kind_bit | if ins.hand_sched { PEND_HAND } else { 0 };
+                }
+                if (ins.ctrl.read_bar as usize) < NUM_BARRIERS {
+                    let sb = ins.ctrl.read_bar as usize;
+                    m[sb] |= PEND_RB | if ins.hand_sched { PEND_HAND } else { 0 };
+                }
+            }
+            for &s in &c.succ[u] {
+                let mut changed = false;
+                for sb in 0..NUM_BARRIERS {
+                    let merged = in_m[s][sb] | m[sb];
+                    if merged != in_m[s][sb] {
+                        in_m[s][sb] = merged;
+                        changed = true;
+                    }
+                }
+                if changed && !in_q[s] {
+                    in_q[s] = true;
+                    work.push(s);
+                }
+            }
+        }
+        in_m
+    };
+
+    // Earliest instruction index in `(k + 1)..=bhi` beyond which `insns[k]`'s write-barrier wait
+    // MUST NOT be deferred without exposing a preceding bare (`W-`) `LDS`/`LDSM` load covered by
+    // `k`'s in-order SMEM completion (`sb_flow::readers_bare`). Returns `bhi` when `k` covers no
+    // bare SMEM load, and `0` when `k` cannot safely preserve coverage (e.g. guarded `k` or `LDSM`
+    // covering a bare load, or a covered bare load with empty `writes`).
+    let bare_lds_cover_limit = |insns: &[Instruction], blo: usize, bhi: usize, k: usize| -> usize {
+        let opk = insns[k].opcode.as_str();
+        if !matches!(opk, "LDS" | "LDSM") {
+            return bhi;
+        }
+        let mut limit = bhi;
+        for m in (blo..k).rev() {
+            if crate::sync_class::never_executes(&insns[m]) {
+                continue;
+            }
+            let opm = insns[m].opcode.as_str();
+            if matches!(opm, "LDS" | "LDSM") {
+                if insns[m].ctrl.write_bar >= NUM_BARRIERS as u8 {
+                    if opk != "LDS" || guarded[k] || writes[m].is_empty() {
+                        return 0;
+                    }
+                    let c_m = ((k + 1)..bhi)
+                        .find(|&j| {
+                            !crate::sync_class::never_executes(&insns[j])
+                                && (reads[j].iter().any(|r| writes[m].contains(r))
+                                    || writes[j].iter().any(|w| writes[m].contains(w)))
+                        })
+                        .unwrap_or(bhi);
+                    limit = limit.min(c_m);
+                    let mut addr_gprs = load_addr_gprs(&insns[m]);
+                    addr_gprs.retain(|&r| r != 255);
+                    if !addr_gprs.is_empty()
+                        && (insns[m].ctrl.read_bar >= NUM_BARRIERS as u8
+                            || insns[m].ctrl.read_bar == insns[k].ctrl.write_bar)
+                    {
+                        if let Some(ow) = ((k + 1)..limit).find(|&j| {
+                            !crate::sync_class::never_executes(&insns[j])
+                                && addr_gprs.iter().any(|&r| writes[j].contains(&(r as u16)))
+                        }) {
+                            limit = limit.min(ow);
+                        }
+                    }
+                } else if opm == "LDS" && !guarded[m] {
+                    break;
+                }
+            }
+        }
+        limit
+    };
+
+    for win in bb_starts.windows(2) {
+        let (blo, bhi) = (win[0], win[1]);
+        if bhi - blo < 6 {
+            continue;
+        }
+        let mut touched_old: u8 = 0;
+
+        if full_post_r3 {
+            for _rpass in 0..16 {
+                let pend = compute_pend_detail(insns);
+                let mut moved_rb = false;
+                for i in blo..bhi {
+                    if insns[i].hand_sched
+                        || guarded[i]
+                        || crate::sync_class::never_executes(&insns[i])
+                        || !matches!(insns[i].opcode.as_str(), "LDS" | "LDSM" | "MUFU")
+                    {
+                        continue;
+                    }
+                    let old_b = insns[i].ctrl.write_bar;
+                    if old_b >= NUM_BARRIERS as u8 || writes[i].is_empty() {
+                        continue;
+                    }
+                    let Some(w_idx) =
+                        ((i + 1)..bhi).find(|&j| (insns[j].ctrl.wait_mask & (1 << old_b)) != 0)
+                    else {
+                        continue;
+                    };
+                    if guarded[w_idx]
+                        || !can_wait[w_idx]
+                        || insns[w_idx].hand_sched
+                        || crate::sync_class::never_executes(&insns[w_idx])
+                    {
+                        continue;
+                    }
+                    let Some(real_c) = ((i + 1)..bhi).find(|&j| {
+                        !crate::sync_class::never_executes(&insns[j])
+                            && (reads[j].iter().any(|r| writes[i].contains(r))
+                                || writes[j].iter().any(|w| writes[i].contains(w)))
+                    }) else {
+                        continue;
+                    };
+                    if real_c <= w_idx {
+                        continue;
+                    }
+                    let rbs: Vec<usize> = (blo..i)
+                        .filter(|&k| {
+                            !crate::sync_class::never_executes(&insns[k])
+                                && insns[k].ctrl.read_bar == old_b
+                        })
+                        .collect();
+                    if rbs.is_empty() || rbs.iter().any(|&k| insns[k].hand_sched) {
+                        continue;
+                    }
+                    let r_lo = rbs[0];
+                    if ((r_lo + 1)..w_idx)
+                        .any(|k| (insns[k].ctrl.wait_mask & (1 << old_b)) != 0)
+                        || (r_lo..=w_idx).any(|k| insns[k].opcode == "DEPBAR")
+                    {
+                        continue;
+                    }
+                    let in_dram_lp = r_lo < ltop.len() && dram_loops.contains(&ltop[r_lo]);
+                    let rb_pref: &[u8] = if in_dram_lp {
+                        &[0, 1, 2, 3, 4]
+                    } else {
+                        &[0, 1, 2, 3, 4, 5]
+                    };
+                    let chosen_nb = rb_pref.iter().copied().find(|&nb| {
+                        if nb == old_b
+                            || (depbar_res & (1 << nb)) != 0
+                            || pend[r_lo][nb as usize] != 0
+                        {
+                            return false;
+                        }
+                        (r_lo..=w_idx).all(|m| {
+                            insns[m].ctrl.write_bar != nb
+                                && insns[m].ctrl.read_bar != nb
+                                && (insns[m].ctrl.wait_mask & (1 << nb)) == 0
+                                && insns[m].opcode != "DEPBAR"
+                        })
+                    });
+                    let cover_lim = bare_lds_cover_limit(insns, blo, bhi, i);
+                    if let Some(nb) = chosen_nb {
+                        for &k in &rbs {
+                            insns[k].ctrl.read_bar = nb;
+                        }
+                        insns[w_idx].ctrl.wait_mask |= 1 << nb;
+                        touched_old |= 1 << old_b;
+                        let sole_on_old = pend[blo][old_b as usize] == 0
+                            && insns[i].ctrl.read_bar != old_b
+                            && real_c <= cover_lim
+                            && !guarded[real_c]
+                            && can_wait[real_c]
+                            && !insns[real_c].hand_sched
+                            && !crate::sync_class::never_executes(&insns[real_c])
+                            && war_safe_to_defer(insns, table, i, real_c, writes, guarded)
+                            && (blo..w_idx).all(|k| {
+                                k == i
+                                    || crate::sync_class::never_executes(&insns[k])
+                                    || (insns[k].ctrl.write_bar != old_b
+                                        && insns[k].ctrl.read_bar != old_b)
+                            })
+                            && ((i + 1)..real_c).all(|k| {
+                                insns[k].ctrl.write_bar != old_b
+                                    && insns[k].ctrl.read_bar != old_b
+                                    && (k == w_idx
+                                        || (insns[k].ctrl.wait_mask & (1 << old_b)) == 0)
+                                    && insns[k].opcode != "DEPBAR"
+                            });
+                        if sole_on_old {
+                            insns[w_idx].ctrl.wait_mask &= !(1 << old_b);
+                            insns[real_c].ctrl.wait_mask |= 1 << old_b;
+                        }
+                        moved_rb = true;
+                        break;
+                    } else if matches!(insns[i].opcode.as_str(), "LDS" | "LDSM")
+                        && cover_lim > w_idx
+                    {
+                        let in_dram_lp_i = i < ltop.len() && dram_loops.contains(&ltop[i]);
+                        let tail_pref: &[u8] = if in_dram_lp_i {
+                            &[4, 3, 2, 1]
+                        } else {
+                            &[5, 4, 3, 2, 1]
+                        };
+                        let lost_cyc: usize = est_stall_r3[w_idx..real_c].iter().sum();
+                        if lost_cyc >= 3 {
+                            let mut best_tail: Option<(usize, u8, bool)> = None;
+                            for &sb in tail_pref {
+                                if sb == old_b
+                                    || (depbar_res & (1 << sb)) != 0
+                                    || insns[i].ctrl.read_bar == sb
+                                    || (pend[i][sb as usize] & !PEND_LDS) != 0
+                                {
+                                    continue;
+                                }
+                                let Some(w_sb) = ((i + 1)..bhi)
+                                    .find(|&j| (insns[j].ctrl.wait_mask & (1 << sb)) != 0)
+                                else {
+                                    continue;
+                                };
+                                if guarded[w_sb]
+                                    || insns[w_sb].hand_sched
+                                    || crate::sync_class::never_executes(&insns[w_sb])
+                                    || insns[w_sb].opcode == "DEPBAR"
+                                {
+                                    continue;
+                                }
+                                let target_w = w_sb.min(real_c);
+                                if target_w <= w_idx
+                                    || target_w > cover_lim
+                                    || !war_safe_to_defer(
+                                        insns, table, i, target_w, writes, guarded,
+                                    )
+                                {
+                                    continue;
+                                }
+                                let clean_span = (i..target_w).all(|m| {
+                                    insns[m].opcode != "DEPBAR"
+                                        && insns[m].ctrl.read_bar != sb
+                                        && (insns[m].ctrl.write_bar != sb
+                                            || (!insns[m].hand_sched
+                                                && matches!(
+                                                    insns[m].opcode.as_str(),
+                                                    "LDS" | "LDSM"
+                                                )))
+                                });
+                                if !clean_span {
+                                    continue;
+                                }
+                                if w_sb > w_idx + 2 && w_sb <= real_c {
+                                    let gain: usize = est_stall_r3[w_idx..w_sb].iter().sum();
+                                    if gain >= 5 && best_tail.is_none_or(|(bg, _, _)| gain > bg) {
+                                        best_tail = Some((gain, sb, false));
+                                    }
+                                } else if w_sb > real_c
+                                    && w_sb <= real_c + 4
+                                    && !guarded[real_c]
+                                    && can_wait[real_c]
+                                    && !insns[real_c].hand_sched
+                                    && !crate::sync_class::never_executes(&insns[real_c])
+                                    && insns[real_c].opcode != "DEPBAR"
+                                {
+                                    let cut_other: usize = est_stall_r3[real_c..w_sb].iter().sum();
+                                    if cut_other + 6 < lost_cyc {
+                                        let net = lost_cyc - cut_other;
+                                        if best_tail.is_none_or(|(bg, _, _)| net > bg) {
+                                            best_tail = Some((net, sb, true));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((_, sb, add_w)) = best_tail {
+                                insns[i].ctrl.write_bar = sb;
+                                if add_w {
+                                    insns[real_c].ctrl.wait_mask |= 1 << sb;
+                                    touched_old |= 1 << sb;
+                                }
+                                touched_old |= 1 << old_b;
+                                moved_rb = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !moved_rb {
+                    break;
+                }
+            }
+        }
+
+        let max_passes = if full_post_r3 { 80 } else { 64 };
+        for _pass in 0..max_passes {
+            let pend = compute_pend_detail(insns);
+            let mut cands: Vec<(usize, usize, usize, u8, usize, usize)> = Vec::new();
+            for k in blo..bhi {
+                if insns[k].hand_sched
+                    || guarded[k]
+                    || crate::sync_class::never_executes(&insns[k])
+                {
+                    continue;
+                }
+                let opk = insns[k].opcode.as_str();
+                let eligible = if full_post_r3 {
+                    matches!(opk, "LDS" | "MUFU" | "SHFL" | "LDC" | "LDCU")
+                } else {
+                    matches!(opk, "LDS" | "MUFU")
+                };
+                if !eligible {
+                    continue;
+                }
+                let old_b = insns[k].ctrl.write_bar;
+                if old_b >= NUM_BARRIERS as u8 || writes[k].is_empty() {
+                    continue;
+                }
+                let cover_lim = bare_lds_cover_limit(insns, blo, bhi, k);
+                let Some(w_idx) =
+                    ((k + 1)..bhi).find(|&j| (insns[j].ctrl.wait_mask & (1 << old_b)) != 0)
+                else {
+                    continue;
+                };
+                if cover_lim <= w_idx {
+                    continue;
+                }
+                let Some(real_c) = ((k + 1)..bhi).find(|&j| {
+                    !crate::sync_class::never_executes(&insns[j])
+                        && (reads[j].iter().any(|r| writes[k].contains(r))
+                            || writes[j].iter().any(|w| writes[k].contains(w)))
+                }) else {
+                    continue;
+                };
+                if real_c <= w_idx
+                    || !can_wait[real_c]
+                    || insns[real_c].hand_sched
+                    || guarded[real_c]
+                {
+                    continue;
+                }
+                let eff_c = real_c.min(cover_lim);
+                if eff_c <= w_idx
+                    || !can_wait[eff_c]
+                    || insns[eff_c].hand_sched
+                    || guarded[eff_c]
+                {
+                    continue;
+                }
+                let lost_cyc: usize = est_stall_r3[w_idx..eff_c].iter().sum();
+                if lost_cyc < 3 {
+                    continue;
+                }
+                cands.push((lost_cyc, eff_c - w_idx, k, old_b, w_idx, eff_c));
+            }
+            cands.sort_by_key(|&(lc, di, k, _, _, _)| {
+                (std::cmp::Reverse(lc), std::cmp::Reverse(di), k)
+            });
+            let mut moved = false;
+            for &(lost_cyc, _, k, old_b, w_idx, real_c) in &cands {
+                if insns[k].ctrl.write_bar != old_b {
+                    continue;
+                }
+                let in_dram_lp = k < ltop.len() && dram_loops.contains(&ltop[k]);
+                let pref: &[u8] = if in_dram_lp {
+                    &[1, 2, 3, 4, 0]
+                } else {
+                    &[1, 2, 3, 4, 5, 0]
+                };
+                let chosen = if war_safe_to_defer(insns, table, k, real_c, writes, guarded) {
+                    pref.iter().copied().find(|&sb| {
+                        if sb == old_b
+                            || (depbar_res & (1 << sb)) != 0
+                            || insns[k].ctrl.read_bar == sb
+                            || pend[k][sb as usize] != 0
+                        {
+                            return false;
+                        }
+                        (k..=real_c).all(|m| {
+                            insns[m].ctrl.write_bar != sb
+                                && insns[m].ctrl.read_bar != sb
+                                && (insns[m].ctrl.wait_mask & (1 << sb)) == 0
+                                && insns[m].opcode != "DEPBAR"
+                        })
+                    })
+                } else {
+                    None
+                };
+                if let Some(sb) = chosen {
+                    insns[k].ctrl.write_bar = sb;
+                    insns[real_c].ctrl.wait_mask |= 1 << sb;
+                    touched_old |= 1 << old_b;
+                    moved = true;
+                    break;
+                }
+                if full_post_r3 && matches!(insns[k].opcode.as_str(), "LDS" | "MUFU") {
+                    let want_flag = if insns[k].opcode == "MUFU" {
+                        PEND_MUFU
+                    } else {
+                        PEND_LDS
+                    };
+                    let ok_tail_op = |op: &str| {
+                        if want_flag == PEND_MUFU {
+                            op == "MUFU"
+                        } else {
+                            matches!(op, "LDS" | "LDSM")
+                        }
+                    };
+                    let sb5_is_dram = in_dram_lp
+                        && (pend[blo][5] != 0
+                            || (blo..bhi).any(|j| {
+                                insns[j].ctrl.write_bar == 5
+                                    && !matches!(insns[j].opcode.as_str(), "LDS" | "LDSM" | "MUFU")
+                            }));
+                    let tail_pref: &[u8] = if sb5_is_dram {
+                        &[4, 3, 2, 1]
+                    } else {
+                        &[5, 4, 3, 2, 1]
+                    };
+                    let mut best_tail: Option<(usize, u8, bool)> = None;
+                    for &sb in tail_pref {
+                        if sb == old_b
+                            || (depbar_res & (1 << sb)) != 0
+                            || insns[k].ctrl.read_bar == sb
+                            || (pend[k][sb as usize] & !want_flag) != 0
+                        {
+                            continue;
+                        }
+                        let Some(w_sb) = ((k + 1)..bhi)
+                            .find(|&j| (insns[j].ctrl.wait_mask & (1 << sb)) != 0)
+                        else {
+                            continue;
+                        };
+                        if guarded[w_sb]
+                            || insns[w_sb].hand_sched
+                            || crate::sync_class::never_executes(&insns[w_sb])
+                            || insns[w_sb].opcode == "DEPBAR"
+                        {
+                            continue;
+                        }
+                        let target_w = w_sb.min(real_c);
+                        if target_w <= w_idx
+                            || !war_safe_to_defer(insns, table, k, target_w, writes, guarded)
+                        {
+                            continue;
+                        }
+                        let clean_span = (k..target_w).all(|m| {
+                            insns[m].opcode != "DEPBAR"
+                                && insns[m].ctrl.read_bar != sb
+                                && (insns[m].ctrl.write_bar != sb
+                                    || (!insns[m].hand_sched
+                                        && ok_tail_op(insns[m].opcode.as_str())))
+                        });
+                        if !clean_span {
+                            continue;
+                        }
+                        if w_sb > w_idx + 2 && w_sb <= real_c {
+                            let gain: usize = est_stall_r3[w_idx..w_sb].iter().sum();
+                            if gain >= 5 && best_tail.is_none_or(|(bg, _, _)| gain > bg) {
+                                best_tail = Some((gain, sb, false));
+                            }
+                        } else if w_sb > real_c
+                            && insns[real_c].opcode != "DEPBAR"
+                        {
+                            let cut_other: usize = est_stall_r3[real_c..w_sb].iter().sum();
+                            if w_sb <= real_c + 4 && cut_other + 6 < lost_cyc {
+                                let net = lost_cyc - cut_other;
+                                if best_tail.is_none_or(|(bg, _, _)| net > bg) {
+                                    best_tail = Some((net, sb, true));
+                                }
+                            } else if insns[k].opcode == "LDS"
+                                && w_sb <= real_c + 8
+                                && lost_cyc >= 10
+                                && settled_cyc(insns, k, w_idx) < 32
+                                && pend[blo][sb as usize] == 0
+                            {
+                                let prev_w = (blo..real_c)
+                                    .rev()
+                                    .find(|&j| (insns[j].ctrl.wait_mask & (1 << sb)) != 0)
+                                    .map_or(blo, |j| j + 1);
+                                let others_ok = (prev_w..real_c).all(|s| {
+                                    insns[s].ctrl.write_bar != sb
+                                        || (matches!(insns[s].opcode.as_str(), "LDS" | "LDSM")
+                                            && settled_cyc(insns, s, real_c) >= 36)
+                                });
+                                if others_ok && best_tail.is_none_or(|(bg, _, _)| lost_cyc > bg) {
+                                    best_tail = Some((lost_cyc, sb, true));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, sb, add_w)) = best_tail {
+                        insns[k].ctrl.write_bar = sb;
+                        if add_w {
+                            insns[real_c].ctrl.wait_mask |= 1 << sb;
+                            touched_old |= 1 << sb;
+                        }
+                        touched_old |= 1 << old_b;
+                        moved = true;
+                        break;
+                    }
+                    // Surplus-SB reclamation under 6-SB saturation: when a short-flight staggered
+                    // `LDS` (`< 32 cy`, `lost_cyc >= 10`) has no free SB or tail-share target,
+                    // merge a pure same-pipe `LDS` group `S` on `s_sb = old_b` (after `w_idx`)
+                    // into another pure same-pipe `LDS` SB `r_sb` (keeping every load in `S` at
+                    // `>= 36 cy` flight with 0 recycle) so a short single-setter producer `m` in
+                    // `(w_idx..real_c)` can slide cleanly into empty `s_sb` (`0` new `S08`),
+                    // freeing `m`'s SB for `k`.
+                    if insns[k].opcode == "LDS"
+                        && lost_cyc >= 10
+                        && settled_cyc(insns, k, w_idx) < 32
+                        && !guarded[w_idx]
+                        && !insns[w_idx].hand_sched
+                        && !crate::sync_class::never_executes(&insns[w_idx])
+                        && insns[w_idx].opcode != "DEPBAR"
+                        && insns[real_c].opcode != "DEPBAR"
+                        && war_safe_to_defer(insns, table, k, real_c, writes, guarded)
+                    {
+                        let s_sb = old_b;
+                        let s_set: Vec<usize> = ((w_idx + 1)..real_c)
+                            .filter(|&j| {
+                                !crate::sync_class::never_executes(&insns[j])
+                                    && insns[j].ctrl.write_bar == s_sb
+                            })
+                            .collect();
+                        let s_ok = !s_set.is_empty()
+                            && s_set.iter().all(|&s| {
+                                !insns[s].hand_sched
+                                    && !guarded[s]
+                                    && matches!(insns[s].opcode.as_str(), "LDS" | "LDSM")
+                            })
+                            && ((w_idx + 1)..=*s_set.last().unwrap()).all(|j| {
+                                insns[j].opcode != "DEPBAR"
+                                    && insns[j].ctrl.read_bar != s_sb
+                                    && (insns[j].ctrl.wait_mask & (1 << s_sb)) == 0
+                            });
+                        if s_ok {
+                            let s_first = s_set[0];
+                            let s_last = *s_set.last().unwrap();
+                            let w_s_opt = ((s_last + 1)..bhi)
+                                .find(|&j| (insns[j].ctrl.wait_mask & (1 << s_sb)) != 0);
+                            let next_s_use = ((s_last + 1)..bhi)
+                                .find(|&j| {
+                                    insns[j].opcode == "DEPBAR"
+                                        || insns[j].ctrl.write_bar == s_sb
+                                        || insns[j].ctrl.read_bar == s_sb
+                                        || (insns[j].ctrl.wait_mask & (1 << s_sb)) != 0
+                                })
+                                .unwrap_or(bhi);
+                            if let Some(w_s) = w_s_opt.filter(|&w| {
+                                w > real_c
+                                    && !guarded[w]
+                                    && !insns[w].hand_sched
+                                    && !crate::sync_class::never_executes(&insns[w])
+                            }) {
+                                let r_sb_opt = tail_pref.iter().copied().find(|&r_sb| {
+                                    if r_sb == s_sb || (depbar_res & (1 << r_sb)) != 0 {
+                                        return false;
+                                    }
+                                    let Some(w_r) = ((s_last + 1)..bhi)
+                                        .find(|&j| (insns[j].ctrl.wait_mask & (1 << r_sb)) != 0)
+                                    else {
+                                        return false;
+                                    };
+                                    if w_r <= real_c
+                                        || w_r > w_s
+                                        || guarded[w_r]
+                                        || insns[w_r].hand_sched
+                                        || crate::sync_class::never_executes(&insns[w_r])
+                                        || insns[w_r].opcode == "DEPBAR"
+                                    {
+                                        return false;
+                                    }
+                                    let setters_ok = s_set.iter().all(|&s| {
+                                        insns[s].ctrl.read_bar != r_sb
+                                            && (pend[s][r_sb as usize] & !PEND_LDS) == 0
+                                            && w_r <= bare_lds_cover_limit(insns, blo, bhi, s)
+                                            && settled_cyc(insns, s, w_r) >= 36
+                                    });
+                                    if !setters_ok {
+                                        return false;
+                                    }
+                                    (s_first..w_r).all(|j| {
+                                        insns[j].opcode != "DEPBAR"
+                                            && insns[j].ctrl.read_bar != r_sb
+                                            && (insns[j].ctrl.wait_mask & (1 << r_sb)) == 0
+                                            && (insns[j].ctrl.write_bar != r_sb
+                                                || (!insns[j].hand_sched
+                                                    && matches!(
+                                                        insns[j].opcode.as_str(),
+                                                        "LDS" | "LDSM"
+                                                    )))
+                                    })
+                                });
+                                if let Some(r_sb) = r_sb_opt {
+                                    let slide_opt = ((w_idx + 1)..real_c).find_map(|m| {
+                                        if insns[m].hand_sched
+                                            || guarded[m]
+                                            || crate::sync_class::never_executes(&insns[m])
+                                            || s_set.contains(&m)
+                                            || matches!(
+                                                insns[m].opcode.as_str(),
+                                                "LDG" | "LDGX" | "LDGSTS" | "LD"
+                                            )
+                                        {
+                                            return None;
+                                        }
+                                        let m_sb = insns[m].ctrl.write_bar;
+                                        if m_sb >= NUM_BARRIERS as u8
+                                            || m_sb == s_sb
+                                            || m_sb == r_sb
+                                            || (depbar_res & (1 << m_sb)) != 0
+                                            || (sb5_is_dram && m_sb == 5)
+                                            || insns[m].ctrl.read_bar == s_sb
+                                            || insns[k].ctrl.read_bar == m_sb
+                                            || pend[k][m_sb as usize] != 0
+                                        {
+                                            return None;
+                                        }
+                                        let w_m = ((m + 1)..bhi)
+                                            .find(|&j| (insns[j].ctrl.wait_mask & (1 << m_sb)) != 0)?;
+                                        if w_m >= next_s_use
+                                            || guarded[w_m]
+                                            || insns[w_m].hand_sched
+                                            || crate::sync_class::never_executes(&insns[w_m])
+                                            || insns[w_m].opcode == "DEPBAR"
+                                        {
+                                            return None;
+                                        }
+                                        let hi_m = real_c.max(w_m);
+                                        let m_sb_sole = (k..=hi_m).all(|j| {
+                                            insns[j].opcode != "DEPBAR"
+                                                && insns[j].ctrl.read_bar != m_sb
+                                                && (insns[j].ctrl.write_bar != m_sb || j == m)
+                                                && ((insns[j].ctrl.wait_mask & (1 << m_sb)) == 0
+                                                    || j == w_m)
+                                        });
+                                        let s_sb_empty = (m..=w_m).all(|j| {
+                                            insns[j].opcode != "DEPBAR"
+                                                && insns[j].ctrl.read_bar != s_sb
+                                                && (insns[j].ctrl.write_bar != s_sb
+                                                    || s_set.contains(&j))
+                                                && (insns[j].ctrl.wait_mask & (1 << s_sb)) == 0
+                                        });
+                                        if m_sb_sole && s_sb_empty {
+                                            Some((m, m_sb, w_m))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    if let Some((m, m_sb, w_m)) = slide_opt {
+                                        for &s in &s_set {
+                                            insns[s].ctrl.write_bar = r_sb;
+                                        }
+                                        insns[m].ctrl.write_bar = s_sb;
+                                        insns[w_m].ctrl.wait_mask &= !(1 << m_sb);
+                                        insns[w_m].ctrl.wait_mask |= 1 << s_sb;
+                                        insns[k].ctrl.write_bar = m_sb;
+                                        insns[real_c].ctrl.wait_mask |= 1 << m_sb;
+                                        touched_old |= (1 << old_b) | (1 << m_sb);
+                                        moved = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        if touched_old != 0 {
+            let pend = compute_pend_detail(insns);
+            for sb in 0..NUM_BARRIERS as u8 {
+                let bit = 1u8 << sb;
+                if (touched_old & bit) == 0 || pend[blo][sb as usize] != 0 {
+                    continue;
+                }
+                for j in blo..bhi {
+                    if !insns[j].hand_sched
+                        && (insns[j].ctrl.wait_mask & bit) != 0
+                        && pend[j][sb as usize] == 0
+                    {
+                        insns[j].ctrl.wait_mask &= !bit;
+                    }
+                }
+            }
+        }
     }
 }
