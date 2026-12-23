@@ -368,6 +368,12 @@ pub fn max_gpr_count(insns: &[Instruction]) -> usize {
 ///    Sparse-MMA ALU-dominated loops (`< 8 %` MMA density) stay on baseline yields (`CR15-R4`).
 /// 3. Higher-occupancy long tensor loops (`max_regs < 148`, `tloop_words > 512`): keep baseline yields.
 ///
+/// `sm_103a` `tcgen05` (`UTCHMMA`/`UTCQMMA`/`UTCOMMA`) compatibility: `apply_auto` inspects ONLY
+/// warp-synchronous `HMMA`/`QMMA`/`IMMA`/`DMMA` loops (`sp::is_warp_mma`), so `tcgen05` loops on
+/// `sm_103a` are untouched (clean no-op) under `CUBIT_TENSOR_YIELD=auto` (never setting `Y=1` on
+/// `stall >= 12` or `UP0..UP6` holds). Callers using `sb_kind=wide` + `sched2_pace=tensor` +
+/// `tensor_yield=auto` must omit `flag_rule` (which remains fail-closed against `tensor_yield`).
+///
 /// Returns `(selected_mode, set_count, cleared_count)`.
 pub fn apply_auto(insns: &mut [Instruction], keep: &[bool]) -> (Option<Mode>, usize, usize) {
     if !insns.iter().any(|w| sp::is_warp_mma(w.opcode.as_str())) {

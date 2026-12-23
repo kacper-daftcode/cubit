@@ -37,6 +37,7 @@ pub(crate) struct LegalityCheck {
     pub store_paths: Vec<store_paths::StorePathFinding>,
     pub viol: Vec<dep_stall::Violation>,
     pub blind: Vec<(usize, &'static str)>,
+    pub opex_y1_stall_ge12: Vec<usize>,
 }
 
 /// Run the three read-only legality checks once on a shared `store_paths::Flow`.
@@ -64,7 +65,8 @@ pub(crate) fn check_typed_with_dep_verified(
         dep_stall::check(insns, dep_table)
     };
     let blind = dep_stall::blind_spots(insns);
-    LegalityCheck { rep, sb, store_paths, viol, blind }
+    let opex_y1_stall_ge12 = opex_y1_stall_ge12(insns);
+    LegalityCheck { rep, sb, store_paths, viol, blind, opex_y1_stall_ge12 }
 }
 
 /// Environment-free variant of [`report`] taking explicit `sync_classes` and `include_flow`
@@ -274,6 +276,7 @@ fn format_report_inner(
             "findings": rfc_hazards
                 .into_iter()
                 .map(|f| json!({
+                    "kind": f.kind,
                     "severity": f.severity,
                     "flagged": f.flagged,
                     "slot": f.slot,
@@ -367,10 +370,132 @@ fn format_report_inner(
             }))
             .collect::<Vec<_>>());
     }
+    if !data.opex_y1_stall_ge12.is_empty() {
+        line["opex_y1_stall_ge12"] = json!({
+            "count": data.opex_y1_stall_ge12.len(),
+            "findings": data
+                .opex_y1_stall_ge12
+                .iter()
+                .map(|&i| json!({
+                    "severity": "error",
+                    "at": i,
+                    "stall": insns[i].ctrl.stall,
+                    "hand_sched": insns[i].hand_sched,
+                    "text": text(insns, i),
+                    "note": "RD9 P0: [Y=1, S12..S15] collapses to <=1c (S12..S13) or 2..7c (S14..S15 at W=32) on sm_103a and is illegal OPEX on sm_120; enforce Y=0 whenever stall >= 12",
+                }))
+                .collect::<Vec<_>>(),
+        });
+    }
+    let wx_s01 = wx_yield_s01_to_wait_hazards(insns);
+    if !wx_s01.is_empty() {
+        line["wx_yield_s01_hazards"] = json!(wx_s01
+            .into_iter()
+            .map(|f| json!({
+                "severity": f.severity,
+                "producer": f.producer,
+                "waiter": f.waiter,
+                "bar": f.bar,
+                "is_read_bar": f.is_read_bar,
+                "producer_text": text(insns, f.producer),
+                "waiter_text": text(insns, f.waiter),
+                "note": "RD8 P0 universal Blackwell scoreboard law: [Wx/Rx:Y:S01] -> [Bx] fails 0.0% across S2UR/LDCU/S2R/LDS/LDG/MUFU/SHFL; clear Y (S01:-) or raise to >= S02:Y",
+            }))
+            .collect::<Vec<_>>());
+    }
+    let depbar_viol = depbar_stall_floor_violations(insns);
+    if !depbar_viol.is_empty() {
+        line["depbar_stall_violations"] = json!(depbar_viol
+            .into_iter()
+            .map(|f| json!({
+                "severity": f.severity,
+                "at": f.at,
+                "stall": f.stall,
+                "yield_flag": f.yield_flag,
+                "text": text(insns, f.at),
+                "note": "RD8 P0: DEPBAR.LE requires stall >= 4 unconditionally for BOTH Y=0 and Y=1 (S03:Y corrupts 12.5-48.8% SM120 / 38.1-55.0% sm_103a at W=32)",
+            }))
+            .collect::<Vec<_>>());
+    }
+    let sb54 = scoreboard_54_overflow_warnings(insns);
+    if !sb54.is_empty() {
+        line["scoreboard_54_overflow"] = json!(sb54
+            .into_iter()
+            .map(|f| json!({
+                "severity": f.severity,
+                "at": f.at,
+                "bar": f.bar,
+                "count": f.count,
+                "text": text(insns, f.at),
+                "note": "RD8: hardware scoreboard SB0..SB5 saturates at counter depth 54 (0x36) consecutive unwaited increments",
+            }))
+            .collect::<Vec<_>>());
+    }
+    let bypass_waw = ldgsts_bypass_waw_hazards(insns);
+    if !bypass_waw.is_empty() {
+        line["ldgsts_bypass_waw"] = json!(bypass_waw
+            .into_iter()
+            .map(|f| json!({
+                "severity": f.severity,
+                "ldgsts_at": f.ldgsts_at,
+                "depbar_at": f.depbar_at,
+                "sb": f.sb,
+                "wait_group": f.wait_group,
+                "ldgsts_text": text(insns, f.ldgsts_at),
+                "depbar_text": text(insns, f.depbar_at),
+                "note": "RD8 P0: single-buffered loop-invariant LDGSTS.E.BYPASS with DEPBAR.LE wait_group >= 1 corrupts 100% (4,096/4,096) overlapping SMEM words; double-buffer >= imm+1 slots or drain with DEPBAR.LE SBx, 0",
+            }))
+            .collect::<Vec<_>>());
+    }
+    let s2ur_hits = s2ur_nonuniform_sr_hazards(insns);
+    if !s2ur_hits.is_empty() {
+        line["s2ur_hazards"] = json!(s2ur_hits
+            .into_iter()
+            .map(|f| json!({
+                "severity": f.severity,
+                "kind": f.kind,
+                "at": f.at,
+                "sr": f.sr,
+                "reader": f.reader,
+                "text": text(insns, f.at),
+                "reader_text": f.reader.map(|j| text(insns, j)),
+                "note": "RD8 P0: S2UR reading non-uniform SRs (SR_TID.*/SR_LANEID/SR_VIRTID) silently returns 0 on SM120 & sm_103a; valid CTA-uniform S2UR requires a hardware Wx -> Bx completion barrier",
+            }))
+            .collect::<Vec<_>>());
+    }
+    let lds_war = unwaited_lds_addr_overwrites(insns);
+    if !lds_war.is_empty() {
+        line["lds_addr_war"] = json!(lds_war
+            .into_iter()
+            .map(|f| json!({
+                "severity": f.severity,
+                "lds_at": f.lds_at,
+                "overwriter_at": f.overwriter_at,
+                "register": format!("R{}", f.reg),
+                "lds_text": text(insns, f.lds_at),
+                "overwriter_text": text(insns, f.overwriter_at),
+                "note": "RD8 P0: universal post-FIFO LDS_ADDR WAR on BOTH SM120 & sm_103a (320/320 corruptions through S12 behind slow MIO ops); attach Rx on LDS and wait Bx before overwriting address GPR",
+            }))
+            .collect::<Vec<_>>());
+    }
     if crate::sched_config::energy_hints_enabled() {
         let advs = energy_advisories(insns, &dep_table.arch);
         if !advs.is_empty() {
             line["energy_advisories"] = json!(advs);
+        }
+        let y0_s01 = y0_s01_floor_warnings(insns);
+        if !y0_s01.is_empty() {
+            line["y0_s01_floor_warnings"] = json!(y0_s01
+                .into_iter()
+                .map(|(start, end, count)| json!({
+                    "severity": "info",
+                    "start": start,
+                    "end": end,
+                    "count": count,
+                    "text": text(insns, start),
+                    "note": "RD8 P1: [Y=0, S01] enforces a universal 2.000c per-warp re-issue floor across all pipes (-50% solo FFMA/FADD); set Y=1 inside compute bursts",
+                }))
+                .collect::<Vec<_>>());
         }
     }
     line
@@ -564,9 +689,11 @@ pub fn ffma2_reuse_without_yield(insns: &[Instruction]) -> Vec<usize> {
 }
 
 /// One finding of Blackwell's universal zero-write-snoop 6-entry `(3 ports x 2 banks R%2)`
-/// Register File Cache (RFC) hazard linter (RD7 #024).
+/// Register File Cache (RFC) hazard linter (RD7 #024 + RD8 predicated RFC semantics).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RfcHazardFinding {
+    /// Finding kind: `"zero_write_snoop"` (RD7) or `"predicated_d8_reuse_clear"` (RD8).
+    pub kind: &'static str,
     /// Instruction index that cached `reg` via `.reuse` with `hi[45] == 1` (`yield_flag == true`).
     pub flagged: usize,
     /// Operand source slot `p` in `{0, 1, 2}` (`A / B / C`).
@@ -586,7 +713,8 @@ pub struct RfcHazardFinding {
     /// True if `writer` is a variable-latency pipe (`LDS`, `LDG`, `SHFL`, `MUFU`, ...).
     pub var_lat_writer: bool,
     /// `"error"` when `stall_since_write >= 6 || var_lat_writer` (guaranteed silent stale on
-    /// SM120 & sm_103a); `"warn"` when `stall_since_write < 6` (forwarding-masked, brittle).
+    /// SM120 & sm_103a); `"warn"` when `stall_since_write < 6` (forwarding-masked, brittle) or
+    /// for `"predicated_d8_reuse_clear"`.
     pub severity: &'static str,
 }
 
@@ -595,6 +723,7 @@ struct RfcEntry {
     reg: u8,
     flagged: usize,
     stale_writer: Option<(usize, u32, bool)>,
+    predicated_reuse: bool,
 }
 
 fn is_var_latency_pipe(op: &str) -> bool {
@@ -818,10 +947,18 @@ fn is_rfc_block_reset_op(op: &str) -> bool {
     )
 }
 
-/// P0 Soundness Linter (RD7 #024): models Blackwell's 6-entry `(3 ports x 2 banks R%2)` RFC
-/// with ZERO hardware write-snooping across ALL execution pipes (`MOV`, `FADD`, `FFMA`, `IADD3`,
-/// `IMAD`, `LDS`, `SHFL`, `MUFU`, and self-overwriting `OP Rd, Rd.reuse, ...`), exact `(p, R%2)`
-/// read-eviction, and unconditional RFC flush on `hi[45] == 0` (`!ctrl.yield_flag`, even at W=1).
+/// P0 Soundness Linter (RD7 #024 + RD8 Front U C1-C4): models Blackwell's SMSP-shared,
+/// warp-switch-flushed 6-entry `(3 ports x 2 banks R%2)` RFC with:
+/// - ZERO hardware write-snooping across ALL execution pipes (`MOV`, `FADD`, `FFMA`, `IADD3`,
+///   `IMAD`, `LDS`, `SHFL`, `MUFU`, and self-overwriting `OP Rd, Rd.reuse, ...`);
+/// - exact `(p, R%2)` read-eviction;
+/// - unconditional RFC flush on `hi[45] == 0` (`!ctrl.yield_flag`, even at W=1 and even on `@!PT`),
+///   and SMSP warp-switch flush on `BAR`/`WARPSYNC` (while `:Y:S01` back-to-back does NOT flush
+///   even at W=32 due to GTO stickiness);
+/// - predicated RFC semantics (`SM120 == sm_103a`): conservative may-allocate & may-poison-on-write
+///   (`>= 1/32` lanes poisons `32/32` warps via GTO `:Y:S01`), plus `"predicated_d8_reuse_clear"`
+///   warning when conditionally predicated `@P`/`@!P` carries `.reuse` or sits between a `.reuse`
+///   producer and consumer on the same `(slot, bank)` (`0/32` clears `(port, bank)` even with `.reuse`).
 pub fn rfc_zero_write_snoop_hazard(insns: &[Instruction]) -> Vec<RfcHazardFinding> {
     let targets = branch_target_addrs(insns);
     let mut rfc: [[Option<RfcEntry>; 2]; 3] = Default::default();
@@ -832,56 +969,89 @@ pub fn rfc_zero_write_snoop_hazard(insns: &[Instruction]) -> Vec<RfcHazardFindin
             rfc = Default::default();
         }
 
-        // Phase A — Source Reads (at issue of `i`)
-        let slots = rfc_source_gpr_slots(ins);
-        for (p, &(opt_r, ru)) in slots.iter().enumerate() {
-            if let Some(r) = opt_r {
-                let b = (r % 2) as usize;
-                if let Some(e) = rfc[p][b] {
-                    if e.reg == r {
-                        if let Some((writer, dist, var_lat)) = e.stale_writer {
-                            let severity = if dist >= 6 || var_lat { "error" } else { "warn" };
-                            findings.push(RfcHazardFinding {
-                                flagged: e.flagged,
-                                slot: p as u8,
-                                bank: b as u8,
-                                reg: r,
-                                writer,
-                                reader: i,
-                                stall_since_write: dist,
-                                self_overwrite: writer == e.flagged,
-                                var_lat_writer: var_lat,
-                                severity,
-                            });
+        let never_exec = crate::sync_class::never_executes(ins);
+        let is_cond_pred = !never_exec && ins.guard.as_ref().is_some_and(|g| g.pred < 7);
+
+        // Phase A — Source Reads (at issue of `i`; skipped on @!PT / @!UPT)
+        if !never_exec {
+            let slots = rfc_source_gpr_slots(ins);
+            for (p, &(opt_r, ru)) in slots.iter().enumerate() {
+                if let Some(r) = opt_r {
+                    let b = (r % 2) as usize;
+                    if let Some(e) = rfc[p][b] {
+                        if e.reg == r {
+                            if let Some((writer, dist, var_lat)) = e.stale_writer {
+                                let severity = if dist >= 6 || var_lat { "error" } else { "warn" };
+                                findings.push(RfcHazardFinding {
+                                    kind: "zero_write_snoop",
+                                    flagged: e.flagged,
+                                    slot: p as u8,
+                                    bank: b as u8,
+                                    reg: r,
+                                    writer,
+                                    reader: i,
+                                    stall_since_write: dist,
+                                    self_overwrite: writer == e.flagged,
+                                    var_lat_writer: var_lat,
+                                    severity,
+                                });
+                            } else if e.predicated_reuse {
+                                findings.push(RfcHazardFinding {
+                                    kind: "predicated_d8_reuse_clear",
+                                    flagged: e.flagged,
+                                    slot: p as u8,
+                                    bank: b as u8,
+                                    reg: r,
+                                    writer: e.flagged,
+                                    reader: i,
+                                    stall_since_write: 0,
+                                    self_overwrite: false,
+                                    var_lat_writer: false,
+                                    severity: "warn",
+                                });
+                            }
                         }
                     }
-                }
-                // Exact (p, b) Read-Eviction / Latch Update
-                if ru && ins.ctrl.yield_flag {
-                    rfc[p][b] = Some(RfcEntry {
-                        reg: r,
-                        flagged: i,
-                        stale_writer: None,
-                    });
-                } else {
-                    rfc[p][b] = None;
+                    // Exact (p, b) Read-Eviction / Latch Update
+                    if ru && ins.ctrl.yield_flag {
+                        rfc[p][b] = Some(RfcEntry {
+                            reg: r,
+                            flagged: i,
+                            stale_writer: None,
+                            predicated_reuse: is_cond_pred,
+                        });
+                    } else if is_cond_pred {
+                        // 0/32 clears (port, bank) even with .reuse (d8); mark any matching armed slot.
+                        if let Some(mut prev) = rfc[p][b] {
+                            if prev.reg == r && prev.stale_writer.is_none() {
+                                prev.predicated_reuse = true;
+                                rfc[p][b] = Some(prev);
+                            } else {
+                                rfc[p][b] = None;
+                            }
+                        }
+                    } else {
+                        rfc[p][b] = None;
+                    }
                 }
             }
         }
 
-        // Phase B — Unconditional hi[45] == 0 Flush (even at W=1)
+        // Phase B — Unconditional hi[45] == 0 Flush (even at W=1 and even on @!PT)
         if !ins.ctrl.yield_flag {
             rfc = Default::default();
         }
 
-        // Phase C — Destination Writes (ZERO Write-Snoop across ALL pipes!)
-        let var_lat = is_var_latency_pipe(&ins.opcode);
-        for rd in rfc_written_gprs(ins) {
-            let b = (rd % 2) as usize;
-            for slot_entries in &mut rfc {
-                if let Some(e) = &mut slot_entries[b] {
-                    if e.reg == rd && e.stale_writer.is_none() {
-                        e.stale_writer = Some((i, 0, var_lat));
+        // Phase C — Destination Writes (ZERO Write-Snoop across ALL pipes; skipped on @!PT)
+        if !never_exec {
+            let var_lat = is_var_latency_pipe(&ins.opcode);
+            for rd in rfc_written_gprs(ins) {
+                let b = (rd % 2) as usize;
+                for slot_entries in &mut rfc {
+                    if let Some(e) = &mut slot_entries[b] {
+                        if e.reg == rd && e.stale_writer.is_none() {
+                            e.stale_writer = Some((i, 0, var_lat));
+                        }
                     }
                 }
             }
@@ -897,7 +1067,7 @@ pub fn rfc_zero_write_snoop_hazard(insns: &[Instruction]) -> Vec<RfcHazardFindin
             }
         }
 
-        if is_rfc_block_reset_op(&ins.opcode) {
+        if !never_exec && is_rfc_block_reset_op(&ins.opcode) {
             rfc = Default::default();
         }
     }
@@ -1299,6 +1469,538 @@ pub fn energy_advisories(insns: &[Instruction], arch: &str) -> Vec<Value> {
         }
     }
 
+    out
+}
+
+// ───────────────────────── RD8 & RD9 P0/P1 Soundness Linters (A130) ─────────────────────────
+
+/// P0 Soundness Linter (RD9): detect ANY instruction (including `hand_sched`) with
+/// `stall >= 12 && yield_flag`. On `sm_103a`, `[Y=1, S12..S13]` collapses to `<= 1c` and
+/// `[Y=1, S14..S15]` collapses to `2..7c` at `W=32`; on `sm_120`, `S12..S15` with `Y=1` is illegal OPEX.
+pub fn opex_y1_stall_ge12(insns: &[Instruction]) -> Vec<usize> {
+    insns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ins)| (ins.ctrl.stall >= 12 && ins.ctrl.yield_flag).then_some(i))
+        .collect()
+}
+
+/// One finding of Blackwell's universal `[Wx/Rx:Y:S01] -> [Bx]` scoreboard hazard (RD8 Front U C12 / T C8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WxS01Finding {
+    pub producer: usize,
+    pub waiter: usize,
+    pub bar: u8,
+    pub is_read_bar: bool,
+    pub severity: &'static str,
+}
+
+fn depbar_waits_sb(ins: &Instruction, bar: u8) -> bool {
+    ins.opcode == "DEPBAR"
+        && matches!(ins.operands.first(), Some(crate::ir::Operand::Imm32(sb)) if *sb == bar as i64)
+}
+
+/// P0 Soundness Linter (RD8): universal `[Wx:Y:S01] -> [Bx]` (and `[Rx:Y:S01] -> [Bx]`) ban
+/// across ALL producers (`S2UR`, `LDCU`, `S2R`, `LDS`, `LDG`, `MUFU`, `SHFL`, etc.), running
+/// unconditionally without requiring `DepLatTable`.
+pub fn wx_yield_s01_to_wait_hazards(insns: &[Instruction]) -> Vec<WxS01Finding> {
+    let mut addr_to_idx = std::collections::HashMap::with_capacity(insns.len());
+    for (idx, ins) in insns.iter().enumerate() {
+        addr_to_idx.insert(ins.addr, idx);
+    }
+    let mut out = Vec::new();
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins)
+            || !ins.ctrl.yield_flag
+            || ins.ctrl.stall != 1
+        {
+            continue;
+        }
+        let mut bars: Vec<(u8, bool)> = Vec::new();
+        if ins.ctrl.write_bar < 6 {
+            bars.push((ins.ctrl.write_bar, false));
+        }
+        if ins.ctrl.read_bar < 6 && ins.ctrl.read_bar != ins.ctrl.write_bar {
+            bars.push((ins.ctrl.read_bar, true));
+        }
+        if bars.is_empty() {
+            continue;
+        }
+        let uncond_transfer = matches!(
+            ins.opcode.as_str(),
+            "EXIT" | "RET" | "BRA" | "JMP" | "BRX" | "JMX" | "BRXU" | "JMXU"
+        ) && ins.guard.as_ref().is_none_or(|g| g.pred >= 7)
+            && !ins.operands.iter().any(|o| {
+                matches!(
+                    o,
+                    crate::ir::Operand::Pred { num, .. } | crate::ir::Operand::UPred { num, .. }
+                        if *num < 7
+                )
+            });
+        let mut succs: Vec<usize> = Vec::new();
+        if !uncond_transfer && i + 1 < insns.len() {
+            succs.push(i + 1);
+        }
+        for op in &ins.operands {
+            if let crate::ir::Operand::BranchTarget(addr) = *op {
+                if let Some(&tidx) = addr_to_idx.get(&addr) {
+                    if !succs.contains(&tidx) {
+                        succs.push(tidx);
+                    }
+                }
+            }
+        }
+        for j in succs {
+            if crate::sync_class::never_executes(&insns[j]) {
+                continue;
+            }
+            for &(bar, is_read_bar) in &bars {
+                let waits = ((insns[j].ctrl.wait_mask >> bar) & 1 != 0)
+                    || depbar_waits_sb(&insns[j], bar);
+                if waits {
+                    out.push(WxS01Finding {
+                        producer: i,
+                        waiter: j,
+                        bar,
+                        is_read_bar,
+                        severity: "error",
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One finding of the unconditional `DEPBAR` `stall >= 4` floor (RD8 Front T C8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepbarViolation {
+    pub at: usize,
+    pub stall: u8,
+    pub yield_flag: bool,
+    pub severity: &'static str,
+}
+
+/// P0 Soundness Linter (RD8): flags any `DEPBAR` instruction with `ctrl.stall < 4` for BOTH
+/// `Y=0` and `Y=1`.
+pub fn depbar_stall_floor_violations(insns: &[Instruction]) -> Vec<DepbarViolation> {
+    insns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ins)| {
+            if !crate::sync_class::never_executes(ins)
+                && ins.opcode == "DEPBAR"
+                && ins.ctrl.stall < 4
+            {
+                Some(DepbarViolation {
+                    at: i,
+                    stall: ins.ctrl.stall,
+                    yield_flag: ins.ctrl.yield_flag,
+                    severity: "error",
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// One finding of Blackwell's `6 x 54 (0x36)` scoreboard counter overflow check (RD8 Front T C4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SbOverflowFinding {
+    pub at: usize,
+    pub bar: u8,
+    pub count: usize,
+    pub severity: &'static str,
+}
+
+/// Advisory Soundness Linter (RD8): warns when consecutive unwaited increments on any hardware
+/// scoreboard `SB0..SB5` exceed its exact counter depth of `54 (0x36)`.
+pub fn scoreboard_54_overflow_warnings(insns: &[Instruction]) -> Vec<SbOverflowFinding> {
+    const SB_DEPTH: usize = 54;
+    let targets = branch_target_addrs(insns);
+    let mut counts = [0usize; 6];
+    let mut reported = [false; 6];
+    let mut out = Vec::new();
+
+    for (i, ins) in insns.iter().enumerate() {
+        if i > 0 && targets.contains(&ins.addr) {
+            counts = [0; 6];
+            reported = [false; 6];
+        }
+        if crate::sync_class::never_executes(ins) {
+            continue;
+        }
+        for b in 0..6u8 {
+            if (ins.ctrl.wait_mask >> b) & 1 != 0 {
+                counts[b as usize] = 0;
+                reported[b as usize] = false;
+            }
+        }
+        if ins.opcode == "DEPBAR" {
+            if let Some(crate::ir::Operand::Imm32(sb)) = ins.operands.first() {
+                if (0..6).contains(sb) {
+                    let threshold = match ins.operands.get(1) {
+                        Some(crate::ir::Operand::Imm32(v)) if *v >= 0 => *v as usize,
+                        _ => 0,
+                    };
+                    let idx = *sb as usize;
+                    counts[idx] = counts[idx].min(threshold);
+                    if counts[idx] <= SB_DEPTH {
+                        reported[idx] = false;
+                    }
+                }
+            }
+        }
+        let wb = ins.ctrl.write_bar;
+        if wb < 6 {
+            let idx = wb as usize;
+            counts[idx] += 1;
+            if counts[idx] > SB_DEPTH && !reported[idx] {
+                reported[idx] = true;
+                out.push(SbOverflowFinding {
+                    at: i,
+                    bar: wb,
+                    count: counts[idx],
+                    severity: "warn",
+                });
+            }
+        }
+        let rb = ins.ctrl.read_bar;
+        if rb < 6 && rb != wb {
+            let idx = rb as usize;
+            counts[idx] += 1;
+            if counts[idx] > SB_DEPTH && !reported[idx] {
+                reported[idx] = true;
+                out.push(SbOverflowFinding {
+                    at: i,
+                    bar: rb,
+                    count: counts[idx],
+                    severity: "warn",
+                });
+            }
+        }
+        if matches!(ins.opcode.as_str(), "BAR" | "BARRIER" | "EXIT" | "RET") {
+            counts = [0; 6];
+            reported = [false; 6];
+        }
+    }
+    out
+}
+
+/// One finding of single-buffered `LDGSTS.E.BYPASS` `wait_group >= 1` SMEM-WAW corruption (RD8 Front S C8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LdgstsWawFinding {
+    pub ldgsts_at: usize,
+    pub depbar_at: usize,
+    pub sb: u8,
+    pub wait_group: u32,
+    pub severity: &'static str,
+}
+
+/// P0 Soundness Linter (RD8): detects loops containing `LDGSTS.E.BYPASS` + `DEPBAR.LE SBx, imm`
+/// (`imm >= 1`) where the SMEM destination is loop-invariant (not ring/XOR-buffered with
+/// `>= imm + 1` disjoint slots) and no `DEPBAR.LE SBx, 0` drains before overwrite.
+pub fn ldgsts_bypass_waw_hazards(insns: &[Instruction]) -> Vec<LdgstsWawFinding> {
+    use crate::ir::Operand;
+    let mut addr_to_idx = std::collections::HashMap::with_capacity(insns.len());
+    for (idx, ins) in insns.iter().enumerate() {
+        addr_to_idx.insert(ins.addr, idx);
+    }
+    let mut out = Vec::new();
+    let mut seen_pairs = std::collections::BTreeSet::new();
+
+    for (br_idx, ins) in insns.iter().enumerate() {
+        if !matches!(ins.opcode.as_str(), "BRA" | "JMP") {
+            continue;
+        }
+        let target_idx = ins.operands.iter().find_map(|o| match *o {
+            Operand::BranchTarget(addr) => addr_to_idx.get(&addr).copied(),
+            Operand::Imm32(addr) if addr >= 0 => addr_to_idx.get(&(addr as u32)).copied(),
+            _ => None,
+        });
+        let Some(top) = target_idx else { continue };
+        if top > br_idx {
+            continue;
+        }
+        let mut ldgsts_sites: Vec<(usize, Option<u8>, Option<u8>, i64)> = Vec::new();
+        let mut depbars: Vec<(usize, u8, i64)> = Vec::new();
+        for (k, w) in insns.iter().enumerate().take(br_idx + 1).skip(top) {
+            if crate::sync_class::never_executes(w) {
+                continue;
+            }
+            if w.opcode == "LDGSTS"
+                && (w.modifiers.iter().any(|m| m == ".BYPASS")
+                    || w.opcode_full.contains(".BYPASS"))
+            {
+                if let Some(Operand::Addr { base_reg, ur_reg, offset, .. }) = w.operands.first() {
+                    ldgsts_sites.push((k, *base_reg, *ur_reg, *offset));
+                }
+            } else if w.opcode == "DEPBAR" {
+                if let Some(Operand::Imm32(sb)) = w.operands.first() {
+                    if (0..6).contains(sb) {
+                        let imm = match w.operands.get(1) {
+                            Some(Operand::Imm32(v)) => *v,
+                            _ => 0,
+                        };
+                        depbars.push((k, *sb as u8, imm));
+                    }
+                }
+            }
+        }
+        if ldgsts_sites.is_empty() || depbars.is_empty() {
+            continue;
+        }
+        let distinct_slots: std::collections::BTreeSet<(Option<u8>, Option<u8>, i64)> =
+            ldgsts_sites.iter().map(|&(_, r, u, o)| (r, u, o)).collect();
+        let mut written_regs = std::collections::HashSet::new();
+        let mut written_uregs = std::collections::HashSet::new();
+        for w in insns.iter().take(br_idx + 1).skip(top) {
+            if crate::sync_class::never_executes(w) {
+                continue;
+            }
+            for (is_u, k) in sp::dest_regs_plain(w) {
+                if is_u && k < 255 {
+                    written_uregs.insert(k as u8);
+                } else if !is_u && k < 255 {
+                    written_regs.insert(k as u8);
+                }
+            }
+        }
+        let any_addr_mutated = ldgsts_sites.iter().any(|&(_, r, u, _)| {
+            r.is_some_and(|reg| reg < 255 && written_regs.contains(&reg))
+                || u.is_some_and(|ur| ur < 255 && written_uregs.contains(&ur))
+        });
+        if any_addr_mutated {
+            continue;
+        }
+        for &(dep_idx, sb, imm) in &depbars {
+            if imm < 1 || imm == 0x36 {
+                continue;
+            }
+            let has_full_drain = depbars.iter().any(|&(_, s2, i2)| s2 == sb && i2 == 0);
+            if has_full_drain {
+                continue;
+            }
+            if distinct_slots.len() >= (imm as usize + 1) {
+                continue;
+            }
+            let ldgsts_at = ldgsts_sites[0].0;
+            if seen_pairs.insert((ldgsts_at, dep_idx)) {
+                out.push(LdgstsWawFinding {
+                    ldgsts_at,
+                    depbar_at: dep_idx,
+                    sb,
+                    wait_group: imm as u32,
+                    severity: "error",
+                });
+            }
+        }
+    }
+    out
+}
+
+/// One finding of the `S2UR` non-uniform SR / missing-barrier soundness check (RD8 Front U C12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S2urHazard {
+    pub at: usize,
+    pub kind: &'static str,
+    pub sr: Option<String>,
+    pub reader: Option<usize>,
+    pub severity: &'static str,
+}
+
+fn s2ur_nonuniform_sr_name(ins: &Instruction) -> Option<&'static str> {
+    const BAD_SRS: [&str; 5] = ["SR_TID.X", "SR_TID.Y", "SR_TID.Z", "SR_LANEID", "SR_VIRTID"];
+    for op in &ins.operands {
+        let s = match op {
+            crate::ir::Operand::SysReg(s) | crate::ir::Operand::Label(s) => s.as_str(),
+            _ => continue,
+        };
+        for &bad in &BAD_SRS {
+            if s.eq_ignore_ascii_case(bad) {
+                return Some(bad);
+            }
+        }
+    }
+    BAD_SRS
+        .iter()
+        .copied()
+        .find(|bad| ins.raw_text.contains(bad))
+}
+
+/// P0 Soundness Linter (RD8): flags `S2UR` reading non-uniform special registers
+/// (`SR_TID.{X,Y,Z}`, `SR_LANEID`, `SR_VIRTID`, which silently write `0` on SM120 & sm_103a)
+/// AND flags unbarriered `S2UR` (`write_bar >= 6`) whose `URd` is read later.
+pub fn s2ur_nonuniform_sr_hazards(insns: &[Instruction]) -> Vec<S2urHazard> {
+    let mut out = Vec::new();
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) || ins.opcode != "S2UR" {
+            continue;
+        }
+        if let Some(sr) = s2ur_nonuniform_sr_name(ins) {
+            out.push(S2urHazard {
+                at: i,
+                kind: "nonuniform_sr_silent_zero",
+                sr: Some(sr.to_string()),
+                reader: None,
+                severity: "error",
+            });
+        }
+        if ins.ctrl.write_bar >= 6 {
+            if let Some(crate::ir::Operand::UReg { num, is_zero: false, .. }) = ins.operands.first() {
+                if *num < 255 {
+                    let urd = *num as u16;
+                    for (j, succ) in insns.iter().enumerate().skip(i + 1) {
+                        if crate::sync_class::never_executes(succ) {
+                            continue;
+                        }
+                        if sp::src_regs(succ).contains(&(true, urd)) {
+                            out.push(S2urHazard {
+                                at: i,
+                                kind: "unbarriered_s2ur",
+                                sr: None,
+                                reader: Some(j),
+                                severity: "error",
+                            });
+                            break;
+                        }
+                        if matches!(succ.opcode.as_str(), "EXIT" | "RET")
+                            && succ.guard.as_ref().is_none_or(|g| g.pred >= 7)
+                        {
+                            break;
+                        }
+                        if succ.guard.as_ref().is_none_or(|g| g.pred >= 7)
+                            && sp::dest_regs_plain(succ).contains(&(true, urd))
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One finding of Blackwell's universal post-FIFO `LDS_ADDR` WAR hazard (RD8 Front T C7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LdsAddrWarFinding {
+    pub lds_at: usize,
+    pub overwriter_at: usize,
+    pub reg: u8,
+    pub severity: &'static str,
+}
+
+fn is_mio_queue_op(op: &str) -> bool {
+    matches!(
+        op,
+        "STG" | "STS" | "ST" | "STL" | "STSM" | "LDG" | "LDS" | "LD" | "LDL" | "LDSM"
+            | "LDGSTS" | "ATOM" | "ATOMG" | "ATOMS" | "RED" | "REDG" | "SHFL" | "MUFU"
+    )
+}
+
+/// P0 Soundness Linter (RD8): detects universal post-FIFO `LDS` address-GPR WAR hazards on BOTH
+/// `sm_120` and `sm_103a` (an `LDS` behind any MIO op whose address GPR is overwritten before
+/// `LDS`'s read barrier `Rx` or write barrier `Wx` is waited).
+pub fn unwaited_lds_addr_overwrites(insns: &[Instruction]) -> Vec<LdsAddrWarFinding> {
+    let targets = branch_target_addrs(insns);
+    let mut out = Vec::new();
+    let mut seen_mio = false;
+
+    for (i, ins) in insns.iter().enumerate() {
+        if i > 0 && targets.contains(&ins.addr) {
+            seen_mio = false;
+        }
+        if crate::sync_class::never_executes(ins) {
+            continue;
+        }
+        if ins.opcode == "LDS" && seen_mio {
+            let addr_reg = ins.operands.iter().find_map(|o| {
+                if let crate::ir::Operand::Addr { base_reg: Some(r), .. } = *o {
+                    (r < 255).then_some(r)
+                } else {
+                    None
+                }
+            });
+            if let Some(r) = addr_reg {
+                let wb = ins.ctrl.write_bar;
+                let rb = ins.ctrl.read_bar;
+                let mut waited_wb = false;
+                let mut waited_rb = false;
+                for (j, succ) in insns.iter().enumerate().skip(i + 1) {
+                    if targets.contains(&succ.addr) {
+                        break;
+                    }
+                    if crate::sync_class::never_executes(succ) {
+                        continue;
+                    }
+                    // Only an unguarded wait guarantees draining the barrier on all active lanes;
+                    // ignore guarded `@P0 [Bx]` / `@UP0 [Bx]` waits that may not execute.
+                    if succ.guard.as_ref().is_none_or(|g| g.pred >= 7) {
+                        if wb < 6 && (((succ.ctrl.wait_mask >> wb) & 1 != 0) || depbar_waits_sb(succ, wb)) {
+                            waited_wb = true;
+                        }
+                        if rb < 6 && (((succ.ctrl.wait_mask >> rb) & 1 != 0) || depbar_waits_sb(succ, rb)) {
+                            waited_rb = true;
+                        }
+                        if waited_wb || waited_rb {
+                            break;
+                        }
+                    }
+                    if rfc_written_gprs(succ).contains(&r) {
+                        out.push(LdsAddrWarFinding {
+                            lds_at: i,
+                            overwriter_at: j,
+                            reg: r,
+                            severity: "error",
+                        });
+                        break;
+                    }
+                    if is_rfc_block_reset_op(&succ.opcode)
+                        || matches!(succ.opcode.as_str(), "MEMBAR" | "FENCE")
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        if is_mio_queue_op(&ins.opcode) {
+            seen_mio = true;
+        } else if is_rfc_block_reset_op(&ins.opcode) {
+            seen_mio = false;
+        }
+    }
+    out
+}
+
+/// Opt-in P1 advisory (RD8 Front T C9, emitted under `CUBIT_ENERGY_HINTS=1`): detects contiguous
+/// runs of `>= 4` `FFMA`/`FADD` instructions carrying `[Y=0, S01]` (which clamps per-warp re-issue
+/// to a universal `2.000c` floor across all pipes, `-50%` on solo `FFMA`/`FADD`).
+pub fn y0_s01_floor_warnings(insns: &[Instruction]) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut run = 0usize;
+    for (i, ins) in insns.iter().enumerate() {
+        let hit = !crate::sync_class::never_executes(ins)
+            && matches!(ins.opcode.as_str(), "FFMA" | "FADD")
+            && !ins.ctrl.yield_flag
+            && ins.ctrl.stall == 1;
+        if hit {
+            if run == 0 {
+                start = i;
+            }
+            run += 1;
+        } else {
+            if run >= 4 {
+                out.push((start, i - 1, run));
+            }
+            run = 0;
+        }
+    }
+    if run >= 4 {
+        out.push((start, insns.len() - 1, run));
+    }
     out
 }
 
@@ -1721,6 +2423,40 @@ pub fn compare(seed: &Value, candidate: &Value) -> Difference {
                     });
                 }
             }
+        }
+    }
+    // RD9 P0: fail closed whenever candidate introduces any new `[Y=1, S12..S15]` control word.
+    let seed_y1 = seed["opex_y1_stall_ge12"]["count"].as_u64().unwrap_or(0);
+    let cand_y1 = candidate["opex_y1_stall_ge12"]["count"].as_u64().unwrap_or(0);
+    if cand_y1 > seed_y1 {
+        let seed_ats: std::collections::HashSet<u64> = seed["opex_y1_stall_ge12"]["findings"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|f| f["at"].as_u64()).collect())
+            .unwrap_or_default();
+        let before_new = d.new.len();
+        if let Some(arr) = candidate["opex_y1_stall_ge12"]["findings"].as_array() {
+            for f in arr {
+                let at = f["at"].as_u64().unwrap_or(0);
+                if !seed_ats.contains(&at) {
+                    let st = f["stall"].as_u64().unwrap_or(12);
+                    d.new.push(DiffFinding {
+                        list: "opex_y1_stall_ge12",
+                        key: format!("y1-stall-ge12 [{at}] S{st}"),
+                        seed: None,
+                        candidate: Some(st),
+                        text: f["text"].as_str().unwrap_or("?").to_string(),
+                    });
+                }
+            }
+        }
+        if d.new.len() == before_new {
+            d.new.push(DiffFinding {
+                list: "opex_y1_stall_ge12",
+                key: format!("y1-stall-ge12 count {cand_y1} > {seed_y1}"),
+                seed: Some(seed_y1),
+                candidate: Some(cand_y1),
+                text: String::new(),
+            });
         }
     }
     d

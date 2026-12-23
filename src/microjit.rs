@@ -380,8 +380,9 @@ impl MicroJitCompiler {
                                     insn.raw_text.trim()
                                 )
                             })?;
-                        let reinject =
-                            is_static_sched_reinject(&insn.opcode) || opts.sync_classes;
+                        let reinject = is_static_sched_reinject(&insn.opcode)
+                            || opts.sync_classes
+                            || (insn.opcode == "DEPBAR" && insn.ctrl.stall >= 4);
                         if reinject {
                             let sched = encode_control_code(&insn.ctrl);
                             code = inject_sched_into_code128(code, sched);

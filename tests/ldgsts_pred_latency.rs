@@ -183,7 +183,7 @@ fn frozen_pair(prod: &str, pred: &str, stall: u32) -> String {
     [B------:R-:W-:-:S{stall:02}] {prod} ;
     [B------:R0:W-:Y:S02] LDGSTS.E.BYPASS.128 [R12], desc[UR8][R6.64], {pred} ;
     [B0-----:R-:W-:Y:S01] LDGDEPBAR ;
-    [B------:R-:W-:Y:S01] DEPBAR.LE SB0, 0x0 ;
+    [B------:R-:W-:-:S04] DEPBAR.LE SB0, 0x0 ;
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 "

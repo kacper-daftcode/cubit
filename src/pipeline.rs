@@ -2097,6 +2097,22 @@ fn schedule_directive_kernel_post(
         }
     }
 
+    // RD9 P0 post-pass invariant: zero non-frozen `sm_103a` instructions may leave post-passes
+    // with `[Y=1, S12..S15]` (collapses to <=1c / 2..7c on live silicon).
+    if table.target_sm() == 103 && !sk.fully_frozen {
+        if let Some((idx, bad)) = sk
+            .insns
+            .iter()
+            .enumerate()
+            .find(|(_, ins)| !ins.hand_sched && ins.ctrl.stall >= 12 && ins.ctrl.yield_flag)
+        {
+            anyhow::bail!(
+                "{}: internal soundness violation: non-frozen sm_103a instruction #{} `{}` left post-passes with [Y=1, S{:02}]",
+                def.name, idx, bad.opcode_full, bad.ctrl.stall
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -2110,6 +2126,9 @@ fn encode_scheduled_kernel(
 ) -> (Vec<u8>, u64, u64) {
     let mut code_bytes = vec![0u8; insns.len() * 16];
     let (mut enc, mut fail) = (0u64, 0u64);
+
+    let lower_or_kb = env_var("CUBIT_SCHED2_LOWER").as_deref() == Some("1")
+        || env_var("CUBIT_KEEP_BARRIERS").as_deref() == Some("1");
 
     for (i, insn) in insns.iter().enumerate() {
         if insn.opcode == "__raw__" {
@@ -2139,7 +2158,12 @@ fn encode_scheduled_kernel(
             Ok(mut code128) => {
                 let reinject = (scheduling_pass::is_static_sched_reinject(&insn.opcode)
                     && (insn.hand_sched || !fully_frozen))
-                    || (sync_classes && !insn.hand_sched && !fully_frozen);
+                    || (sync_classes && !insn.hand_sched && !fully_frozen)
+                    || (lower_or_kb
+                        && insn.opcode == "DEPBAR"
+                        && insn.ctrl.stall >= 4
+                        && !insn.hand_sched
+                        && !fully_frozen);
                 if reinject {
                     let sched = crate::scheduling::encode_control_code(&insn.ctrl);
                     code128 = crate::scheduling::inject_sched_into_code128(code128, sched);

@@ -6520,6 +6520,19 @@ fn reallocate_barriers_in(
 
     let rk = |u: bool, r: u16| -> u16 { ((u as u16) << 9) | r };
 
+    let sync_on = crate::sync_class::enabled();
+    // RD8 Front T C5: snapshot valid dynamic `LDGDEPBAR[W0..W5]` write barriers and compute
+    // `depbar_res` BEFORE clearing non-frozen barrier fields so `W1..W5` are never clobbered.
+    let saved_ldgdepbar_wb: Vec<Option<u8>> = insns
+        .iter()
+        .map(|ins| (ins.opcode == "LDGDEPBAR" && ins.ctrl.write_bar < 6).then_some(ins.ctrl.write_bar))
+        .collect();
+    let depbar_res: u8 = if sync_on {
+        crate::sync_class::depbar_reserved_mask(insns)
+    } else {
+        0
+    };
+
     // Clear barrier fields on non-frozen insns (keep stalls/yields from `schedule`).
     for ins in insns.iter_mut() {
         if !ins.hand_sched {
@@ -6534,7 +6547,6 @@ fn reallocate_barriers_in(
     // loop-NEST view for BUG-342 wrap-liveness (consumers / WAR overwriters can
     // sit in ANY enclosing loop, not only the innermost one).
     let (edges, ltop, lback) = resolved_back_edges(insns);
-    let sync_on = crate::sync_class::enabled();
     // BUG-478: forward control flow for path-following consumer / overwriter scans
     // (only consulted when `cfg` is `None`, i.e. `!sync_on`).
     let flow = if sync_on { None } else { Some(FlowInfo::build(insns)) };
@@ -6589,13 +6601,7 @@ fn reallocate_barriers_in(
             }
         }
     }
-    // Under CUBIT_SYNC_CLASSES=1, reserve hardware scoreboards referenced by copy-group commits
-    // (`LDGDEPBAR`, `UTMACMDFLUSH`) and async-copy `DEPBAR.* SB<b>` instructions.
-    let depbar_res: u8 = if sync_on {
-        crate::sync_class::depbar_reserved_mask(insns)
-    } else {
-        0
-    };
+    // `depbar_res` was computed above from pre-clear `LDGDEPBAR[Wx]` & `DEPBAR.* SB<b>` state.
     // CUBIT_SYNC_CLASSES: the scans run on the control-flow graph (`cfg_flow`) instead of the
     // text: nvcc's layout keeps slow paths behind the last EXIT that return with a backward
     // `BRA` (not loops), `BRA.DIV` falls through, `BRX` dispatches through a table.
@@ -11049,13 +11055,39 @@ fn reallocate_barriers_in(
             insns[j].ctrl.wait_mask |= inject_wait[j];
         }
     }
-    // Copy-group commit scoreboard is always 0 -- `LDGDEPBAR` sets it as a write
-    // barrier, `UTMACMDFLUSH` as a read barrier, `DEPBAR.LE SB0, n` names it.
+    // Copy-group commit scoreboards: `LDGDEPBAR` binds dynamically to its own `W0..W5`
+    // (preserving valid `W1..W5` and assigning `0` only when unscheduled), while
+    // `UTMACMDFLUSH` commits to read-barrier `0`.
     if sync_on || depbar_res != 0 {
+        let first_depbar_sb = insns.iter().find_map(|w| {
+            if w.opcode == "DEPBAR" && !crate::sync_class::never_executes(w) {
+                let threshold = match w.operands.get(1) {
+                    Some(Operand::Imm32(v)) => *v,
+                    _ => 0,
+                };
+                if threshold == 0x36 {
+                    return None;
+                }
+                if let Some(Operand::Imm32(sb)) = w.operands.first() {
+                    if (0..6).contains(sb) {
+                        return Some(*sb as u8);
+                    }
+                }
+            }
+            None
+        });
         for idx in 0..n {
             if insns[idx].hand_sched { continue; }
             match crate::sync_class::classify(&insns[idx]) {
-                Some(c) if c.write_bar == crate::sync_class::WriteBar::Group => insns[idx].ctrl.write_bar = 0,
+                Some(c) if c.write_bar == crate::sync_class::WriteBar::Group => {
+                    if insns[idx].opcode == "LDGDEPBAR" {
+                        insns[idx].ctrl.write_bar = saved_ldgdepbar_wb[idx]
+                            .or(first_depbar_sb)
+                            .unwrap_or(0);
+                    } else {
+                        insns[idx].ctrl.write_bar = 0;
+                    }
+                }
                 Some(c) if c.group_read_bar => {
                     insns[idx].ctrl.read_bar = 0;
                     // On sm_103a `UTMACMDFLUSH ; [NOP] ; UTMACCTL.PF` drains the flush barrier

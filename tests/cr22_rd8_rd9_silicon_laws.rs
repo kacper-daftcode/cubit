@@ -10,10 +10,12 @@ use cubit::{
     dep_stall::{self, DepLatTable},
     flag_rule,
     ir::Instruction,
+    legality,
     parse_sass,
     pipeline::{self, AsmOptions},
     sass_file::parse_sass_file_str_strict,
     sched_config::{self, SchedConfig},
+    sync_class,
     table::IsaTable,
 };
 use std::path::Path;
@@ -351,4 +353,574 @@ fn c1_guard_sm103a_carry_yield_tracks_up0_up6_and_clears_stall_ge_12() {
     assert!(!k_s12[0].ctrl.yield_flag, "non-frozen S12 must clear Y");
     assert!(!k_s12[1].ctrl.yield_flag, "non-frozen S15 must clear Y");
     assert!(k_s12[2].ctrl.yield_flag, "hand_sched S12 must remain untouched");
+}
+
+// ============================================================================
+// C2 (A130): Dynamic LDGDEPBAR[Wx] + RD8/RD9 P0 Soundness Linters
+// ============================================================================
+
+#[test]
+fn c2_dynamic_ldgdepbar_wx_reservation_and_preservation_with_0x36_exclusion() {
+    // 1. Dynamic W1 on LDGDEPBAR + DEPBAR.LE SB1 reserves ONLY SB1 (0x02), NOT SB0!
+    let mut ld = mk_insn("LDGSTS.E.BYPASS.128 [R20], desc[UR4][R6.64], PT", 0x00, 1, true);
+    let mut ldgdep = mk_insn("LDGDEPBAR", 0x10, 2, false);
+    ldgdep.ctrl.write_bar = 1;
+    let depbar = mk_insn("DEPBAR.LE SB1, 0x0", 0x20, 4, false);
+    let alloc_drain = mk_insn("DEPBAR.LE SB5, 0x36", 0x30, 4, false);
+    ld.ctrl.write_bar = 7;
+    let mask = sync_class::depbar_reserved_mask(&[ld, ldgdep, depbar, alloc_drain]);
+    assert_eq!(
+        mask, 0x02,
+        "LDGDEPBAR[W1] + DEPBAR.LE SB1 + tcgen05.alloc 0x36 must reserve ONLY SB1 (0x02), got 0x{mask:02x}"
+    );
+
+    // 2. Scheduling preserves LDGDEPBAR's valid write_bar == 1 (never clobbered to 0)
+    //    and keeps general loads off SB1.
+    let mut insns = vec![
+        mk_insn("LDCU.64 UR4, c[0x0][0x358]", 0x00, 1, true),
+        mk_insn("LDG.E.128 R8, desc[UR4][R2.64]", 0x10, 1, true),
+        mk_insn("LDGSTS.E.BYPASS.128 [R20], desc[UR4][R6.64], PT", 0x20, 1, true),
+        {
+            let mut x = mk_insn("LDGDEPBAR", 0x30, 2, false);
+            x.ctrl.write_bar = 1;
+            x
+        },
+        mk_insn("DEPBAR.LE SB1, 0x0", 0x40, 4, false),
+        mk_insn("IADD3 R8, PT, PT, R8, R9, RZ", 0x50, 1, true),
+        mk_insn("EXIT", 0x60, 5, false),
+    ];
+    let table = IsaTable::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tables/sm120.json.gz"
+    )))
+    .expect("load sm120 table");
+    let cfg = SchedConfig {
+        sync_classes: Some(true),
+        sched2: Some(true),
+        sched2_lat: Some("sm120".into()),
+        sched2_memstall: Some("table".into()),
+        ..Default::default()
+    };
+    sched_config::with_config(&cfg, || {
+        cubit::scheduling_pass::schedule(&mut insns, Some(&table));
+    });
+    assert_eq!(
+        insns[3].ctrl.write_bar, 1,
+        "scheduling must preserve LDGDEPBAR W1 instead of clobbering it to 0"
+    );
+    assert_ne!(
+        insns[1].ctrl.write_bar, 1,
+        "general LDG must not collide with LDGDEPBAR's reserved SB1"
+    );
+}
+
+#[test]
+fn c2_opex_y1_stall_ge12_legality_and_fail_closed_compare() {
+    let tbl103 = DepLatTable::from_spec("sm103a", 103).expect("load sm103a dep table");
+    let clean = vec![
+        mk_insn("FFMA R4, R6, R8, R10", 0x00, 12, false),
+        mk_insn("FFMA R12, R14, R16, R18", 0x10, 15, false),
+        mk_insn("EXIT", 0x20, 5, false),
+    ];
+    let mut bad = clean.clone();
+    bad[0].ctrl.yield_flag = true;
+    bad[0].hand_sched = true; // even hand_sched must be flagged!
+    bad[1].ctrl.yield_flag = true;
+
+    let rep_clean = legality::report_with_config("k", &clean, None, &tbl103, true, false);
+    assert!(
+        rep_clean.get("opex_y1_stall_ge12").is_none(),
+        "clean Y=0 S12/S15 must omit opex_y1_stall_ge12: {rep_clean}"
+    );
+    let rep_bad = legality::report_with_config("k", &bad, None, &tbl103, true, false);
+    assert_eq!(
+        rep_bad["opex_y1_stall_ge12"]["count"].as_u64(),
+        Some(2),
+        "must detect both [Y=1, S12] (hand_sched) and [Y=1, S15]: {rep_bad}"
+    );
+    let diff = legality::compare(&rep_clean, &rep_bad);
+    assert!(
+        !diff.is_clean(),
+        "legality::compare must fail closed when candidate introduces [Y=1, S>=12]: {diff:?}"
+    );
+    let clean_diff = legality::compare(&rep_clean, &rep_clean);
+    assert!(
+        clean_diff.is_clean(),
+        "clean seed vs clean cand must stay clean: {clean_diff:?}"
+    );
+}
+
+#[test]
+fn c2_universal_wx_y_s01_to_bx_ban_across_all_producers() {
+    let tbl120 = DepLatTable::from_spec("sm120", 120).expect("load sm120 dep table");
+    let tbl103 = DepLatTable::from_spec("sm103a", 103).expect("load sm103a dep table");
+    let producers = [
+        ("S2UR UR8, SR_CTAID.X", "UIADD3 UR10, UR8, 0x1, URZ", "S2UR"),
+        ("LDCU UR8, c[0x0][0x358]", "UIADD3 UR10, UR8, 0x1, URZ", "LDCU"),
+        ("S2R R8, SR_TID.X", "IADD3 R10, PT, PT, R8, 0x1, RZ", "S2R"),
+        ("LDS R8, [R20]", "IADD3 R10, PT, PT, R8, 0x1, RZ", "LDS"),
+        ("LDG.E R8, desc[UR4][R2.64]", "IADD3 R10, PT, PT, R8, 0x1, RZ", "LDG"),
+        ("MUFU.EX2 R8, R4", "FFMA R10, R8, R6, R10", "MUFU"),
+        ("SHFL.IDX PT, R8, R4, 0x1, 0x1f", "IADD3 R10, PT, PT, R8, 0x1, RZ", "SHFL"),
+    ];
+    for (prod_s, cons_s, label) in producers {
+        for (arch, tbl) in [("sm120", &tbl120), ("sm103a", &tbl103)] {
+            // [W0:Y:S01] -> [B0] => MUST report error!
+            let mut p = mk_insn(prod_s, 0x00, 1, true);
+            p.ctrl.write_bar = 0;
+            let mut c = mk_insn(cons_s, 0x10, 1, true);
+            c.ctrl.wait_mask = 1 << 0;
+            let rep_bad = legality::report_with_config("k", &[p.clone(), c.clone()], None, tbl, true, false);
+            assert!(
+                rep_bad["wx_yield_s01_hazards"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty() && a[0]["severity"] == "error"),
+                "{arch}/{label}: [W0:Y:S01]->[B0] must emit wx_yield_s01_hazards error, got: {rep_bad}"
+            );
+
+            // [W0:-:S01] -> [B0] => SAFE (0 errors)
+            let mut p_y0 = p.clone();
+            p_y0.ctrl.yield_flag = false;
+            let rep_y0 = legality::report_with_config("k", &[p_y0, c.clone()], None, tbl, true, false);
+            assert!(
+                rep_y0.get("wx_yield_s01_hazards").is_none(),
+                "{arch}/{label}: [W0:-:S01]->[B0] must be clean, got: {rep_y0}"
+            );
+
+            // [W0:Y:S02] -> [B0] => SAFE (0 errors)
+            let mut p_s02 = p.clone();
+            p_s02.ctrl.stall = 2;
+            let rep_s02 = legality::report_with_config("k", &[p_s02, c], None, tbl, true, false);
+            assert!(
+                rep_s02.get("wx_yield_s01_hazards").is_none(),
+                "{arch}/{label}: [W0:Y:S02]->[B0] must be clean, got: {rep_s02}"
+            );
+        }
+    }
+}
+
+#[test]
+fn c2_depbar_unconditional_s4_floor_and_scoreboard_54_overflow() {
+    let tbl120 = DepLatTable::from_spec("sm120", 120).expect("load sm120 dep table");
+    let tbl103 = DepLatTable::from_spec("sm103a", 103).expect("load sm103a dep table");
+
+    for (stall, y, expect_err) in [
+        (3u8, true, true),
+        (3, false, true),
+        (2, false, true),
+        (1, true, true),
+        (4, true, false),
+        (4, false, false),
+    ] {
+        let insns = vec![mk_insn("DEPBAR.LE SB0, 0x0", 0x00, stall, y)];
+        for tbl in [&tbl120, &tbl103] {
+            let rep = legality::report_with_config("k", &insns, None, tbl, false, false);
+            let has_err = rep
+                .get("depbar_stall_violations")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
+            assert_eq!(
+                has_err, expect_err,
+                "DEPBAR.LE S{stall:02} Y={y} on {} expect_err={expect_err}, got: {rep}",
+                tbl.arch
+            );
+        }
+    }
+
+    // dep_stall::apply raises DEPBAR.LE below S04, and CUBIT_SCHED2_LOWER=1 with CUBIT_SYNC_CLASSES=0
+    // NEVER lowers DEPBAR.LE below S04!
+    let sass = r#"
+.entry depbar_floor_lower_test
+    .reg R0-R15
+    .param ptr out
+    LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64], PT ;
+    LDGDEPBAR ;
+    DEPBAR.LE SB0, 0x0 ;
+    LDS R8, [R4] ;
+    EXIT ;
+"#;
+    let table120 = IsaTable::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tables/sm120.json.gz"
+    )))
+    .expect("load sm120 table");
+    let decode_idx = DecodeIndex::build(&table120);
+    let opts = AsmOptions {
+        template_bytes: None,
+        eiattr_bytes: None,
+        only_kernel: None,
+        mercury_stub: None,
+        allow_regcount_change: true,
+        allow_stale_metadata: false,
+        relocate_metadata: false,
+        driver_abi: 12,
+        verbose: false,
+        output_label: None,
+    };
+    let cfg = SchedConfig {
+        sync_classes: Some(false),
+        sched2: Some(true),
+        sched2_lat: Some("sm120".into()),
+        sched2_memstall: Some("table".into()),
+        sched2_lower: Some(true),
+        ..Default::default()
+    };
+    let res = sched_config::with_config(&cfg, || {
+        pipeline::assemble_directive_to_bytes(&table120, sass, &opts)
+    })
+    .expect("assemble depbar floor test");
+    let frozen = pipeline::disassemble_frozen_kernels(
+        &res.cubin_bytes,
+        &table120,
+        &decode_idx,
+        None,
+        false,
+        false,
+    )
+    .expect("disassemble frozen");
+    let parsed = parse_sass_file_str_strict(&frozen[0].1).expect("parse frozen");
+    let depbar_ins = parsed.kernels[0]
+        .instructions
+        .iter()
+        .find(|i| i.opcode == "DEPBAR")
+        .expect("DEPBAR present");
+    assert!(
+        depbar_ins.ctrl.stall >= 4,
+        "CUBIT_SCHED2_LOWER=1 with sync_classes=0 must keep DEPBAR.LE stall >= 4, got S{:02}:\n{}",
+        depbar_ins.ctrl.stall,
+        frozen[0].1
+    );
+
+    // Scoreboard 6x54 saturation: 55 consecutive unwaited W0 loads -> warn; 54 -> clean.
+    let mk_loads = |count: usize| -> Vec<Instruction> {
+        (0..count)
+            .map(|k| {
+                let mut i = mk_insn("LDG.E.128 R8, desc[UR4][R2.64]", (k * 16) as u32, 1, true);
+                i.ctrl.write_bar = 0;
+                i
+            })
+            .collect()
+    };
+    let rep54 = legality::report_with_config("k", &mk_loads(54), None, &tbl120, false, false);
+    assert!(
+        rep54.get("scoreboard_54_overflow").is_none(),
+        "54 unwaited W0 ops must NOT overflow: {rep54}"
+    );
+    let rep55 = legality::report_with_config("k", &mk_loads(55), None, &tbl120, false, false);
+    assert!(
+        rep55["scoreboard_54_overflow"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a[0]["severity"] == "warn"),
+        "55 unwaited W0 ops must warn scoreboard_54_overflow: {rep55}"
+    );
+}
+
+#[test]
+fn c2_ldgsts_bypass_waw_s2ur_nonuniform_lds_addr_war_and_predicated_rfc_d8() {
+    let tbl120 = DepLatTable::from_spec("sm120", 120).expect("load sm120 dep table");
+    let tbl103 = DepLatTable::from_spec("sm103a", 103).expect("load sm103a dep table");
+
+    // 1. LDGSTS.E.BYPASS single-buffered loop + DEPBAR.LE SB0, 0x1 => error!
+    let loop_bad = vec![
+        mk_insn("LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64], PT", 0x00, 1, true),
+        {
+            let mut x = mk_insn("LDGDEPBAR", 0x10, 2, false);
+            x.ctrl.write_bar = 0;
+            x
+        },
+        mk_insn("DEPBAR.LE SB0, 0x1", 0x20, 4, false),
+        mk_insn("@P0 BRA 0x0", 0x30, 5, false),
+    ];
+    let rep_waw_bad = legality::report_with_config("k", &loop_bad, None, &tbl120, false, false);
+    assert!(
+        rep_waw_bad["ldgsts_bypass_waw"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a[0]["severity"] == "error"),
+        "single-buffered LDGSTS.BYPASS + wait_group=1 must emit ldgsts_bypass_waw error: {rep_waw_bad}"
+    );
+    // Changing to DEPBAR.LE SB0, 0x0 => clean
+    let mut loop_drain0 = loop_bad.clone();
+    loop_drain0[2] = mk_insn("DEPBAR.LE SB0, 0x0", 0x20, 4, false);
+    let rep_waw_ok0 = legality::report_with_config("k", &loop_drain0, None, &tbl120, false, false);
+    assert!(
+        rep_waw_ok0.get("ldgsts_bypass_waw").is_none(),
+        "DEPBAR.LE SB0, 0x0 drain must be clean: {rep_waw_ok0}"
+    );
+    // Double-buffered [R4+0x0] / [R4+0x400] => clean
+    let loop_dbuf = vec![
+        mk_insn("LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64], PT", 0x00, 1, true),
+        mk_insn("LDGSTS.E.BYPASS.128 [R4+0x400], desc[UR4][R2.64+0x400], PT", 0x10, 1, true),
+        {
+            let mut x = mk_insn("LDGDEPBAR", 0x20, 2, false);
+            x.ctrl.write_bar = 0;
+            x
+        },
+        mk_insn("DEPBAR.LE SB0, 0x1", 0x30, 4, false),
+        mk_insn("@P0 BRA 0x0", 0x40, 5, false),
+    ];
+    let rep_waw_ok2 = legality::report_with_config("k", &loop_dbuf, None, &tbl120, false, false);
+    assert!(
+        rep_waw_ok2.get("ldgsts_bypass_waw").is_none(),
+        "double-buffered LDGSTS.BYPASS must be clean: {rep_waw_ok2}"
+    );
+
+    // 2. S2UR non-uniform SR silent-zero + unbarriered S2UR
+    for bad_s2ur in [
+        "S2UR UR8, SR_TID.X",
+        "S2UR UR8, SR_LANEID",
+        "S2UR UR8, SR_VIRTID",
+    ] {
+        let mut s = mk_insn(bad_s2ur, 0x00, 2, true);
+        s.ctrl.write_bar = 0;
+        let rep = legality::report_with_config("k", &[s], None, &tbl120, false, false);
+        assert!(
+            rep["s2ur_hazards"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a[0]["severity"] == "error"),
+            "`{bad_s2ur}` must emit s2ur_hazards error: {rep}"
+        );
+    }
+    // Unbarriered CTA-uniform S2UR whose URd is read later => error
+    let s2ur_unbar = vec![
+        mk_insn("S2UR UR8, SR_CTAID.X", 0x00, 2, true),
+        mk_insn("UIADD3 UR10, UR8, 0x1, URZ", 0x10, 1, true),
+    ];
+    let rep_s2ur_unbar = legality::report_with_config("k", &s2ur_unbar, None, &tbl120, false, false);
+    assert!(
+        rep_s2ur_unbar["s2ur_hazards"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a[0]["severity"] == "error"),
+        "unbarriered S2UR must emit s2ur_hazards error: {rep_s2ur_unbar}"
+    );
+    // Properly barriered CTA-uniform S2UR => clean
+    let mut s2ur_ok_p = mk_insn("S2UR UR8, SR_CTAID.X", 0x00, 2, true);
+    s2ur_ok_p.ctrl.write_bar = 0;
+    let mut s2ur_ok_c = mk_insn("UIADD3 UR10, UR8, 0x1, URZ", 0x10, 1, true);
+    s2ur_ok_c.ctrl.wait_mask = 1 << 0;
+    let rep_s2ur_ok = legality::report_with_config("k", &[s2ur_ok_p, s2ur_ok_c], None, &tbl120, false, false);
+    assert!(
+        rep_s2ur_ok.get("s2ur_hazards").is_none(),
+        "barriered S2UR SR_CTAID.X must be clean: {rep_s2ur_ok}"
+    );
+
+    // 3. Universal post-FIFO LDS_ADDR WAR on BOTH sm_120 and sm_103a
+    let stg = mk_insn("STG.E.128 [R2.64], R8", 0x00, 1, true);
+    let mut lds_bare = mk_insn("LDS.128 R12, [R20]", 0x10, 1, true);
+    lds_bare.ctrl.write_bar = 1;
+    let ov_unwaited = mk_insn("IADD3 R20, PT, PT, R20, 0x10, RZ", 0x20, 1, true);
+    for tbl in [&tbl120, &tbl103] {
+        let rep = legality::report_with_config(
+            "k",
+            &[stg.clone(), lds_bare.clone(), ov_unwaited.clone()],
+            None,
+            tbl,
+            false,
+            false,
+        );
+        assert!(
+            rep["lds_addr_war"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a[0]["severity"] == "error"),
+            "{}: bare LDS_ADDR overwrite behind STG must emit lds_addr_war error: {rep}",
+            tbl.arch
+        );
+        // Cured by unguarded R0 on LDS + B0 on overwriter
+        let mut lds_rb = lds_bare.clone();
+        lds_rb.ctrl.read_bar = 0;
+        let mut ov_waited = ov_unwaited.clone();
+        ov_waited.ctrl.wait_mask = 1 << 0;
+        let rep_ok = legality::report_with_config(
+            "k",
+            &[stg.clone(), lds_rb.clone(), ov_waited],
+            None,
+            tbl,
+            false,
+            false,
+        );
+        assert!(
+            rep_ok.get("lds_addr_war").is_none(),
+            "{}: R0+B0 LDS_ADDR must be clean: {rep_ok}",
+            tbl.arch
+        );
+        // Guarded `@P0 [B0]` / `@P0 [B1]` wait may not execute on active lanes -> must NOT mask LDS_ADDR WAR!
+        let mut guarded_wait_rb = mk_insn("@P0 NOP", 0x18, 1, true);
+        guarded_wait_rb.ctrl.wait_mask = 1 << 0;
+        let rep_guarded_rb = legality::report_with_config(
+            "k",
+            &[stg.clone(), lds_rb.clone(), guarded_wait_rb, ov_unwaited.clone()],
+            None,
+            tbl,
+            false,
+            false,
+        );
+        assert!(
+            rep_guarded_rb["lds_addr_war"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a[0]["severity"] == "error"),
+            "{}: guarded @P0 [B0] wait must NOT clear lds_addr_war: {rep_guarded_rb}",
+            tbl.arch
+        );
+        let mut guarded_wait_wb = mk_insn("@P0 NOP", 0x18, 1, true);
+        guarded_wait_wb.ctrl.wait_mask = 1 << 1;
+        let rep_guarded_wb = legality::report_with_config(
+            "k",
+            &[stg.clone(), lds_rb, guarded_wait_wb, ov_unwaited.clone()],
+            None,
+            tbl,
+            false,
+            false,
+        );
+        assert!(
+            rep_guarded_wb["lds_addr_war"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a[0]["severity"] == "error"),
+            "{}: guarded @P0 [B1] wait must NOT clear lds_addr_war: {rep_guarded_wb}",
+            tbl.arch
+        );
+    }
+
+    // 4. Predicated RFC d8 clear warning + conservative may-poison error
+    let rfc_d8 = vec![
+        mk_insn("@!P0 FFMA R20, R10.reuse, R12, R14", 0x00, 1, true),
+        mk_insn("FFMA R22, R10, R12, R14", 0x10, 1, true),
+    ];
+    let rep_d8 = legality::report_with_config("k", &rfc_d8, None, &tbl120, false, false);
+    assert!(
+        rep_d8["rfc_zero_write_snoop"]["findings"]
+            .as_array()
+            .is_some_and(|a| a
+                .iter()
+                .any(|f| f["kind"] == "predicated_d8_reuse_clear" && f["severity"] == "warn")),
+        "predicated .reuse must emit predicated_d8_reuse_clear warn: {rep_d8}"
+    );
+    let rfc_pred_poison = vec![
+        mk_insn("FFMA R22, R10.reuse, R18, R20", 0x00, 1, true),
+        mk_insn("@P0 FADD R10, R21, R23", 0x10, 6, true),
+        mk_insn("FFMA R24, R10, R18, R20", 0x20, 1, true),
+    ];
+    let rep_poison = legality::report_with_config("k", &rfc_pred_poison, None, &tbl120, false, false);
+    assert_eq!(
+        rep_poison["rfc_zero_write_snoop"]["errors"].as_u64(),
+        Some(1),
+        "predicated writer overwriting .reuse slot at S06 must still emit error: {rep_poison}"
+    );
+}
+
+#[test]
+fn c2_opt_in_y0_s01_floor_advisory_and_sched_b300_wide_tensor_compat() {
+    let tbl120 = DepLatTable::from_spec("sm120", 120).expect("load sm120 dep table");
+    let run4 = vec![
+        mk_insn("FFMA R4, R6, R8, R4", 0x00, 1, false),
+        mk_insn("FFMA R10, R12, R14, R10", 0x10, 1, false),
+        mk_insn("FADD R16, R18, R20", 0x20, 1, false),
+        mk_insn("FFMA R22, R24, R26, R22", 0x30, 1, false),
+    ];
+    // Off by default (0 default-path diff!)
+    let rep_off = legality::report_with_config("k", &run4, None, &tbl120, false, false);
+    assert!(
+        rep_off.get("y0_s01_floor_warnings").is_none(),
+        "y0_s01_floor_warnings must stay off without CUBIT_ENERGY_HINTS=1: {rep_off}"
+    );
+    // Opt-in under CUBIT_ENERGY_HINTS=1
+    let rep_on = sched_config::with_config(
+        &SchedConfig {
+            energy_hints: Some(true),
+            ..Default::default()
+        },
+        || legality::report("k", &run4, None, &tbl120),
+    );
+    assert!(
+        rep_on["y0_s01_floor_warnings"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "4x consecutive [Y=0, S01] FFMA/FADD must emit y0_s01_floor_warnings under CUBIT_ENERGY_HINTS=1: {rep_on}"
+    );
+
+    // sched_b300_wide_tensor compatibility on sm_103a:
+    // (a) tensor_yield="auto" + flag_rule="1" MUST fail closed cleanly.
+    // (b) sb_kind="wide" + sched2_pace="tensor" + tensor_yield="auto" (no flag_rule) assembles cleanly with 0 [Y=1, S>=12].
+    let tc_sass = r#"
+.entry b300_wide_tensor_test
+    .reg R0-R15
+    .param ptr out
+    UISETP.NE.U32.AND UP3, UPT, UR4, URZ, UPT ;
+    UMOV UR9, 0x1000 ;
+    UMOV UR13, 0x2000 ;
+    ELECT P0, URZ, PT ;
+    UTCQMMA gdesc[UR12], gdesc[UR8], tmem[UR11], tmem[UR76], idesc[UR77], tmem[UR16], UP3 ;
+    EXIT ;
+"#;
+    let table103 = IsaTable::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tables/sm103a.json.gz"
+    )))
+    .expect("load sm103a table");
+    let decode_idx = DecodeIndex::build(&table103);
+    let opts = AsmOptions {
+        template_bytes: None,
+        eiattr_bytes: None,
+        only_kernel: None,
+        mercury_stub: None,
+        allow_regcount_change: true,
+        allow_stale_metadata: false,
+        relocate_metadata: false,
+        driver_abi: 13,
+        verbose: false,
+        output_label: None,
+    };
+
+    let cfg_conflict = SchedConfig {
+        sync_classes: Some(true),
+        sched2: Some(true),
+        sched2_lat: Some("sm103a".into()),
+        sched2_memstall: Some("table".into()),
+        tensor_yield: Some("auto".into()),
+        flag_rule: Some("1".into()),
+        ..Default::default()
+    };
+    let conflict_res = sched_config::with_config(&cfg_conflict, || {
+        pipeline::assemble_directive_to_bytes(&table103, tc_sass, &opts)
+    });
+    assert!(
+        conflict_res.is_err(),
+        "combining tensor_yield=auto + flag_rule=1 must fail closed"
+    );
+
+    let cfg_clean = SchedConfig {
+        sync_classes: Some(true),
+        sched2: Some(true),
+        sched2_lat: Some("sm103a".into()),
+        sched2_memstall: Some("table".into()),
+        sb_kind: Some("wide".into()),
+        sched2_pace: Some("tensor".into()),
+        tensor_yield: Some("auto".into()),
+        ..Default::default()
+    };
+    let ok_res = sched_config::with_config(&cfg_clean, || {
+        pipeline::assemble_directive_to_bytes(&table103, tc_sass, &opts)
+    })
+    .expect("sched_b300_wide_tensor without flag_rule must assemble cleanly");
+    let frozen = pipeline::disassemble_frozen_kernels(
+        &ok_res.cubin_bytes,
+        &table103,
+        &decode_idx,
+        None,
+        false,
+        false,
+    )
+    .expect("disassemble frozen");
+    let parsed = parse_sass_file_str_strict(&frozen[0].1).expect("parse frozen");
+    let tbl103 = DepLatTable::from_spec("sm103a", 103).expect("load sm103a dep table");
+    let rep = legality::report_with_config(
+        "b300_wide_tensor_test",
+        &parsed.kernels[0].instructions,
+        Some(&table103),
+        &tbl103,
+        true,
+        false,
+    );
+    assert!(
+        rep.get("opex_y1_stall_ge12").is_none(),
+        "sched_b300_wide_tensor must emit 0 [Y=1, S>=12]: {rep}"
+    );
 }

@@ -2303,7 +2303,8 @@ pub fn assemble_and_legalize(
             && !fully_frozen
             && !has_vendor_utc_ctrl
             && (scheduling_pass::is_static_sched_reinject(&insn.opcode)
-                || cfg.enable_sync_classes);
+                || cfg.enable_sync_classes
+                || (insn.opcode == "DEPBAR" && insn.ctrl.stall >= 4));
         if reinject {
             let sched = crate::scheduling::encode_control_code(&insn.ctrl);
             code128 = crate::scheduling::inject_sched_into_code128(code128, sched);

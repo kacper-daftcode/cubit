@@ -273,6 +273,9 @@ impl Lowering<'_> {
             let slack = sp.sum.saturating_sub(sp.need);
             m = m.max(stall.saturating_sub(slack.min(stall as u32) as u8));
         }
+        if self.insns[i].opcode == "DEPBAR" && !crate::sync_class::never_executes(&self.insns[i]) {
+            m = m.max(4);
+        }
         m.min(stall)
     }
 

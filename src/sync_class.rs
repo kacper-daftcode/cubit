@@ -1312,7 +1312,8 @@ pub fn commits_group(insn: &Instruction) -> bool {
 /// instructions.
 ///
 /// Rules:
-/// - `LDGDEPBAR` / `UTMACMDFLUSH` always commit to hardware `SB0` (reserves bit 0).
+/// - `LDGDEPBAR` binds dynamically to its own `Wx` (`W0..W5`) when `< 6` (RD8 Front T C5),
+///   falling back to `SB0` ONLY when unscheduled (`write_bar >= 6`); `UTMACMDFLUSH` commits to `SB0`.
 /// - `DEPBAR.LE SB<b>, 0x36` (`0x36 = 54`) is Blackwell's `tcgen05.alloc` (`UTCATOMSWS`)
 ///   prologue hardware drain (never paired with async-copy ring buffers) and does not
 ///   reserve `SB<b>` kernel-wide.
@@ -1331,7 +1332,11 @@ pub fn depbar_reserved_mask(insns: &[Instruction]) -> u8 {
         if never_executes(ins) {
             continue;
         }
-        if commits_group(ins) {
+        if ins.opcode == "LDGDEPBAR" {
+            let bar = if ins.ctrl.write_bar < 6 { ins.ctrl.write_bar } else { 0 };
+            mask |= 1u8 << bar;
+            has_async_copy = true;
+        } else if commits_group(ins) {
             mask |= 1u8 << 0;
             has_async_copy = true;
         } else if ins.opcode == "LDGSTS" {

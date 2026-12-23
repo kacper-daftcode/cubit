@@ -3019,6 +3019,26 @@ pub fn check(insns: &[Instruction], t: &DepLatTable) -> Vec<Violation> {
             }
         }
     }
+    // RD8 Front T C8: unconditional `DEPBAR` stall >= 4 for BOTH Y=0 and Y=1 across SM120 & SM103a
+    // (`S03:Y` corrupts 12.5-48.8% SM120 / 38.1-55.0% SM103a at W=32).
+    if !t.only_barriers {
+        for i in 0..insns.len() {
+            if crate::sync_class::never_executes(&insns[i]) {
+                continue;
+            }
+            if insns[i].opcode == "DEPBAR" && insns[i].ctrl.stall < 4 {
+                out.push(Violation {
+                    producer: i,
+                    consumer: i,
+                    key: KEY_DRAIN,
+                    have: insns[i].ctrl.stall,
+                    need: 4,
+                    kind: "depbar-stall-floor".to_string(),
+                    defaulted: false,
+                });
+            }
+        }
+    }
     // sm_103a structural drain / indirect-transfer floors (live B300 MLA 5d88cf & MegaMoE bisection):
     // 1. `NOP` immediately preceding `USETMAXREG` / `SETMAXREG` is a mandatory 8-cycle drain barrier.
     // 2. Indirect control transfers (`BRX`/`BRXU`/`JMX`/`JMXU`) require `TRANSFER_STALL = 5`.
@@ -3520,6 +3540,22 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
     let mut defaulted: HashSet<String> = HashSet::new();
     let sm103_opt = t.arch == "sm_103a";
     let mut needs_buf: Vec<Need> = Vec::new();
+
+    // RD8 Front T C8: unconditional `DEPBAR` stall >= 4 for BOTH Y=0 and Y=1 across SM120 & SM103a.
+    if !t.only_barriers {
+        for i in 0..n {
+            if insns[i].hand_sched || crate::sync_class::never_executes(&insns[i]) {
+                continue;
+            }
+            if insns[i].opcode == "DEPBAR" && insns[i].ctrl.stall < 4 {
+                let add = 4 - insns[i].ctrl.stall;
+                insns[i].ctrl.stall = 4;
+                binding[i] = true;
+                rep.raised += 1;
+                rep.added_cycles += add as usize;
+            }
+        }
+    }
 
     // sm_103a structural drain / indirect-transfer floors before dataflow phases:
     // keep pre-`USETMAXREG`/`SETMAXREG` drain `NOP`s at >= 8 (no-Y) and `BRX`/`JMX` at >= 5.
