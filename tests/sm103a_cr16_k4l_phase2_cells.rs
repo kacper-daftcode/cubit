@@ -20,14 +20,14 @@ fn k4l_phase2_adds_16_silicon_cells_to_897_total_and_792_silicon() {
 
     assert_eq!(
         cells.len(),
-        950,
-        "dep_latency_sm103a.json must hold 950 cells (921 + 29 RD9 tcgen05 UR/UP cells), got {}",
+        961,
+        "dep_latency_sm103a.json must hold 961 cells (950 + 11 RD8 cells), got {}",
         cells.len()
     );
     let silicon_count = cells.iter().filter(|c| c.get("silicon").is_some()).count();
     assert_eq!(
-        silicon_count, 841,
-        "dep_latency_sm103a.json must have 841 silicon-measured cells (813 + 18 new + 10 upgraded RD9 tcgen05), got {silicon_count}"
+        silicon_count, 853,
+        "dep_latency_sm103a.json must have 853 silicon-measured cells (841 + 11 RD8 + 1 R2UR->LDG u1), got {silicon_count}"
     );
 
     let mut keys: Vec<(String, String, String)> = Vec::with_capacity(cells.len());

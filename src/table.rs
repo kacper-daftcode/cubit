@@ -955,12 +955,10 @@ impl IsaTable {
     /// without altering `self.entries` (so `num_keys()` / `num_groups()` / `SOURCE.json` pins
     /// stay byte-exact).
     ///
-    /// Currently adds SM120-family `FHFMA_R_R_R_R` (opcode `0x223`, bit 81=1; bit 82=BF16;
-    /// bits [79:78]=RN/RM/RP/RZ; bit 77=SAT; bits 83/84=Ra.H1/Rb.H1) across all 16 FP16 + BF16
-    /// rounding/SAT variants, verified bit-for-bit against `nvdisasm 13.0 -b SM120` and
-    /// Triton 3.7 GEMV/RMSNorm cubins. Scoped to SM120/SM121a (`sm_103a`/`sm_100a` ship
-    /// measured BF16-only `FHFMA_R_R_R_R` rows and enforce fail-closed FP16 rejection in
-    /// `tests/hidden_b300_fhfma_bf16.rs`).
+    /// Note: `FHFMA_R_R_R_R` (opcode `0x223`, all 16 FP16 + BF16 variants) is served natively
+    /// from all four canonical JSON tables (`sm120`, `sm121a`, `sm103a`, `sm100a`) since `isa12`,
+    /// so its runtime supplemental branch is retired. Retains verified SM120-family supplemental
+    /// rows for `LDG_R_dARI` (cache-policy x width x LTC x scope), `UI2FP_UR_UR`, and `UF2I_UR_UR`.
     fn build_supplemental_entries(
         entries: &HashMap<String, InsKeyEntry>,
         ef_flags: u32,
@@ -970,9 +968,9 @@ impl IsaTable {
             return out;
         }
         // Only add when the table actually carries FFMA_R_R_R_R (avoids polluting tiny unit-test tables).
-        let Some(ffma_ref) = entries.get("FFMA_R_R_R_R") else {
+        if !entries.contains_key("FFMA_R_R_R_R") {
             return out;
-        };
+        }
 
         // Collect `and_base` values already owned by non-`encode_only` entries in the base table
         // for the supplemented families so synthesized rows never shadow measured dotted keys
@@ -980,8 +978,7 @@ impl IsaTable {
         let mut owned_bases: std::collections::HashSet<u128> = std::collections::HashSet::new();
         for (k, ike) in entries {
             if ike.encode_only
-                || !(k.starts_with("FHFMA")
-                    || k.starts_with("LDG")
+                || !(k.starts_with("LDG")
                     || k.starts_with("UI2FP")
                     || k.starts_with("UF2I"))
             {
@@ -994,86 +991,7 @@ impl IsaTable {
             }
         }
 
-        let f = |shift: u32, bits: u32, token_idx: i32, extraction: Extraction| Field {
-            shift,
-            bits,
-            mask: if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 },
-            token_idx,
-            extraction,
-        };
-        let fields = vec![
-            f(12, 4, 0, Extraction::Guard),
-            f(16, 8, 1, Extraction::Reg),
-            f(24, 8, 2, Extraction::Reg),
-            f(72, 1, 2, Extraction::Neg),
-            f(73, 1, 2, Extraction::Abs),
-            f(122, 1, 2, Extraction::Reuse),
-            f(83, 1, 2, Extraction::OpModFlag("H1".to_string())),
-            f(32, 8, 3, Extraction::Reg),
-            f(63, 1, 3, Extraction::Neg),
-            f(62, 1, 3, Extraction::Abs),
-            f(123, 1, 3, Extraction::Reuse),
-            f(84, 1, 3, Extraction::OpModFlag("H1".to_string())),
-            f(64, 8, 4, Extraction::Reg),
-            f(75, 1, 4, Extraction::Neg),
-            f(74, 1, 4, Extraction::Abs),
-            f(124, 1, 4, Extraction::Reuse),
-        ];
-        const VAR_MASK: u128 = 0x1c00000000180fffc00000fffffff000;
-        const BASE_FP16: u128 = 0x00000000000200000000000000000223;
-        const ROUND_SAT: [(&str, u128); 8] = [
-            ("",        0x0000_0000_0000_0000_0000_0000_0000_0000),
-            ("RM",      0x0000_0000_0000_4000_0000_0000_0000_0000),
-            ("RP",      0x0000_0000_0000_8000_0000_0000_0000_0000),
-            ("RZ",      0x0000_0000_0000_c000_0000_0000_0000_0000),
-            ("SAT",     0x0000_0000_0000_2000_0000_0000_0000_0000),
-            ("RM,SAT",  0x0000_0000_0000_6000_0000_0000_0000_0000),
-            ("RP,SAT",  0x0000_0000_0000_a000_0000_0000_0000_0000),
-            ("RZ,SAT",  0x0000_0000_0000_e000_0000_0000_0000_0000),
-        ];
-        let existing = entries.get("FHFMA_R_R_R_R");
-        let mut mgs: HashMap<String, ModGroupEntry> = HashMap::new();
-        for &(is_bf16, bf_bit) in &[(false, 0u128), (true, 1u128 << 82)] {
-            for &(rs_name, rs_bits) in &ROUND_SAT {
-                let mg_key = match (is_bf16, rs_name.is_empty()) {
-                    (false, true)  => String::new(),
-                    (false, false) => rs_name.to_string(),
-                    (true,  true)  => "BF16".to_string(),
-                    (true,  false) => format!("BF16,{rs_name}"),
-                };
-                let and_base = BASE_FP16 | bf_bit | rs_bits;
-                if existing.is_some_and(|e| e.mod_groups.contains_key(&mg_key))
-                    || owned_bases.contains(&and_base)
-                {
-                    continue;
-                }
-                mgs.insert(
-                    mg_key,
-                    ModGroupEntry {
-                        and_base,
-                        claim_forbid: Vec::new(),
-                        variable_mask: VAR_MASK,
-                        fields: fields.clone(),
-                        encode_only: false,
-                        addr_width: None,
-                        row_probe: true,
-                    },
-                );
-            }
-        }
-        if !mgs.is_empty() {
-            out.insert(
-                "FHFMA_R_R_R_R".to_string(),
-                InsKeyEntry {
-                    mod_groups: mgs.into(),
-                    ctrl_class: ffma_ref.ctrl_class.clone(),
-                    epoch_upper32: ffma_ref.epoch_upper32,
-                    encode_only: false,
-                },
-            );
-        }
-
-        // 2. LDG_R_dARI: missing cache-policy (.EF, .EL, .LU) x width (U8..128) x LTC x scope
+        // 1. LDG_R_dARI: missing cache-policy (.EF, .EL, .LU) x width (U8..128) x LTC x scope
         //    variants verified bit-for-bit against `nvdisasm 13.0 -b SM120`.
         //    Bits [85:84] = cache policy (0=.EF, 1=default, 2=.EL, 3=.LU);
         //    Bits [75:73] = width (0=U8..6=128); Bits [69:68] = LTC; Bits [80:76] = scope/strength.

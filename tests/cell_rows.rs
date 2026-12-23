@@ -295,7 +295,7 @@ fn a_row_that_raises_or_undercuts_what_is_measured_is_refused_by_name() {
     refused(r#""kind":"trial","producer":"CS2UR","consumer":"IMAD","role":"r1","L":5"#, "producer form");
     // the row's own floor: a law the table does not hold
     refused(
-        r#""kind":"trial","producer":"UISETP","consumer":"BRA","role":"gc","L":8,"floor":9,"floor_by":"the vendor's own distance""#,
+        r#""kind":"trial","producer":"UFSETP","consumer":"BRA","role":"gc","L":8,"floor":9,"floor_by":"the vendor's own distance""#,
         "below the row's own floor 9",
     );
     // a kind and a role that are none, a field that is none
@@ -309,7 +309,7 @@ fn a_row_that_raises_or_undercuts_what_is_measured_is_refused_by_name() {
     // and the floor is kept where the row stands on it
     let b = build(
         A_SUM_BEHIND_A_MOVE,
-        &with("yes", &[r#""kind":"trial","producer":"UISETP","consumer":"BRA","role":"gc","L":9,"floor":9,"floor_by":"the vendor's own distance""#]),
+        &with("yes", &[r#""kind":"trial","producer":"UFSETP","consumer":"BRA","role":"gc","L":9,"floor":9,"floor_by":"the vendor's own distance""#]),
         &SWITCH,
     );
     assert!(b.ok, "{}", b.log);

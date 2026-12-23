@@ -195,7 +195,7 @@ fn the_cell_is_ptxas_minimum_of_the_census_and_no_measured_floor_stands_above_it
     // the default stays what it was for every pair on a uniform register without a cell
     let t: Value = serde_json::from_str(TABLE).unwrap();
     assert_eq!(t["defaults"]["uniform"], 13);
-    assert!(cell("UMOV", "USHF", "u1").is_none() && cell("UISETP", "BRA", "gc").is_none(), "a pair without a cell of this kind has one");
+    assert!(cell("UMOV", "USHF", "u1").is_none() && cell("UFSETP", "BRA", "gc").is_none(), "a pair without a cell of this kind has one");
 }
 
 #[test]

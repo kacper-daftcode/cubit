@@ -233,7 +233,9 @@ def test_law4_keep_barriers_safety_varlat_usetmaxreg_brx_and_legality_diff() -> 
     dis = cubit.disassemble_frozen(cubin)["py_law4"]
     assert "__raw__" not in dis
     assert ":-:S13] ELECT P0," in dis
-    assert ":-:S10] UISETP.NE.U32.AND UP0," in dis
+    # RD8 (A131): BRA.U UP0 operand condition (role="p") is silicon-certified 8c
+    # while @UP0 BRA guard (role="gc") remains 10c.
+    assert ":-:S08] UISETP.NE.U32.AND UP0," in dis
     assert ":S15] MUFU.TANH R6, R2" in dis
     assert ":S08] LDC R5, c[0x0][0x380]" in dis
     assert ":S09] LDTM.x8 R8, tmem[UR4]" in dis

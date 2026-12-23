@@ -2342,6 +2342,78 @@
       "silicon": "RD5 #018 sm_103a: FHADD/FHADD.BF16 -> FP32 ALU exact 4c floor (st1..3=FAIL, st4=PASS; 0/2,097,152 IEEE mismatches)"
     },
     {
+      "producer": "FHFMA",
+      "consumer": "FADD",
+      "role": "r1",
+      "L": 4,
+      "basis": "RD8 Front U C13 sm_103a silicon floor 4: 0/108,512 IEEE-754 .RN diffs, S01..S03 stale, S04 fresh @ W=1 & W=32",
+      "silicon": "RD8 Front U C13 sm_103a (W=1 & W=32): FHFMA FP16+BF16 (0x223) exact 4c fixed RAW floor (0/108,512 IEEE-754 .RN diffs)"
+    },
+    {
+      "producer": "FHFMA",
+      "consumer": "FADD",
+      "role": "r2",
+      "L": 4,
+      "basis": "RD8 Front U C13 sm_103a silicon floor 4: 0/108,512 IEEE-754 .RN diffs, S01..S03 stale, S04 fresh @ W=1 & W=32",
+      "silicon": "RD8 Front U C13 sm_103a (W=1 & W=32): FHFMA FP16+BF16 (0x223) exact 4c fixed RAW floor (0/108,512 IEEE-754 .RN diffs)"
+    },
+    {
+      "producer": "FHFMA",
+      "consumer": "FFMA",
+      "role": "r1",
+      "L": 4,
+      "basis": "RD8 Front U C13 sm_103a silicon floor 4: 0/108,512 IEEE-754 .RN diffs, S01..S03 stale, S04 fresh @ W=1 & W=32",
+      "silicon": "RD8 Front U C13 sm_103a (W=1 & W=32): FHFMA FP16+BF16 (0x223) exact 4c fixed RAW floor (0/108,512 IEEE-754 .RN diffs)"
+    },
+    {
+      "producer": "FHFMA",
+      "consumer": "FFMA",
+      "role": "r2",
+      "L": 4,
+      "basis": "RD8 Front U C13 sm_103a silicon floor 4: 0/108,512 IEEE-754 .RN diffs, S01..S03 stale, S04 fresh @ W=1 & W=32",
+      "silicon": "RD8 Front U C13 sm_103a (W=1 & W=32): FHFMA FP16+BF16 (0x223) exact 4c fixed RAW floor (0/108,512 IEEE-754 .RN diffs)"
+    },
+    {
+      "producer": "FHFMA",
+      "consumer": "FFMA",
+      "role": "r3",
+      "L": 4,
+      "basis": "RD8 Front U C13 sm_103a silicon floor 4: 0/108,512 IEEE-754 .RN diffs, S01..S03 stale, S04 fresh @ W=1 & W=32",
+      "silicon": "RD8 Front U C13 sm_103a (W=1 & W=32): FHFMA FP16+BF16 (0x223) exact 4c fixed RAW floor (0/108,512 IEEE-754 .RN diffs)"
+    },
+    {
+      "producer": "FHFMA",
+      "consumer": "FHFMA",
+      "role": "r1",
+      "L": 4,
+      "basis": "RD8 Front U C13 sm_103a silicon floor 4: 0/108,512 IEEE-754 .RN diffs, S01..S03 stale, S04 fresh @ W=1 & W=32",
+      "silicon": "RD8 Front U C13 sm_103a (W=1 & W=32): FHFMA FP16+BF16 (0x223) exact 4c fixed RAW floor (0/108,512 IEEE-754 .RN diffs)"
+    },
+    {
+      "producer": "FHFMA",
+      "consumer": "FHFMA",
+      "role": "r2",
+      "L": 4,
+      "basis": "RD8 Front U C13 sm_103a silicon floor 4: 0/108,512 IEEE-754 .RN diffs, S01..S03 stale, S04 fresh @ W=1 & W=32",
+      "silicon": "RD8 Front U C13 sm_103a (W=1 & W=32): FHFMA FP16+BF16 (0x223) exact 4c fixed RAW floor (0/108,512 IEEE-754 .RN diffs)"
+    },
+    {
+      "producer": "FHFMA",
+      "consumer": "FHFMA",
+      "role": "r3",
+      "L": 4,
+      "basis": "RD8 Front U C13 sm_103a silicon floor 4: 0/108,512 IEEE-754 .RN diffs, S01..S03 stale, S04 fresh @ W=1 & W=32",
+      "silicon": "RD8 Front U C13 sm_103a (W=1 & W=32): FHFMA FP16+BF16 (0x223) exact 4c fixed RAW floor (0/108,512 IEEE-754 .RN diffs)"
+    },
+    {
+      "producer": "FHFMA",
+      "consumer": "FMUL",
+      "role": "r1",
+      "L": 4,
+      "basis": "RD8 Front U C13 sm_103a silicon floor 4: 0/108,512 IEEE-754 .RN diffs, S01..S03 stale, S04 fresh @ W=1 & W=32",
+      "silicon": "RD8 Front U C13 sm_103a (W=1 & W=32): FHFMA FP16+BF16 (0x223) exact 4c fixed RAW floor (0/108,512 IEEE-754 .RN diffs)"
+    },
+    {
       "producer": "FMNMX3",
       "consumer": "FMNMX3",
       "role": "r1",
@@ -4636,7 +4708,8 @@
       "consumer": "LDG",
       "role": "u1",
       "L": 13,
-      "basis": "conservative soundness floor (ptxas=13; Stage-0 uniform descriptor sibling of LDS/LDCU floor=12)"
+      "basis": "sm_103a RD8 silicon floor 12 (+1 conservative margin -> L=13 matching sibling R2UR -> LDCU; S11:- FAIL 705c, S12:- PASS, Y=1 fails ALL)",
+      "silicon": "RD8 RedTeam-U Attack #3B sm_103a (W=1 & W=32): R2UR -> LDG desc[UR] (u1) S11:- FAIL 705c, S12:- PASS, Y=1 fails ALL; retains L=13 conservative +1 margin matching sibling R2UR -> LDCU"
     },
     {
       "producer": "R2UR",
@@ -6753,6 +6826,14 @@
     },
     {
       "producer": "UISETP",
+      "consumer": "BRA",
+      "role": "p",
+      "L": 8,
+      "basis": "RD8 Front U C11 sm_103a silicon floor 8 (UISETP -> BRA.U UP0 operand-0 condition role p; keeps @UP0 BRA guard gc=10 intact)",
+      "silicon": "RD8 Front U C11 sm_103a (W=1 & W=32): UISETP -> BRA.U UP0, label (role p, no @UP guard) exact 8c floor; @UP0 BRA guard (role gc) remains L=10 (K4-L L6-2)"
+    },
+    {
+      "producer": "UISETP",
       "consumer": "IADD3",
       "role": "g",
       "L": 10,
@@ -7879,6 +7960,14 @@
       "L": 2,
       "basis": "B300 sm_103a silicon floor 2 Y-safe (UMOV -> LDCU u1)",
       "silicon": "UMOV/UMOV_IMM -> LDCU.32/.64 (u1): d0 Y0=1 (628/628), d0 Y1=2 (S01:Y 0/628 stale, S02:Y 628/628); L=2 Y-safe"
+    },
+    {
+      "producer": "UMOV",
+      "consumer": "LDG",
+      "role": "u1",
+      "L": 2,
+      "basis": "RD8 RedTeam-U Attack #3B sm_103a silicon floor 2 Y-safe (UMOV -> LDG desc[UR] u1: S01:- PASS, S01:Y FAIL 802c, S02:Y PASS)",
+      "silicon": "RD8 RedTeam-U Attack #3B sm_103a (W=1 & W=32): UMOV -> LDG desc[UR] (u1) S01:- PASS, S01:Y FAIL 802c, S02:Y PASS; L=2 Y-safe"
     },
     {
       "producer": "UMOV",

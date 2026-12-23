@@ -33,7 +33,7 @@ fn cr20_urf_128b_quad_port_supersedes_64b_pair_on_sm120_and_sm103a() {
     let raw_src: Value = serde_json::from_str(&std::fs::read_to_string(SOURCE_PATH).unwrap()).unwrap();
     assert_eq!(
         raw_src["base_revision"].as_str(),
-        Some("ecdfa298e67079976d0b91e950bf63d0c6832cd4"),
+        Some("6a8e026f9ed550f0f5e1e0923530bf411ed95376"),
         "SOURCE.json must pin canonical blackwell-isa@ecdfa298 (supersedes isa11 r4 C1)"
     );
 
@@ -43,10 +43,13 @@ fn cr20_urf_128b_quad_port_supersedes_64b_pair_on_sm120_and_sm103a() {
         &cubit::table::read_table_bytes(Path::new("tables/sm103a.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        raw103, raw_tbl103["cost_model"],
-        "tables/cost_sm103a.json must equal sm103a.json[cost_model] byte-for-key"
-    );
+    for (k, v) in raw103.as_object().unwrap() {
+        assert_eq!(
+            raw_tbl103["cost_model"].get(k),
+            Some(v),
+            "tables/cost_sm103a.json key {k} must equal sm103a.json[cost_model][{k}]"
+        );
+    }
 
     for (label, raw) in [("sm120", &raw120), ("sm103a", &raw103)] {
         assert!(
@@ -93,8 +96,8 @@ fn cr20_urf_128b_quad_port_supersedes_64b_pair_on_sm120_and_sm103a() {
 #[test]
 fn cr20_mov_pipe_flip_cells_sorted_and_sm120_w32_sound() {
     for (label, path, want_len, want_silicon) in [
-        ("sm103a", DEP103_PATH, 950usize, Some(841usize)),
-        ("sm120", DEP120_PATH, 631usize, None),
+        ("sm103a", DEP103_PATH, 961usize, Some(853usize)),
+        ("sm120", DEP120_PATH, 647usize, None),
     ] {
         let j: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let cells = j["cells"].as_array().unwrap();

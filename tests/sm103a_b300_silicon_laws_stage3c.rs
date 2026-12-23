@@ -450,7 +450,9 @@ L_end:
     let out1 = assemble_and_disasm_sm103a(&table, &index, seed, &kb_cfg);
     assert!(!out1.contains("__raw__"), "BRA bit 25 corrupted under keep_barriers:\n{out1}");
     assert!(out1.contains(":-:S13] ELECT P0,"), "ELECT S13 must be preserved:\n{out1}");
-    assert!(out1.contains(":-:S10] UISETP.NE.U32.AND UP0,"), "UISETP->BRA.U S10 must be preserved:\n{out1}");
+    // RD8 (A131): BRA.U UP0 operand condition (role="p") is silicon-certified 8c
+    // while @UP0 BRA guard (role="gc") remains 10c.
+    assert!(out1.contains(":-:S08] UISETP.NE.U32.AND UP0,"), "UISETP->BRA.U S08 must be preserved:\n{out1}");
     assert!(out1.contains(":S15] MUFU.TANH R6, R2"), "W- MUFU.TANH S15 must be preserved:\n{out1}");
     assert!(out1.contains(":S08] LDC R5, c[0x0][0x380]"), "W- LDC S08 must be preserved:\n{out1}");
     assert!(out1.contains(":S09] LDTM.x8 R8, tmem[UR4]"), "W- LDTM S09 must be preserved:\n{out1}");

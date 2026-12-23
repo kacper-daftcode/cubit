@@ -53,18 +53,35 @@ fn fixture_render_encode_and_negatives() {
                     assert_eq!(encoded, word, "{arch}: exact encoding {word:032x}");
                     exact += 1;
                 }
-            } else if vendor.is_none() {
+            } else if let Some(v) = vendor {
+                if v.starts_with("FHFMA") {
+                    // RD8 FP16 FHFMA closure (isa12): bare FP16 FHFMA (hi[19:16]=0x2) now decodes
+                    // and round-trips natively alongside BF16 on sm103a & sm100a.
+                    let decoded = index.decode(word, 0, &table)
+                        .unwrap_or_else(|e| panic!("{arch}: FP16 FHFMA {word:032x} must decode natively: {e}"));
+                    assert_eq!(decoded.key, KEY, "{arch}: FP16 witness {word:032x}");
+                    let rendered = cubit::printer::to_sass_lossless(&decoded);
+                    assert_eq!(rendered.trim(), v.trim(), "{arch}: FP16 render {word:032x}");
+                    let ctrl = cubit::scheduling::format_control_code(
+                        &cubit::scheduling::decode_sched_upper32((word >> 96) as u32));
+                    let parsed = cubit::parse_cuasm_line(&format!("[{ctrl}] {rendered} ;"), 0).unwrap();
+                    let reenc = cubit::encoder::encode_instruction(&parsed, &table).unwrap();
+                    assert_eq!(reenc, word, "{arch}: FP16 exact encoding {word:032x}");
+                }
+            } else {
                 assert!(index.decode(word, 0, &table).is_err(),
                     "{arch}: unnamed/illegal must stay unclaimed {word:032x}");
                 negatives += 1;
-            } else if vendor.unwrap().starts_with("FHFMA") {
-                assert!(index.decode(word, 0, &table).is_err(),
-                    "{arch}: other FHFMA form must stay unclaimed {word:032x}");
-                negatives += 1;
             }
         }
+        // Bare FP16 FHFMA is now valid (hi[19:16] = 0x2); verify it encodes natively.
+        let fp16_word = cubit::encoder::encode_instruction(
+            &cubit::parse_cuasm_line("FHFMA R1, R2, R3, R4 ;", 0).unwrap(),
+            &table,
+        )
+        .unwrap_or_else(|e| panic!("{arch}: bare FP16 FHFMA must encode natively: {e}"));
+        assert_eq!((fp16_word >> 80) & 0xf, 0x2, "{arch}: FP16 FHFMA hi[19:16] == 0x2");
         for invalid in [
-            "FHFMA R1, R2, R3, R4 ;",
             "FHFMA.BF16.FTZ R1, R2, R3, R4 ;",
             "FHFMA.BF16.FMZ R1, R2, R3, R4 ;",
             "FHFMA.BF16 R1, R2.INVALID3, R3, R4 ;",
@@ -75,7 +92,7 @@ fn fixture_render_encode_and_negatives() {
     }
     assert_eq!(production, 778);
     assert_eq!((adopted, exact, inert_refused), (1418, 1418, 944));
-    assert!(negatives >= 60, "negatives={negatives}");
+    assert!(negatives >= 52, "negatives={negatives}");
 }
 
 #[test]
@@ -86,13 +103,25 @@ fn measured_fields_and_provenance() {
         production += usize::from(row["kind"] == "H-production");
     }
     assert_eq!(production, 389);
+    const FP16_SRC: &str = "rd8-fhfma-fp16-bf16-2026-12-14";
     for arch in ["sm103a", "sm100a"] {
         let raw: Value = serde_json::from_slice(&cubit::table::read_table_bytes(
             std::path::Path::new(&format!("tables/{arch}.json"))).unwrap()).unwrap();
         assert_eq!(raw["_meta"]["provenance"]["sources"][SRC]["rows"], 8);
+        assert_eq!(raw["_meta"]["provenance"]["sources"][FP16_SRC]["rows"], 8);
         let entry = &raw["instructions"][KEY];
         assert_eq!(entry["base_op"], "FHFMA");
-        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 8);
+        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 16);
+        for (modifiers, bit) in [("", 0), ("SAT", 77), ("RM", 78), ("RP", 79),
+            ("RM,SAT", 0), ("RP,SAT", 0), ("RZ", 0), ("RZ,SAT", 0)] {
+            let row = &entry["mod_groups"][modifiers];
+            assert_eq!(row["_src"], FP16_SRC);
+            let base = u128::from_str_radix(row["and_base"].as_str().unwrap()
+                .trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(base & 0xfff, 0x223);
+            assert_eq!((base >> 80) & 0xf, 0x2);
+            if bit > 0 { assert_ne!(base & (1u128 << bit), 0); }
+        }
         for (modifiers, bit) in [("BF16", 0), ("BF16,SAT", 77), ("BF16,RM", 78),
             ("BF16,RP", 79), ("BF16,RM,SAT", 0), ("BF16,RP,SAT", 0),
             ("BF16,RZ", 0), ("BF16,RZ,SAT", 0)] {

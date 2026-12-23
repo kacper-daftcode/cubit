@@ -924,3 +924,214 @@ fn c2_opt_in_y0_s01_floor_advisory_and_sched_b300_wide_tensor_compat() {
         "sched_b300_wide_tensor must emit 0 [Y=1, S>=12]: {rep}"
     );
 }
+
+// ============================================================================
+// C3 (A131): Vendor isa12, Retire FHFMA Workaround, & RD8 dep_latency Closure
+// ============================================================================
+
+#[test]
+fn c3_fhfma_fp16_and_bf16_native_on_sm120_and_sm103a_with_no_workaround() {
+    // 1. All 4 vendored JSON tables carry native FHFMA_R_R_R_R with 16 FP16+BF16 mod_groups.
+    for arch in ["sm120", "sm103a", "sm100a", "sm121a"] {
+        let raw: serde_json::Value = serde_json::from_slice(
+            &cubit::table::read_table_bytes(Path::new(&format!("tables/{arch}.json"))).unwrap(),
+        )
+        .unwrap();
+        let fh = raw["instructions"]
+            .get("FHFMA_R_R_R_R")
+            .unwrap_or_else(|| panic!("{arch}: missing native FHFMA_R_R_R_R in JSON table"));
+        assert_eq!(
+            fh["mod_groups"].as_object().unwrap().len(),
+            16,
+            "{arch}: FHFMA_R_R_R_R must carry all 16 FP16+BF16 mod_groups natively"
+        );
+    }
+
+    // 2. Encode & decode-roundtrip all 16 FP16 + BF16 variants with .H1, signs, abs, .reuse on SM120 & SM103a.
+    let variants = [
+        ("", 0x20u128),
+        (".SAT", 0x22),
+        (".RM", 0x24),
+        (".RM.SAT", 0x26),
+        (".RP", 0x28),
+        (".RP.SAT", 0x2a),
+        (".RZ", 0x2c),
+        (".RZ.SAT", 0x2e),
+        (".BF16", 0x60),
+        (".BF16.SAT", 0x62),
+        (".BF16.RM", 0x64),
+        (".BF16.RM.SAT", 0x66),
+        (".BF16.RP", 0x68),
+        (".BF16.RP.SAT", 0x6a),
+        (".BF16.RZ", 0x6c),
+        (".BF16.RZ.SAT", 0x6e),
+    ];
+    for arch in ["sm120", "sm103a"] {
+        let tbl = IsaTable::load(Path::new(&format!("tables/{arch}.json.gz"))).unwrap();
+        let idx = DecodeIndex::build(&tbl);
+        for (mods, hi_nibbles) in variants {
+            let src = format!(
+                "[B------:R-:W-:Y:S04] FHFMA{mods} R4, -R2.H1.reuse, |R3.H1|, R5 ;"
+            );
+            let parsed = cubit::parse_cuasm_line(&src, 0).expect("parse FHFMA");
+            let word = cubit::encoder::encode_instruction(&parsed, &tbl)
+                .unwrap_or_else(|e| panic!("{arch}: encode `{src}` failed: {e}"));
+            assert_eq!(word & 0xfff, 0x223, "{arch}/{mods}: opcode 0x223");
+            assert_eq!(
+                (word >> 76) & 0x7f,
+                hi_nibbles,
+                "{arch}/{mods}: bits [82:76] (BF16/FP16/rounding/SAT)"
+            );
+            assert_eq!(
+                (word >> 83) & 0x3,
+                0x3,
+                "{arch}/{mods}: Ra.H1@83 and Rb.H1@84"
+            );
+            let dec = idx.decode(word, 0, &tbl).expect("decode FHFMA");
+            assert_eq!(dec.key, "FHFMA_R_R_R_R");
+            let rendered = cubit::printer::to_sass_lossless(&dec);
+            let reparsed = cubit::parse_cuasm_line(
+                &format!("[B------:R-:W-:Y:S04] {rendered} ;"),
+                0,
+            )
+            .expect("reparse FHFMA");
+            let reenc = cubit::encoder::encode_instruction(&reparsed, &tbl).expect("reencode");
+            assert_eq!(reenc, word, "{arch}/{mods}: roundtrip mismatch");
+        }
+    }
+
+    // 3. FHFMA -> {FADD r1/r2, FFMA r1/r2/r3, FHFMA r1/r2/r3, FMUL r1} = non-defaulted L=4 on both SKUs.
+    for (spec, sm) in [("sm120", 120u32), ("sm103a", 103)] {
+        let dt = DepLatTable::from_spec(spec, sm).unwrap();
+        for (cons, label) in [
+            ("FADD R10, R4, R6", "FHFMA->FADD r1"),
+            ("FADD R10, R6, R4", "FHFMA->FADD r2"),
+            ("FFMA R10, R4, R6, R8", "FHFMA->FFMA r1"),
+            ("FFMA R10, R6, R4, R8", "FHFMA->FFMA r2"),
+            ("FFMA R10, R6, R8, R4", "FHFMA->FFMA r3"),
+            ("FHFMA R10, R4, R6, R8", "FHFMA->FHFMA r1"),
+            ("FHFMA R10, R6, R4, R8", "FHFMA->FHFMA r2"),
+            ("FHFMA R10, R6, R8, R4", "FHFMA->FHFMA r3"),
+            ("FMUL R10, R4, R6", "FHFMA->FMUL r1"),
+        ] {
+            let bad = vec![
+                mk_insn("FHFMA R4, R2, R3, R5", 0x00, 3, true),
+                mk_insn(cons, 0x10, 1, true),
+            ];
+            let rb = dep_stall::check(&bad, &dt);
+            assert!(
+                rb.iter().any(|v| v.have == 3 && v.need == 4 && !v.defaulted),
+                "{spec}/{label}: S03 must report non-defaulted need=4, got {rb:?}"
+            );
+            let ok = vec![
+                mk_insn("FHFMA R4, R2, R3, R5", 0x00, 4, true),
+                mk_insn(cons, 0x10, 1, true),
+            ];
+            assert!(
+                dep_stall::check(&ok, &dt).is_empty(),
+                "{spec}/{label}: S04 must pass"
+            );
+        }
+    }
+}
+
+#[test]
+fn c3_rd8_dep_latency_umov_desc_ur_r2ur_ldg_uiadd3_ldcu_and_uisetp_brau_split() {
+    let dt120 = DepLatTable::from_spec("sm120", 120).unwrap();
+    let dt103 = DepLatTable::from_spec("sm103a", 103).unwrap();
+
+    // 1. UMOV -> LDG desc[UR] u1 = L=2 (non-defaulted) on BOTH sm120 and sm103a.
+    for (spec, dt) in [("sm120", &dt120), ("sm103a", &dt103)] {
+        let bad = vec![
+            mk_insn("UMOV UR8, 0x12f00000", 0x00, 1, true),
+            mk_insn("LDG.E.128 R4, desc[UR8][R2.64]", 0x10, 1, true),
+        ];
+        let rb = dep_stall::check(&bad, dt);
+        assert!(
+            rb.iter().any(|v| v.have == 1 && v.need == 2 && !v.defaulted),
+            "{spec}: UMOV -> LDG u1 must be non-defaulted L=2, got {rb:?}"
+        );
+        let ok = vec![
+            mk_insn("UMOV UR8, 0x12f00000", 0x00, 2, true),
+            mk_insn("LDG.E.128 R4, desc[UR8][R2.64]", 0x10, 1, true),
+        ];
+        assert!(dep_stall::check(&ok, dt).is_empty(), "{spec}: UMOV -> LDG S02 must pass");
+    }
+
+    // 2. SM120 UMOV -> {LDCU, LDS} u1 = 2, R2UR -> LDG u1 = 12, UIADD3 -> LDCU u1 = 8 (non-defaulted).
+    let cfg_sync = SchedConfig {
+        sync_classes: Some(true),
+        ..Default::default()
+    };
+    sched_config::with_config(&cfg_sync, || {
+        for (prod, cons, want_l, label) in [
+            ("UMOV UR8, 0x10", "LDCU UR4, c[0x0][UR8+0x10]", 2u8, "UMOV->LDCU u1"),
+            ("UMOV UR8, 0x10", "LDS.128 R4, [R2+UR8]", 2, "UMOV->LDS u1"),
+            ("R2UR UR8, R10", "LDG.E.128 R4, desc[UR8][R2.64]", 12, "R2UR->LDG u1"),
+            ("UIADD3 UR8, UR4, 0x10, URZ", "LDCU UR4, c[0x0][UR8+0x10]", 8, "UIADD3->LDCU u1"),
+        ] {
+            let bad = vec![
+                mk_insn(prod, 0x00, want_l - 1, false),
+                mk_insn(cons, 0x10, 1, true),
+            ];
+            let rb = dep_stall::check(&bad, &dt120);
+            assert!(
+                rb.iter().any(|v| v.have == want_l - 1 && v.need == want_l && !v.defaulted),
+                "sm120/{label}: S{} must report non-defaulted need={want_l}, got {rb:?}",
+                want_l - 1
+            );
+            let ok = vec![mk_insn(prod, 0x00, want_l, false), mk_insn(cons, 0x10, 1, true)];
+            assert!(
+                dep_stall::check(&ok, &dt120).is_empty(),
+                "sm120/{label}: S{want_l} must pass"
+            );
+        }
+
+        // 3. UISETP -> BRA.U UP0, label (role p): SM120 retains scheduling floor L=13 (ablation
+        //    proves L=8..12 regresses multi-token DRAM-wave-coalesced kernels by +0.37%..+0.98%),
+        //    while B300 sm_103a uses silicon-certified L=8; @UP0 BRA guard (role gc) is L=10 on BOTH!
+        for (spec, dt, want_p) in [("sm120", &dt120, 13u8), ("sm103a", &dt103, 8u8)] {
+            // BRA.U operand-0 condition -> non-defaulted want_p (13 on sm120, 8 on sm103a)
+            let brau_bad = vec![
+                mk_insn("UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT", 0x00, want_p - 1, false),
+                mk_insn("BRA.U UP0, 0x20", 0x10, 5, false),
+                mk_insn("EXIT", 0x20, 5, false),
+            ];
+            let rbb = dep_stall::check(&brau_bad, dt);
+            assert!(
+                rbb.iter().any(|v| v.have == want_p - 1 && v.need == want_p && !v.defaulted),
+                "{spec}: UISETP -> BRA.U UP0 must report non-defaulted need={want_p}, got {rbb:?}"
+            );
+            let brau_ok = vec![
+                mk_insn("UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT", 0x00, want_p, false),
+                mk_insn("BRA.U UP0, 0x20", 0x10, 5, false),
+                mk_insn("EXIT", 0x20, 5, false),
+            ];
+            assert!(
+                dep_stall::check(&brau_ok, dt).is_empty(),
+                "{spec}: UISETP -> BRA.U UP0 at S{want_p} must pass"
+            );
+
+            // @UP0 BRA guard -> L=10 preserved on BOTH SKUs (K4-L L6-2!)
+            let guard_bad = vec![
+                mk_insn("UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT", 0x00, 9, false),
+                mk_insn("@UP0 BRA 0x20", 0x10, 5, false),
+                mk_insn("EXIT", 0x20, 5, false),
+            ];
+            let rgb = dep_stall::check(&guard_bad, dt);
+            assert!(
+                rgb.iter().any(|v| v.have == 9 && v.need == 10 && !v.defaulted),
+                "{spec}: UISETP -> @UP0 BRA guard must preserve non-defaulted need=10, got {rgb:?}"
+            );
+            let guard_ok = vec![
+                mk_insn("UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT", 0x00, 10, false),
+                mk_insn("@UP0 BRA 0x20", 0x10, 5, false),
+                mk_insn("EXIT", 0x20, 5, false),
+            ];
+            assert!(
+                dep_stall::check(&guard_ok, dt).is_empty(),
+                "{spec}: UISETP -> @UP0 BRA guard at S10 must pass"
+            );
+        }
+    });
+}
