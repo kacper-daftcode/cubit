@@ -269,8 +269,36 @@ fn use_operand(o: &Operand, x: &mut RegXfer, width: usize) {
                 }
             }
         }
+        Operand::Label(s) => {
+            if let Some((u, is_pair)) = crate::sync_class::desc_label_ur(s) {
+                let w = if is_pair { width.max(2) } else { width };
+                put(&mut x.uuses, &mut x.spans, u, w, RegDom::UR, 255, false);
+            }
+        }
         _ => {}
     }
+}
+
+/// Vector register width of tcgen05 `LDTM`/`STTM` from `.x1`/`.x2`/`.x4`/`.x8`/`.x16`/`.x32`/`.x64`/`.x128`.
+fn tmem_vec_width(insn: &Instruction) -> usize {
+    insn.opcode_full
+        .split('.')
+        .find_map(|seg| seg.strip_prefix('x').and_then(|d| d.parse::<usize>().ok()))
+        .filter(|&w| w > 0)
+        .unwrap_or(1)
+}
+
+/// Coordinate rank for TMA instructions (`UTMALDG`/`UTMASTG`/`UTMAREDG`/`UTMAPF`).
+fn tma_rank(insn: &Instruction) -> usize {
+    if insn.opcode_full.contains(".GATHER4") {
+        return 5;
+    }
+    for (m, r) in [(".5D", 5), (".4D", 4), (".3D", 3), (".2D", 2), (".1D", 1)] {
+        if insn.opcode_full.contains(m) {
+            return r;
+        }
+    }
+    0
 }
 
 /// Def the destination operand (position 0) with modifier-derived width.
@@ -292,7 +320,11 @@ fn has_reg_operands(insn: &Instruction) -> bool {
         matches!(
             o,
             Operand::Reg { .. } | Operand::UReg { .. } | Operand::Addr { .. } | Operand::Desc { .. }
-        ) || matches!(o, Operand::ConstMem { base_reg: Some(_), .. } | Operand::ConstMem { ur_reg: Some(_), .. })
+        ) || matches!(
+            o,
+            Operand::ConstMem { base_reg: Some(_), .. }
+                | Operand::ConstMem { ur_reg: Some(_), .. }
+        ) || matches!(o, Operand::Label(s) if crate::sync_class::desc_label_ur(s).is_some())
     })
 }
 
@@ -319,16 +351,23 @@ pub fn role_class(base_op: &str) -> Option<&'static str> {
         .or(match base_op {
             // Verified SM120/SM103a families absent from older operand_roles snapshots.
             "FHFMA" | "UI2FP" | "UF2I" | "UI2F" | "USHF" | "ULEA" | "UVIMNMX" | "FSET"
-            | "UFMUL" | "UFFMA" | "UFADD" | "UFSEL" | "USEL" | "UPOPC" | "UFLO" | "P2R" => {
-                Some("alu")
-            }
+            | "UFMUL" | "UFFMA" | "UFADD" | "UFSEL" | "USEL" | "UPOPC" | "UFLO" | "P2R"
+            |             "UPRMT" | "VIADD" | "FMNMX3" | "USGXT" | "VIADDMNMX" => Some("alu"),
             "IADD" => Some("iadd"),
             "FRND" => Some("frnd"),
             "UIMNMX" => Some("uimnmx"),
             "LEPC" => Some("lepc"),
             "LDL" => Some("load"),
-            "STL" => Some("store"),
-            "UFSETP" => Some("cmp"),
+            "STL" | "STAS" => Some("store"),
+            "LDTM" => Some("ldtm"),
+            "STTM" => Some("sttm"),
+            "UTMALDG" | "UTMASTG" | "UTMAREDG" | "UTMAPF" => Some("utma"),
+            "UTMACCTL" => Some("utmacctl"),
+            "UBLKPF" | "UBLKRED" => Some("ublk"),
+            "UTCHMMA" | "UTCQMMA" | "UTCIMMA" | "UTCMMA" | "UTCOMMA" => Some("utcmma"),
+            "UTCATOMSWS" => Some("urdef_first"),
+            "UFSETP" | "USETMAXREG" | "UGETNEXTWORKID" | "UTCBAR" | "UTCCP"
+            | "UTMACMDFLUSH" | "UMEMSETS" | "ARRIVES" => Some("cmp"),
             "DSETP" => Some("f64cmp"),
             _ => None,
         })
@@ -456,6 +495,184 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                         put(&mut x.uuses, &mut x.spans, *num, 2, RegDom::UR, 255, false);
                     }
                     _ => {}
+                }
+            }
+        }
+        // tcgen05 LDTM.xN:
+        // - 1-dest `LDTM[.16dp256bit][.xN] Rd, tmem[UR]`: writes Rd..Rd+N-1, reads tmem[UR].
+        // - 2-dest `LDTM.F32.*.STAT.xN Rd_stat, Rd_vec, tmem[UR]`: writes scalar Rd_stat (width 1)
+        //   and vector Rd_vec..Rd_vec+N-1 (width N), reads tmem[UR].
+        "ldtm" => {
+            let lw = tmem_vec_width(insn);
+            let two_dest = matches!(insn.operands.first(), Some(Operand::Reg { .. }))
+                && matches!(insn.operands.get(1), Some(Operand::Reg { .. }));
+            if two_dest {
+                def_operand0(insn, &mut x, 1);
+                if let Some(Operand::Reg { num, .. }) = insn.operands.get(1) {
+                    if *num != 255 {
+                        put(&mut x.rdefs, &mut x.spans, *num, lw, RegDom::R, 255, true);
+                    }
+                }
+                for o in &insn.operands[2.min(insn.operands.len())..] {
+                    use_operand(o, &mut x, 1);
+                }
+            } else {
+                def_operand0(insn, &mut x, lw);
+                for o in &insn.operands[1.min(insn.operands.len())..] {
+                    use_operand(o, &mut x, 1);
+                }
+            }
+        }
+        // tcgen05 STTM.xN `STTM[.16dp...][.xN] tmem[UR], Rm`: reads tmem[UR] and Rm..Rm+N-1.
+        "sttm" => {
+            let sw = tmem_vec_width(insn);
+            for o in &insn.operands {
+                match o {
+                    Operand::Reg { .. } => use_operand(o, &mut x, sw),
+                    _ => use_operand(o, &mut x, 1),
+                }
+            }
+        }
+        // TMA async tensor ops (`UTMALDG`, `UTMASTG`, `UTMAREDG`, `UTMAPF`): no register defs;
+        // addr 0 reads smem (+mbar for UTMALDG) + rank coords; addr 1 reads 64-bit tmap pair.
+        "utma" => {
+            let rank = tma_rank(insn);
+            let mut addr_ord = 0usize;
+            for o in &insn.operands {
+                match o {
+                    Operand::Addr {
+                        base_reg,
+                        base_reg_suffix,
+                        ur_reg,
+                        ..
+                    } => {
+                        if let Some(b) = base_reg {
+                            if *b != 255 {
+                                put(
+                                    &mut x.ruses,
+                                    &mut x.spans,
+                                    *b,
+                                    suffix_width(base_reg_suffix),
+                                    RegDom::R,
+                                    255,
+                                    false,
+                                );
+                            }
+                        }
+                        if let Some(u) = ur_reg {
+                            if *u < 255 {
+                                let uw = if addr_ord == 0 {
+                                    match op {
+                                        "UTMALDG" => 2 + rank,
+                                        "UTMAPF" => rank.max(1),
+                                        _ => 1 + rank,
+                                    }
+                                } else if addr_ord == 1 {
+                                    2
+                                } else {
+                                    1
+                                };
+                                put(&mut x.uuses, &mut x.spans, *u, uw, RegDom::UR, 255, false);
+                            }
+                        }
+                        addr_ord += 1;
+                    }
+                    _ => use_operand(o, &mut x, 1),
+                }
+            }
+        }
+        // UTMACCTL: reads 64-bit tensor-map descriptor pointer pair `[URn]` -> URn:URn+1.
+        "utmacctl" => {
+            for o in &insn.operands {
+                match o {
+                    Operand::Addr {
+                        base_reg,
+                        base_reg_suffix,
+                        ur_reg,
+                        ..
+                    } => {
+                        if let Some(b) = base_reg {
+                            if *b != 255 {
+                                put(
+                                    &mut x.ruses,
+                                    &mut x.spans,
+                                    *b,
+                                    suffix_width(base_reg_suffix),
+                                    RegDom::R,
+                                    255,
+                                    false,
+                                );
+                            }
+                        }
+                        if let Some(u) = ur_reg {
+                            if *u < 255 {
+                                put(&mut x.uuses, &mut x.spans, *u, 2, RegDom::UR, 255, false);
+                            }
+                        }
+                    }
+                    _ => use_operand(o, &mut x, 1),
+                }
+            }
+        }
+        // Bulk prefetch / reduction (`UBLKPF`, `UBLKRED`): no register defs; 64-bit UR address pairs.
+        "ublk" => {
+            let src_is_global =
+                insn.opcode_full.contains(".S.G") || insn.opcode_full.contains(".G.G");
+            let mut addr_ord = 0usize;
+            for o in &insn.operands {
+                match o {
+                    Operand::Addr {
+                        base_reg,
+                        base_reg_suffix,
+                        ur_reg,
+                        ..
+                    } => {
+                        if let Some(b) = base_reg {
+                            if *b != 255 {
+                                put(
+                                    &mut x.ruses,
+                                    &mut x.spans,
+                                    *b,
+                                    suffix_width(base_reg_suffix),
+                                    RegDom::R,
+                                    255,
+                                    false,
+                                );
+                            }
+                        }
+                        if let Some(u) = ur_reg {
+                            if *u < 255 {
+                                let uw = if addr_ord == 0
+                                    || (op == "UBLKRED" && addr_ord == 1 && src_is_global)
+                                {
+                                    2
+                                } else {
+                                    1
+                                };
+                                put(&mut x.uuses, &mut x.spans, *u, uw, RegDom::UR, 255, false);
+                            }
+                        }
+                        addr_ord += 1;
+                    }
+                    _ => use_operand(o, &mut x, 1),
+                }
+            }
+        }
+        // tcgen05 async UMMA (`UTCHMMA`, `UTCQMMA`, `UTCIMMA`, `UTCMMA`, `UTCOMMA`):
+        // no register defs; reads gdesc[UR] pairs, idesc[UR], tmem[UR] (plus SFA/SFB pair at op 5).
+        "utcmma" => {
+            for (op_idx, o) in insn.operands.iter().enumerate() {
+                match o {
+                    Operand::Label(s) => {
+                        if let Some((u, is_pair)) = crate::sync_class::desc_label_ur(s) {
+                            let sf_tmem_pair = op_idx == 5
+                                && insn.operands.len() >= 7
+                                && s.starts_with("tmem[UR");
+                            let uw = if is_pair || sf_tmem_pair { 2 } else { 1 };
+                            put(&mut x.uuses, &mut x.spans, u, uw, RegDom::UR, 255, false);
+                        }
+                    }
+                    _ => use_operand(o, &mut x, 1),
                 }
             }
         }

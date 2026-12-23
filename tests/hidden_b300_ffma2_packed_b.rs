@@ -115,16 +115,18 @@ fn measured_lattice_and_provenance() {
         assert_eq!(adopted, 1285, "{arch}: measured lattice");
         assert_eq!(raw["_meta"]["provenance"]["sources"][SOURCE]["rows"], 1);
         let entry = &raw["instructions"]["FFMA2_R_R_R_R"];
+        // Original `""` group + 11 `b300-corpus-closure-2026-12-23` rounding/FTZ/FMZ groups
+        // (`tablefmt.py` moves `_src` to per-mod_group).
+        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 12);
+        let group = &entry["mod_groups"][""];
         assert_eq!(
             (
                 entry["operand_sig"].as_str(),
                 entry["base_op"].as_str(),
-                entry["_src"].as_str()
+                group["_src"].as_str()
             ),
             (Some("R_R_R_R"), Some("FFMA2"), Some(SOURCE))
         );
-        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 1);
-        let group = &entry["mod_groups"][""];
         assert_eq!(
             hex(&group["and_base"]),
             0x00000000000000000000000000000249u128

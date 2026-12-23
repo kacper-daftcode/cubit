@@ -95,6 +95,9 @@ enum Commands {
         table: PathBuf,
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
+        /// Restrict audit to `.text.<kernel>` sections matching any substring (repeatable; fails closed if 0 match).
+        #[arg(long = "kernel")]
+        kernels: Vec<String>,
         /// Stream all failures to JSONL (includes input, section and address).
         #[arg(long)]
         failures: Option<PathBuf>,
@@ -398,8 +401,8 @@ fn main() -> Result<()> {
             inputs,
             allow_arch_mismatch,
         } => cmd_roundtrip(&table, &records, &inputs, allow_arch_mismatch),
-        Commands::RoundtripStrict { table, inputs, failures, report, sass_dir, rebuilt_dir } =>
-            cmd_roundtrip_strict(&table, &inputs, failures.as_deref(), report.as_deref(), sass_dir.as_deref(), rebuilt_dir.as_deref()),
+        Commands::RoundtripStrict { table, inputs, kernels, failures, report, sass_dir, rebuilt_dir } =>
+            cmd_roundtrip_strict(&table, &inputs, &kernels, failures.as_deref(), report.as_deref(), sass_dir.as_deref(), rebuilt_dir.as_deref()),
         Commands::Ra {
             mode,
             plan,
@@ -1332,7 +1335,7 @@ fn cmd_disassemble(
 }
 
 fn cmd_roundtrip_strict(
-    table_path: &Path, inputs: &[PathBuf], failures_path: Option<&Path>,
+    table_path: &Path, inputs: &[PathBuf], kernel_filters: &[String], failures_path: Option<&Path>,
     report_path: Option<&Path>, sass_dir: Option<&Path>, rebuilt_dir: Option<&Path>,
 ) -> Result<()> {
     use std::io::Write;
@@ -1370,17 +1373,29 @@ fn cmd_roundtrip_strict(
             if let Some(dir) = sass_dir {
                 std::fs::write(dir.join(format!("input_{input_index:05}_section_{:05}.sass", kernel.section_index)), source)?;
             }
-            if rebuilt_dir.is_some() { sources.push((kernel.section.clone(), source.to_string())); }
+            if rebuilt_dir.is_some() {
+                sources.push((kernel.text_index.unwrap(), kernel.section.clone(), source.to_string()));
+            }
             Ok(())
         };
             let bytes = std::fs::read(input)?;
-            let report = cubit::roundtrip_audit::audit_cubin(&bytes, &table, &mut emit_failure, &mut emit_sass)?;
+            let report = cubit::roundtrip_audit::audit_cubin_filtered(
+                &bytes,
+                &table,
+                kernel_filters,
+                &mut emit_failure,
+                &mut emit_sass,
+            )?;
             if let Some(dir) = rebuilt_dir.filter(|_| report.passed) {
                 let mut rebuilt = cubit::elf::CubinFile::from_bytes(bytes.clone())?;
-                if sources.len() != rebuilt.text_sections.len() { bail!("semantic rebuild section count differs"); }
-                for (index, (section, source)) in sources.iter().enumerate() {
-                    if section != &rebuilt.text_sections[index].0 { bail!("semantic rebuild section order differs"); }
-                    cubit::roundtrip_audit::patch_semantic_section_at(&mut rebuilt, index, source, &table)?;
+                if kernel_filters.is_empty() && sources.len() != rebuilt.text_sections.len() {
+                    bail!("semantic rebuild section count differs");
+                }
+                for (text_idx, section, source) in &sources {
+                    if rebuilt.text_sections.get(*text_idx).map(|s| &s.0) != Some(section) {
+                        bail!("semantic rebuild section order differs");
+                    }
+                    cubit::roundtrip_audit::patch_semantic_section_at(&mut rebuilt, *text_idx, source, &table)?;
                 }
                 if rebuilt.bytes != bytes { bail!("complete ELF differs after semantic source rebuild"); }
                 std::fs::write(dir.join(format!("input_{input_index:05}.cubin")), rebuilt.bytes)?;
@@ -1513,7 +1528,7 @@ fn cmd_roundtrip(
     }
     // The reference oracle alone does not exercise our decoder or scheduling.
     // A passing roundtrip also requires the complete semantic text pipeline.
-    cmd_roundtrip_strict(table_path, inputs, None, None, None, None)
+    cmd_roundtrip_strict(table_path, inputs, &[], None, None, None, None)
 }
 
 fn cmd_patch(

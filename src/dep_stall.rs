@@ -1385,6 +1385,17 @@ impl DepLatTable {
             {
                 l = l.max(7);
             }
+            // sm_103a STS.128 address aliasing guardrail (K4L3-e30-sts128): width-qualified
+            // STS.128 requires >= 5 cycles on address role `a0` (`0xe30 MISALIGNED_ADDRESS` at
+            // S04), even when bare `STS` / `STS.64` carries a tighter silicon cell (e.g.
+            // `LOP3 -> STS a0 = 3`).
+            if self.arch == "sm_103a"
+                && cons.opcode == "STS"
+                && cons.modifiers.iter().any(|m| m == ".128")
+                && role == ROLE_A_BASE
+            {
+                l = l.max(5);
+            }
             defaulted |= role_defaulted;
             best = best.max(l);
         }
@@ -1556,6 +1567,17 @@ impl DepLatTable {
             {
                 l = l.max(7);
             }
+            // sm_103a STS.128 address aliasing guardrail (K4L3-e30-sts128): width-qualified
+            // STS.128 requires >= 5 cycles on address role `a0` (`0xe30 MISALIGNED_ADDRESS` at
+            // S04), even when bare `STS` / `STS.64` carries a tighter silicon cell (e.g.
+            // `LOP3 -> STS a0 = 3`).
+            if self.arch == "sm_103a"
+                && cons.opcode == "STS"
+                && cons.modifiers.iter().any(|m| m == ".128")
+                && role == "a0"
+            {
+                l = l.max(5);
+            }
             defaulted |= role_defaulted;
             best = best.max(l);
         }
@@ -1612,7 +1634,23 @@ impl DepLatTable {
         let op = prod.opcode.as_str();
         let mut best = 1u8;
         if r.members.iter().any(|m| m == &class || m == op) {
-            best = match r.spacing_by_first.as_ref().and_then(|by| by.get(&class).or_else(|| by.get(op))) {
+            let width_key = if op == "STS" {
+                if prod.modifiers.iter().any(|m| m == ".128") {
+                    Some("STS.128")
+                } else if prod.modifiers.iter().any(|m| m == ".64") {
+                    Some("STS.64")
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            best = match r.spacing_by_first.as_ref().and_then(|by| {
+                width_key
+                    .and_then(|wk| by.get(wk))
+                    .or_else(|| by.get(&class))
+                    .or_else(|| by.get(op))
+            }) {
                 Some(v) => *v,
                 None => r.spacing.unwrap_or(1),
             };
@@ -2694,7 +2732,50 @@ pub(crate) fn needs_of_into(
         }
         if let Some(use_idx) = csem.uses.iter().position(|&k| k == key) {
             let roles = csem.roles_for_use_idx(use_idx);
-            let (l, dflt) = t.latency_fast(prod, cons, psem, csem, key, roles, Some((d, c)));
+            let (mut l, mut dflt) = t.latency_fast(prod, cons, psem, csem, key, roles, Some((d, c)));
+            // B300 sm_103a silicon law: `BAR.SYNC.DEFER_BLOCKING` is a non-blocking barrier;
+            // uniform-ALU producers (`UIADD3`, etc.) feeding Stage-0/TMA/TMEM consumers
+            // (`LDTM`, `STTM`, `UTMASTG`, `UTMALDG`, `UTMAREDG`, etc.) across an intervening
+            // `BAR.SYNC.DEFER_BLOCKING` require cumulative >= 9 cycles (`S01 + S06 = 7`
+            // silently corrupted nvjet output `max_abs_diff = 3.109375`; `S01 + S08 = 9`
+            // bit-exact).
+            if t.arch == "sm_103a"
+                && (KEY_UNI..KEY_UPRED).contains(&key)
+                && is_uniform_alu_class(dep_class_str(prod))
+                && matches!(
+                    dep_class_str(cons),
+                    "LDTM"
+                        | "STTM"
+                        | "UTMASTG"
+                        | "UTMALDG"
+                        | "UTMAREDG"
+                        | "UTMAPF"
+                        | "SYNCS"
+                        | "UTCHMMA"
+                        | "UTCQMMA"
+                        | "UTCIMMA"
+                        | "UTCMMA"
+                        | "UTCOMMA"
+                        | "UTCCP"
+                        | "UTCBAR"
+                        | "UTCATOMSWS"
+                        | "UGETNEXTWORKID"
+                        | "UBLKCP"
+                        | "UBLKPF"
+                        | "UBLKRED"
+                        | "UMEMSETS"
+                )
+                && d < c
+                && insns[d + 1..c]
+                    .iter()
+                    .any(|x| x.opcode_full.starts_with("BAR.SYNC.DEFER_BLOCKING"))
+            {
+                let bar_floor = 9u8.saturating_add(t.margin).min(CAP);
+                if bar_floor > l {
+                    l = bar_floor;
+                    dflt = false;
+                }
+            }
             if l == 0 {
                 continue;
             }
@@ -3240,27 +3321,40 @@ fn raise_linear_prefix(
 /// the producers of the two halves are compared (a loop-carried pair written by two instructions
 /// is found; a pair written on two paths by one instruction each may be missed).
 pub fn blind_spots(insns: &[Instruction]) -> Vec<(usize, &'static str)> {
+    let sync_on = crate::sync_class::enabled();
     let mut out = Vec::new();
-    let has_64bit_pair = insns.iter().any(|ins| {
-        (ins.opcode == "IADD" && ins.modifiers.iter().any(|m| m == ".64"))
-            || ins.operands.iter().any(|o| {
-                matches!(
-                    o,
-                    Operand::Desc { base_reg: Some(_), base_reg_suffix: Some(sfx), .. }
-                    | Operand::Addr { base_reg: Some(_), base_reg_suffix: Some(sfx), .. }
-                        if sfx == "64" || sfx == ".64"
-                )
-            })
-    });
+    let has_64bit_pair = !sync_on
+        && insns.iter().any(|ins| {
+            (ins.opcode == "IADD" && ins.modifiers.iter().any(|m| m == ".64"))
+                || ins.operands.iter().any(|o| {
+                    matches!(
+                        o,
+                        Operand::Desc { base_reg: Some(_), base_reg_suffix: Some(sfx), .. }
+                        | Operand::Addr { base_reg: Some(_), base_reg_suffix: Some(sfx), .. }
+                            if sfx == "64" || sfx == ".64"
+                    )
+                })
+        });
     // last text-order writer of every general register (only maintained when a 64-bit pair exists)
     let mut last_def: [u32; 255] = [u32::MAX; 255];
     for (i, ins) in insns.iter().enumerate() {
-        let first_upred = matches!(ins.operands.first(), Some(Operand::UPred { num, .. }) if *num < 7);
+        let first_upred = match ins.operands.first() {
+            Some(Operand::UPred { num, .. }) if *num < 7 => Some(*num),
+            _ => None,
+        };
         let first_pred = matches!(ins.operands.first(), Some(Operand::Pred { num, .. }) if *num < 7);
-        if ins.opcode == "LOP3" && (first_pred || first_upred) {
-            out.push((i, "a predicate-result LOP3: its predicate and its register result are no definitions"));
-        } else if first_upred && !ins.opcode.starts_with("BRA") {
-            out.push((i, "a uniform predicate is defined: not a definition"));
+        if ins.opcode == "LOP3" && (first_pred || first_upred.is_some()) {
+            if !sync_on {
+                out.push((i, "a predicate-result LOP3: its predicate and its register result are no definitions"));
+            }
+        } else if let Some(up) = first_upred {
+            if !ins.opcode.starts_with("BRA") {
+                let tracked =
+                    sync_on && dest_regs(ins).contains(&(true, sp::UPRED_KEY + up as u16));
+                if !tracked {
+                    out.push((i, "a uniform predicate is defined: not a definition"));
+                }
+            }
         }
         let full = ins.opcode_full.as_str();
         if full.starts_with("BRA.DIV") || full.starts_with("BRA.CONV") || ins.opcode == "BRX" || ins.opcode == "JMX" {

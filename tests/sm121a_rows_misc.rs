@@ -180,11 +180,11 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ("UFSETP_UP_UP_UR_UR_UP", "NEU,OR", "bit 30 outside the fields moves operand 3 of the same form: 'UFSETP.NEU.OR UPT, UPT, UR80, URZ, UP1'"),
     ("UPLOP3.LUT_UP_UP_UP_UP_UP_II_II", "", "bit 16 outside the fields moves operand 7 of the same form: 'UPLOP3.LUT UPT, UPT, UPT, UPT, UPT, 0x40, 0x5'"),
     ("UPLOP3_UP_P_P_P_P_II_II", "LUT", "the key does not spell the vendor text: 'UPLOP3.LUT UPT, UPT, UPT, UPT, UPT, 0xd1, 0x5a' -> UPLOP3.LUT_UP_UP_UP_UP_UP_II_II / 'LUT'"),
-    ("VOTE.ANY_R_P_P", "", "the key does not spell the vendor text: 'VOTE.ALL R32, PT, PT' -> VOTE.ALL_R_P_P / 'ALL'"),
-    ("VOTEU.ALL_UP_P", "", "cubit mishandles the row's words (not tagged; T-23): re-encode error:encode-lint: `VOTEU.ALL` key `VOTEU_UP_P` operand 1 (Pred): value 0x7 does not fit field (shift=81 bits=2 mask=0x3); legacy behaviour silently encoded 0x3 (+3 more)"),
-    ("VOTEU.ANY_UP_P", "", "cubit mishandles the row's words (not tagged; T-23): field word bit 81: cubit 'VOTEU.ANY URZ, UP6, PT' re-encode ok for 'VOTEU.ANY UP6, PT' (+2 more)"),
-    ("VOTEU_UP_P", "ALL", "bit 83 outside the fields moves operand 1 of the same form: 'VOTEU.ALL UPT, PT'"),
-    ("VOTE_R_P_P", "ANY", "field bit 12 (pred tok 2) moves guard 0: '@P6 VOTE.ANY R16, PT, PT'"),
+    ("VOTE.ANY_R_P_P", "", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: the key does not spell the vendor text: 'VOTE.ALL R32, PT, PT' -> VOTE.ALL_R_P_P / 'ALL'"),
+    ("VOTEU.ALL_UP_P", "", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: cubit mishandles the row's words (not tagged; T-23): re-encode error:encode-lint: `VOTEU.ALL` key `VOTEU_UP_P` operand 1 (Pred): value 0x7 does not fit field (shift=81 bits=2 mask=0x3); legacy behaviour silently encoded 0x3 (+3 more)"),
+    ("VOTEU.ANY_UP_P", "", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: cubit mishandles the row's words (not tagged; T-23): field word bit 81: cubit 'VOTEU.ANY URZ, UP6, PT' re-encode ok for 'VOTEU.ANY UP6, PT' (+2 more)"),
+    ("VOTEU_UP_P", "ALL", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: bit 83 outside the fields moves operand 1 of the same form: 'VOTEU.ALL UPT, PT'"),
+    ("VOTE_R_P_P", "ANY", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: field bit 12 (pred tok 2) moves guard 0: '@P6 VOTE.ANY R16, PT, PT'"),
 ];
 
 include!("sm120_rows_common.inc");

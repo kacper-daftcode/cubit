@@ -128,8 +128,9 @@ fn measured_lattice_and_provenance() {
         let entry = &raw["instructions"]["FADD2_R_R_R"];
         assert_eq!(entry["operand_sig"], "R_R_R");
         assert_eq!(entry["base_op"], "FADD2");
-        assert_eq!(entry["_src"], source);
-        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 1);
+        // `tablefmt.py` stores `_src` per mod_group now that 7 rounding/FTZ groups
+        // (`b300-corpus-closure-2026-12-23`) sit alongside the original `""` group.
+        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 8);
         let group = &entry["mod_groups"][""];
         assert_eq!(group["_src"], source);
         assert_eq!(

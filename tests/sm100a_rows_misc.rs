@@ -124,12 +124,12 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ("VIADDMNMX_R_R_R_II_P", "U32", "re-measured since: rows-viaddmnmx-u32-ii-reuse-production-2026-11-12 (a candidate form of the B300 measurement lane, taken on 2026-11-13 -- complete-word fixture tests/hidden_b300_viaddmnmx_u32_ii_reuse.rs); this pass had found: cubit mishandles the row's words (not tagged; T-23): field word bit 75: cubit 'VIADDMNMX R32, R48, -R64, 0x5a5a5a5a, PT' re-encode mismatch:000fe200038009405a5a5a5a30207446 for 'VIADDMNMX.U32 R32, R48, -R64, 0x5a5a5a5a, PT' (+1 more)"),
     ("VIADDMNMX_R_R_R_UR_P", "", "field bit 9 (pred tok 5) moves complex None: 'VIADDMNMX R32, R48, UR24, R80, PT'"),
     ("VIADDMNMX_R_R_R_UR_P", "U32", "re-measured since: rows-viaddmnmx-u32-ur-negb-production-2026-11-11 (a candidate form of the B300 measurement lane, taken on 2026-11-13 -- complete-word fixture tests/hidden_b300_viaddmnmx_u32_ur_negb.rs); this pass had found: field bit 12 (pred tok 5) moves guard 0: '@P6 VIADDMNMX.U32 R16, R32, R48, UR64, PT'"),
-    ("VOTEU_UP_P", "ALL", "field bit 84 (pred tok 1) is text-inert"),
-    ("VOTEU_UP_P", "ANY", "field bit 84 (pred tok 1) is text-inert"),
-    ("VOTEU_UR_UP_P", "ANY", "field bit 81 (pred tok 3) moves operand 2: 'VOTEU.ANY UR16, UP6, PT'"),
-    ("VOTE_P_P", "ALL", "field bit 84 (pred tok 1) is text-inert"),
-    ("VOTE_P_P", "ANY", "field bit 84 (pred tok 1) is text-inert"),
-    ("VOTE_R_P_P", "ANY", "field bit 12 (pred tok 2) moves guard 0: '@P6 VOTE.ANY R16, PT, PT'"),
+    ("VOTEU_UP_P", "ALL", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: field bit 84 (pred tok 1) is text-inert"),
+    ("VOTEU_UP_P", "ANY", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: field bit 84 (pred tok 1) is text-inert"),
+    ("VOTEU_UR_UP_P", "ANY", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: field bit 81 (pred tok 3) moves operand 2: 'VOTEU.ANY UR16, UP6, PT'"),
+    ("VOTE_P_P", "ALL", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: field bit 84 (pred tok 1) is text-inert"),
+    ("VOTE_P_P", "ANY", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: field bit 84 (pred tok 1) is text-inert"),
+    ("VOTE_R_P_P", "ANY", "re-measured since: vote-fix-sm10x-sm121a-2026-12-23 (blackwell-isa@ecdfa298); this pass had found: field bit 12 (pred tok 2) moves guard 0: '@P6 VOTE.ANY R16, PT, PT'"),
 ];
 
 include!("sm120_rows_common.inc");

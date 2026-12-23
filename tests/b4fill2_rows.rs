@@ -112,10 +112,10 @@ fn b4fill2_render_only() {
         (0x000fe200080400000000002aff407947u128, "BRA.DIV P0, ~URZ, 0x2910"),
         (0x000fe2000c04000000000003ff047947u128, "BRA.CONV !P0, ~URZ, 0x20"),
         // NVIDIA nvdisasm13.1.80 raw SM103a and SM120 agree: the encoded
-        // payload is a signed byte offset. The old -1/0x11 pins used table
-        // fragments rather than the complete split immediate.
-        (0x000ff2000b83ffffffffffdd1e7c7958u128, "BRXU.U UR30, -0x2210"),
-        (0x000fe2000b80000000000005ff447958u128, "BRXU.U URZ, 0x510"),
+        // payload is a signed byte offset, printed in vendor syntax without a
+        // comma between register and offset (measured BRXU_UR_II, ecdfa298).
+        (0x000ff2000b83ffffffffffdd1e7c7958u128, "BRXU.U UR30 -0x2210"),
+        (0x000fe2000b80000000000005ff447958u128, "BRXU.U URZ 0x510"),
         // BUG-088: the R204-era STS.128 word violates the sm_103a .128 data
         // alignment law (quad 51 odd, >=11 -- direct silicon probe of the
         // verbatim era shape traps II; runtime-dead path in the certified

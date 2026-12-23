@@ -124,8 +124,14 @@ pub fn validate_cubin_header(bytes: &[u8], table: &IsaTable) -> Result<u32> {
     if endian != Endianness::Little {
         bail!("CUDA instruction audit requires a little-endian ELF");
     }
-    if header.e_machine.get(endian) != 0xbe {
-        bail!("expected extracted CUDA cubin (ELF e_machine must be EM_CUDA)");
+    let e_machine = header.e_machine.get(endian);
+    if e_machine != 0xbe {
+        let hint = match e_machine {
+            0x3e => " (got x86_64 host ELF / .so; extract embedded CUDA cubins first via cuobjdump -xelf or a fatbin extractor)",
+            0xb7 => " (got AArch64 host ELF / .so; extract embedded CUDA cubins first via cuobjdump -xelf or a fatbin extractor)",
+            _ => "",
+        };
+        bail!("expected extracted CUDA cubin (ELF e_machine must be EM_CUDA){hint}");
     }
     let flags = header.e_flags.get(endian);
     let sm = crate::elf::sm_from_ef_flags(flags);
@@ -503,6 +509,23 @@ where
     F: FnMut(&Failure) -> Result<()>,
     S: FnMut(&KernelReport, &str) -> Result<()>,
 {
+    audit_cubin_filtered(bytes, table, &[], on_failure, on_sass)
+}
+
+/// Audit `.text` / `.text.*` sections matching any substring in `kernel_filters`
+/// (or all sections when `kernel_filters` is empty). Fails closed if
+/// `kernel_filters` is non-empty and matches 0 sections.
+pub fn audit_cubin_filtered<F, S>(
+    bytes: &[u8],
+    table: &IsaTable,
+    kernel_filters: &[String],
+    on_failure: &mut F,
+    on_sass: &mut S,
+) -> Result<AuditReport>
+where
+    F: FnMut(&Failure) -> Result<()>,
+    S: FnMut(&KernelReport, &str) -> Result<()>,
+{
     check_strict_environment()?;
     let sm = validate_cubin_header(bytes, table)?;
     let file: ElfFile<'_, elf::FileHeader64<Endianness>> =
@@ -519,6 +542,7 @@ where
     // Match CubinFile's physical, nonempty PROGBITS text-section ordering.
     // Names need not be unique and raw ELF section indices include metadata.
     let mut text_index = 0usize;
+    let mut available_kernels: Vec<String> = Vec::new();
     for (section_index, section) in sections.iter().enumerate() {
         let name = std::str::from_utf8(sections.section_name(endian, section)?)
             .context("non-UTF8 section name")?;
@@ -533,6 +557,17 @@ where
         if len == 0 {
             bail!("{name}: no instructions in empty text section");
         }
+        let cur_text_index = text_index;
+        text_index += 1;
+        let kname = name.strip_prefix(".text.").unwrap_or(name);
+        available_kernels.push(kname.to_string());
+        if !kernel_filters.is_empty()
+            && !kernel_filters
+                .iter()
+                .any(|pat| kname.contains(pat.as_str()) || name.contains(pat.as_str()))
+        {
+            continue;
+        }
         let end = start
             .checked_add(len)
             .context("code section offset overflow")?;
@@ -540,15 +575,19 @@ where
             .get(start..end)
             .with_context(|| format!("{name}: code section extends past ELF"))?;
         let (mut kernel, source) = audit_kernel(name, section_index, code, table, &index, on_failure)?;
-        kernel.text_index = Some(text_index);
-        text_index += 1;
+        kernel.text_index = Some(cur_text_index);
         on_sass(&kernel, &source)?;
         report.instructions += kernel.instructions;
         report.matched += kernel.matched;
         report.kernels.push(kernel);
     }
-    if report.kernels.is_empty() {
+    if text_index == 0 {
         bail!("no .text / .text.* code sections in extracted cubin");
+    }
+    if !kernel_filters.is_empty() && report.kernels.is_empty() {
+        bail!(
+            "--kernel filter(s) {kernel_filters:?} matched 0 code sections (available: {available_kernels:?})"
+        );
     }
     if report.instructions == 0 {
         bail!("no instructions in extracted cubin");

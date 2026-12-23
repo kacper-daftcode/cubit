@@ -44,14 +44,32 @@ fn run(table: &str, sass: &str, tag: &str) -> (String, bool) {
 }
 
 /// Rendered branch targets of a given opcode, in program order.
-fn targets<'a>(dis: &'a str, op: &str) -> Vec<&'a str> {
+/// For `BRXU`, measured `BRXU_UR_II` renders true `nvdisasm 13.1` vendor syntax
+/// `/*ADDR*/  BRXU URZ <signed_rel_off>` (no comma), so resolve `ADDR + 0x10 + off`
+/// back to the absolute target address string `"0x..."`.
+fn targets(dis: &str, op: &str) -> Vec<String> {
     dis.lines()
         .filter(|l| l.contains(op))
         .filter_map(|l| {
             let before_comment = l.split(';').next()?;
             let parts: Vec<&str> = before_comment.split_whitespace().collect();
             let pos = parts.iter().position(|p| *p == op)?;
-            parts.get(pos + 1).map(|s| s.trim_end_matches(','))
+            if op == "BRXU" {
+                let addr_tok = parts.first()?.strip_prefix("/*")?.strip_suffix("*/")?;
+                let pc = i64::from_str_radix(addr_tok, 16).ok()?;
+                let reg = *parts.get(pos + 1)?;
+                assert_eq!(reg, "URZ", "expected vendor `BRXU URZ <off>` syntax in: {l}");
+                let off_s = *parts.get(pos + 2)?;
+                let (neg, hex) = match off_s.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, off_s),
+                };
+                let mag = i64::from_str_radix(hex.strip_prefix("0x")?, 16).ok()?;
+                let off = if neg { -mag } else { mag };
+                Some(format!("0x{:x}", pc + 0x10 + off))
+            } else {
+                parts.get(pos + 1).map(|s| s.trim_end_matches(',').to_string())
+            }
         })
         .collect()
 }

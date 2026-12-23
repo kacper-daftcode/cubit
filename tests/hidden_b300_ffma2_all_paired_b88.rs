@@ -128,7 +128,8 @@ fn measured_row_provenance_and_field_mapping() {
         .unwrap();
         assert_eq!(raw["_meta"]["provenance"]["sources"][SOURCE]["rows"], 1);
         let entry = &raw["instructions"]["FFMA2_R_R_R_R"];
-        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 1);
+        // Original `""` group + 11 `b300-corpus-closure-2026-12-23` rounding/FTZ/FMZ groups.
+        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 12);
         let group = &entry["mod_groups"][""];
         assert_eq!(group["_src"], SOURCE);
         assert_eq!(

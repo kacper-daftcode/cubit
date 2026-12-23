@@ -118,7 +118,8 @@ fn exactly_one_sourced_group_and_existing_stsm8_siblings_are_preserved() {
         assert_eq!(raw["_meta"]["provenance"]["sources"][OLD_SRC]["rows"], 6);
         let entry = &raw["instructions"][KEY];
         let groups = entry["mod_groups"].as_object().unwrap();
-        assert_eq!(groups.len(), 4, "{arch}: sibling group set changed");
+        // 3 `.8.MT168` (`OLD_SRC`) + 1 `16,4,MT88` (`SRC`) + 8 `.16` siblings (`b300-corpus-closure-2026-12-23`).
+        assert_eq!(groups.len(), 12, "{arch}: sibling group set changed");
         for sibling in ["8,MT168", "2,8,MT168", "4,8,MT168"] {
             assert_eq!(groups[sibling]["_src"], OLD_SRC, "{arch}: {sibling} changed");
         }

@@ -420,7 +420,7 @@ fn is_udp_async_result(op: &str) -> bool {
 }
 
 pub(crate) fn is_store(op: &str) -> bool {
-    matches!(op, "STG" | "STS" | "STL" | "ST" | "STGX" | "STSM")
+    matches!(op, "STG" | "STS" | "STL" | "ST" | "STGX" | "STSM" | "STTM")
 }
 
 /// Data (non-address) source GPRs of a store — the values it latches asynchronously a
@@ -2883,6 +2883,15 @@ pub(crate) fn src_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                     }
                 } else if op == "STSM" {
                     for r in 1..ldsm_stsm_width(insn) {
+                        if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
+                    }
+                } else if op == "STTM" {
+                    let w: u16 = insn
+                        .opcode_full
+                        .split('.')
+                        .find_map(|seg| seg.strip_prefix('x').and_then(|d| d.parse::<u16>().ok()))
+                        .unwrap_or(1);
+                    for r in 1..w {
                         if (*num as u16) + r < 255 { out.push((false, *num as u16 + r)); }
                     }
                 } else if is_store(op) {

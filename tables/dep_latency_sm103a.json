@@ -1230,7 +1230,12 @@
         "REDG"
       ],
       "spacing": 4,
-      "basis": "conservative memory-pipe spacing"
+      "spacing_by_first": {
+        "STS": 2,
+        "STS.64": 2,
+        "STS.128": 4
+      },
+      "basis": "conservative memory-pipe spacing (sm_103a STS/STS.64 execute at 2-cycle spacing cleanly; STS.128 retains 4-cycle spacing for 7/8 SMEM store throttle)"
     },
     {
       "name": "ldc",
@@ -1715,6 +1720,14 @@
       "silicon": "B300 sm_103a v3: ALU/F2FP -> ALU/R2UR d0=4 (d1=0)"
     },
     {
+      "producer": "F2FP",
+      "consumer": "STTM",
+      "role": "r1",
+      "L": 4,
+      "basis": "B300 sm_103a silicon floor 4 (F2FP -> STTM.x32: S01 silent NaN in dv, S04 bit-exact)",
+      "silicon": "B300 sm_103a live silicon: F2FP -> STTM.x32 (r1/r1h): S01 FAIL (silent NaN in dv), S04 PASS (bit-exact); L=4"
+    },
+    {
       "producer": "F2FP.PACK",
       "consumer": "HMUL2",
       "role": "r1",
@@ -1897,6 +1910,14 @@
       "L": 2,
       "basis": "sm_103a silicon floor 2 (d0/d1/d2 = 2/0/0 @8w, 0/0/0 @1w; K4-L4 K4L4_21_f2fppack_sts128_r1h)",
       "silicon": "K4-L4 K4L4_21_f2fppack_sts128_r1h: F2FP.BF16.F32.PACK_AB R21, R16, R17 -> STS.128 [R8], R20 0/0/0 @1w, 2/0/0 @8w (dirty d0: S01:11456/655360; stale 655360/655360)"
+    },
+    {
+      "producer": "F2FP.PACK",
+      "consumer": "STTM",
+      "role": "r1",
+      "L": 4,
+      "basis": "B300 sm_103a silicon floor 4 (F2FP.BF16.F32.PACK_AB -> STTM.x32: S01 silent NaN in dv, S04 bit-exact)",
+      "silicon": "B300 sm_103a live silicon (sdpa_bprop): F2FP.BF16.F32.PACK_AB -> STTM.x32 (r1/r1h): S01 FAIL (silent NaN in dv), S04 PASS (bit-exact); L=4"
     },
     {
       "producer": "F2FP.UNPACK",
@@ -4109,6 +4130,22 @@
       "L": 4,
       "basis": "sm_103a silicon floor 4 (d0/d1/d2 = 4/3/0 @8w, 4/0/0 @1w; K4-L L1-8)",
       "silicon": "K4-L L1-8: LOP3 -> SHFL.IDX 4/0/0 @1w, 4/3/0 @8w (dirty d0 S03: 655360/655360)"
+    },
+    {
+      "producer": "LOP3",
+      "consumer": "STS",
+      "role": "a0",
+      "L": 3,
+      "basis": "B300 sm_103a silicon floor 3 (nvjet GEMM LOP3 -> STS: S02 silent corruption max_abs_diff=5.52..7.23, S03 bit-exact; STS.128 retains 5c a0 guardrail in dep_stall)",
+      "silicon": "B300 sm_103a live silicon (nvjet GEMM): LOP3.LUT -> STS [Ra+UR] (a0): S02 FAIL (max_abs_diff=5.52..7.23), S03 PASS (bit-exact); L=3"
+    },
+    {
+      "producer": "LOP3",
+      "consumer": "STS",
+      "role": "r1",
+      "L": 3,
+      "basis": "B300 sm_103a silicon floor 3 (nvjet GEMM LOP3 -> STS store data: S02 silent corruption max_abs_diff=5.52..7.23, S03 bit-exact)",
+      "silicon": "B300 sm_103a live silicon (nvjet GEMM): LOP3.LUT -> STS (r1): S02 FAIL (max_abs_diff=5.52..7.23), S03 PASS (bit-exact); L=3"
     },
     {
       "producer": "LOP3",
@@ -6683,6 +6720,14 @@
       "L": 10,
       "basis": "sm_103a silicon floor 10 (d0..d5 = 10/8/6/4/0/0 @1w & @8w; K4-L L6-2)",
       "silicon": "K4-L L6-2: UISETP -> @UP guard 10/8/6/4/0/0 @1w & @8w (dirty d0 S09: 648064/655360, d3 S03: 200512/655360)"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "SYNCS",
+      "role": "g",
+      "L": 11,
+      "basis": "B300 sm_103a silicon floor 11 (UISETP -> @UP0 SYNCS.EXCH.64: S10 cudaErrorLaunchFailure, S11 pass; matches ptxas S11)",
+      "silicon": "B300 sm_103a live silicon (nvjet): UISETP -> @UP0 SYNCS.EXCH.64 (role g): S10 FAIL (cudaErrorLaunchFailure), S11 PASS; L=11"
     },
     {
       "producer": "UISETP",

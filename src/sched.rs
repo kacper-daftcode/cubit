@@ -779,6 +779,7 @@ pub fn fallback_class(ins: &Instruction) -> Option<CtrlClass> {
         "ST", "STG", "STS", "STL", "STTM", "STAS",
         "ATOM", "ATOMS", "ATOMG", "RED", "REDG",
         "UTMALDG", "UTMASTG", "UTMAREDG", "STSM", "UTCATOMSWS",
+        "UTCCP", "UBLKCP", "UBLKPF", "UBLKRED", "UMEMSETS", "ARRIVES",
         "TEX", "TLD", "TXQ",
     ];
     const ANCHOR: &[&str] = &[
@@ -790,7 +791,7 @@ pub fn fallback_class(ins: &Instruction) -> Option<CtrlClass> {
         "BSSY", "BSYNC", "WARPSYNC", "ACQBULK", "ELECT", "USETMAXREG",
         // cluster/tensor-memory sync & administrative barriers
         "SYNCS", "UCGABAR", "UTCBAR", "UTMACCTL", "UTMACMDFLUSH", "UTMAPF",
-        "ENDCOLLECTIVE",
+        "UGETNEXTWORKID", "ENDCOLLECTIVE",
         // static-issue nops / timing
         "NOP", "NANOSLEEP", "YIELD", "KILL",
         // constant-uniform epoch (prolog descriptor/table reloads)
@@ -837,12 +838,12 @@ pub fn fallback_class(ins: &Instruction) -> Option<CtrlClass> {
         "POPC", "BREV", "IABS", "FRND", "I2F", "I2FP", "F2F", "F2FP", "F2I",
         "F2IP", "I2D", "D2I", "UI2F", "UI2FP", "UF2I", "P2R", "R2P", "S2R", "CS2R", "S2UR", "UP2UR",
         "R2UR", "R2P", "S2P", "B2R", "QSPC", "LEPC", "PLOP3", "VOTE", "VOTEU",
-        "CREDUX", "REDUX", "MATCH", "SHFL", "SGXT", "BMOV", "LDC",
+        "CREDUX", "REDUX", "MATCH", "SHFL", "SGXT", "USGXT", "BMOV", "LDC",
         // warp/tensor-cooperative MMA families: accumulator legality flows
         // through the R/UR transfer sets (BUG-037 quad-alignment is enforced
         // in the encoder); neither mem-chain nor anchor members.
         "IMMA", "QMMA", "OMMA", "HMMA", "DMMA", "UTCHMMA", "UTCIMMA", "UTCQMMA",
-        "UPOPC",
+        "UTCMMA", "UTCOMMA", "UPOPC",
     ];
     if NEUTRAL_ALU.contains(&op) {
         return Some(CtrlClass::AluSimple);
@@ -940,6 +941,27 @@ pub fn build_graph_ex(
     table: &IsaTable,
     movable: &BTreeSet<u32>,
 ) -> Result<DepGraph> {
+    build_graph_scoped(insns, table, movable, None)
+}
+
+/// Build the dependency graph with optional window scoping (`active_scope`).
+///
+/// When `active_scope` is `None` (full-kernel `identity` mode / `build_graph_ex`),
+/// every instruction in the kernel must have known register/predicate roles and a
+/// known `ctrl_class` (fail-closed).
+///
+/// When `active_scope` is `Some(scope)` (windowed `list` / replay mode), only
+/// instructions *inside* `scope` fail closed on unknown operand roles or unknown
+/// `ctrl_class`. Any unknown instruction strictly *outside* `scope` is treated as
+/// a hard anchor/barrier (`CtrlClass::Barrier`, included in `anchors`), matching
+/// `mode="list2"` so reordered windows can never cross it while unrelated ops
+/// elsewhere in the kernel do not abort window replay.
+fn build_graph_scoped(
+    insns: &[Instruction],
+    table: &IsaTable,
+    movable: &BTreeSet<u32>,
+    active_scope: Option<&BTreeSet<u32>>,
+) -> Result<DepGraph> {
     let n = insns.len();
     let rx: Vec<reg_liveness::RegXfer> = insns
         .iter()
@@ -955,10 +977,19 @@ pub fn build_graph_ex(
     let px: Vec<pred_liveness::PredXfer> =
         insns.iter().map(|i| pred_liveness::pred_xfer(i, XferMode::Strict)).collect();
 
+    let in_scope = |i: usize| -> bool {
+        active_scope.is_none_or(|s| s.contains(&(i as u32)))
+    };
+
+    let mut unknown_anchor = vec![false; n];
     let mut unknown_ops: Vec<String> = Vec::new();
     for (i, (ins, (r, p))) in insns.iter().zip(rx.iter().zip(px.iter())).enumerate() {
         if !r.known || !p.known {
-            unknown_ops.push(format!("{} @0x{:x} (idx {i})", ins.opcode_full, ins.addr));
+            if in_scope(i) {
+                unknown_ops.push(format!("{} @0x{:x} (idx {i})", ins.opcode_full, ins.addr));
+            } else {
+                unknown_anchor[i] = true;
+            }
         }
     }
     if !unknown_ops.is_empty() {
@@ -981,11 +1012,16 @@ pub fn build_graph_ex(
                     cc
                 }
                 None => {
-                    unknown_classes.push(format!(
-                        "{} key {} @0x{:x} (idx {i})",
-                        ins.opcode_full, ins.key, ins.addr
-                    ));
-                    CtrlClass::Unknown
+                    if in_scope(i) {
+                        unknown_classes.push(format!(
+                            "{} key {} @0x{:x} (idx {i})",
+                            ins.opcode_full, ins.key, ins.addr
+                        ));
+                        CtrlClass::Unknown
+                    } else {
+                        unknown_anchor[i] = true;
+                        CtrlClass::Barrier
+                    }
                 }
             },
         };
@@ -1055,7 +1091,8 @@ pub fn build_graph_ex(
     // plus the consecutive-anchor chain; transitivity covers the rest).
     let anchors: Vec<u32> = (0..n)
         .filter(|&i| {
-            is_anchor_class(&classes[i])
+            unknown_anchor[i]
+                || is_anchor_class(&classes[i])
                 || (insns[i].hand_sched && !movable.contains(&(i as u32)))
         })
         .map(|i| i as u32)
@@ -1979,8 +2016,10 @@ fn run_file_list(
         let kp = match plan.kernels.get(&k.name) {
             None => {
                 // kernel not planned: identity; report via the shared census
-                // path so the run report stays complete for every kernel.
-                let g = build_graph(&k.instructions, table)
+                // path so the run report stays complete for every kernel without
+                // aborting on unrelated kernels that are not being reordered.
+                let empty_set = BTreeSet::new();
+                let g = build_graph_scoped(&k.instructions, table, &empty_set, Some(&empty_set))
                     .with_context(|| format!("sched: kernel {}", k.name))?;
                 let mut by_class: BTreeMap<String, usize> = BTreeMap::new();
                 for &(_, _, cls) in &g.edges {
@@ -2044,11 +2083,9 @@ fn run_file_list(
             }
         }
 
-        let g = build_graph_ex(&k.instructions, table, &movable)
-            .with_context(|| format!("sched: kernel {}", k.name))?;
-
-        // M4.7 replay: validate explicit orders BEFORE any emission attempt
+        // M4.7 replay: validate explicit orders BEFORE building the scoped graph
         // (fail-closed; no partial output survives a contract violation).
+        let mut active_scope: BTreeSet<u32> = BTreeSet::new();
         if let Some(ords) = &kp.orders {
             if ords.len() != kp.windows.len() {
                 bail!(
@@ -2078,8 +2115,20 @@ fn run_file_list(
                         );
                     }
                 }
+                // Only non-identity replay windows actively permute instructions;
+                // instructions outside every non-identity window stay fixed anchors.
+                if wo != &expect {
+                    active_scope.extend(ws..we);
+                }
+            }
+        } else {
+            for &(ws, we) in &kp.windows {
+                active_scope.extend(ws..we);
             }
         }
+
+        let g = build_graph_scoped(&k.instructions, table, &movable, Some(&active_scope))
+            .with_context(|| format!("sched: kernel {}", k.name))?;
 
         // per-window scheduling
         let mut perm: Vec<u32> = (0..n as u32).collect();

@@ -248,7 +248,7 @@ fn t289_1_structure_census_tags() {
         let want = if arch == "sm120" {
             15937 // 2026-12-14 (isa8/isa9 +5) <- 2026-12-07: +24 OMMA.SF E0M3 4X // 2026-12-04: +UIMNMX_II, +WARPSYNC_P_R_II, +WARPSYNC_P_II, +UMEMSETS, +UTMAPF x2, +LDCU.256
         } else if arch == "sm121a" {
-            23886 // 2026-12-15 blackwell-isa@692ea38 (+1 HMUL2_R_R_FI_FI 0x0832) <- 2026-12-14 (isa8/isa9 +29 keys +2 MXINT8 aliases) <- 2026-12-04: +UIMNMX_II, +UMEMSETS, +UTMAPF x2, +LDCU.256 (net +5)
+            23887 // 2026-12-23 blackwell-isa@ecdfa298 (+1 key: VOTE/VOTEU fix) <- 2026-12-15 blackwell-isa@692ea38 (+1 HMUL2_R_R_FI_FI 0x0832) <- 2026-12-14 (isa8/isa9 +29 keys +2 MXINT8 aliases) <- 2026-12-04: +UIMNMX_II, +UMEMSETS, +UTMAPF x2, +LDCU.256 (net +5)
         } else {
             14879 // RIDE476 (F2-iter299, canonical c88778e): +11 keys -> 14879 (dead-arm) // RIDE475R3 (F2-iter289, INC-289e, canonical 978c091): +3/+3/+2/+2 (NA/EU restore + alias + 121a R3b anomalie) (dead-arm; faktyczne 14868) // RIDE475 (F2-iter288 BUG-475, canonical PENDING-475): +1146/-2 keys (dARI modsub lattice b76=1 + rekanon 462-mgs ENL2); dead-else-arm (petla t289_1 iteruje tylko sm120/sm121a); faktyczny entries.len() sm100a/103a == raw 14865 (zmierzone select_table canon_sim, cubit 962feb7d; klucze 468-sel ladowalne) // was: 11401 (RIDE474 z 7947; arm martwy od ery 465) // RIDE474 (F2-iter285 BUG-474, canonical PENDING-474): +3454 keys (twins _ARURI U32 b75=0; loader 7947+3454) // was: 7947 ride F2-iter280 BUG-468: +2320 keys (LTC-sel [74:73] lattice closure plain ARURI64 + NA LTC128B/256B; canonical 08a6145)
         };

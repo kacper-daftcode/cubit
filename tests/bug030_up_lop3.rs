@@ -65,12 +65,12 @@ fn bug030_gold_decode_and_reencode_byte_exact() {
 
 #[test]
 fn bug030_repro_uplop3_lattice_fail_closed() {
-    // RE-PIN (BUG-168, iter78): korekta prawa kraty. Stara kerta
-    // ({0,0x40,0x80,0xc0} x {0,0x4,0x8,0xc}) byla over-fitem ery-030 --
-    // vendor (nvdisasm 13.3.73 matryca, work/i78): v1 in [0,0xfe] EVEN,
-    // v2 in [0,0xff] niezalezny. 0x3 odrzucane dalej (v1 ODD: bit0 bez
-    // magazynu), ale komunikat niesie BUG-168 (rev BUG-030).
-    let e = enc("UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x3, 0x0")
+    // RE-PIN (2026-12-23, rev BUG-169 / BUG-168 / BUG-030): bit 64 stores bit 0
+    // of v1 on both SM103 and SM120 (nvdisasm 13.1 + live B300 nvjet_sm103
+    // `UPLOP3.LUT UP0, UPT, UP0, !UPT, !UPT, 0xf, 0x0`), so v1 and v2 are both
+    // full 8-bit [0, 0xff]. Out-of-range (>0xff or negative) still fail closed
+    // with the BUG-168 (rev BUG-030) diagnostic.
+    let e = enc("UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x100, 0x0")
         .expect_err("out-of-lattice lut must be refused");
     assert!(e.contains("BUG-030") && e.contains("BUG-168"),
         "error must name BUG-168 (rev BUG-030): {e}");
@@ -79,16 +79,16 @@ fn bug030_repro_uplop3_lattice_fail_closed() {
         enc(&format!("UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, {a:#x}, {b:#x}"))
             .unwrap_or_else(|e| panic!("lattice edge {a:#x},{b:#x} must encode: {e}"));
     }
-    // ...a formy odkryte przez BUG-168 z korpusu (64 linie) TEZ legalne:
-    for (a, b) in [(0xf8, 0x8f), (0x2, 0x20)] {
+    // ...a formy odkryte przez BUG-168 oraz nieparzyste v1 (bit 64) TEZ legalne:
+    for (a, b) in [(0xf8, 0x8f), (0x2, 0x20), (0x3, 0x0), (0xf, 0x0), (0x43, 0x4)] {
         enc(&format!("UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, {a:#x}, {b:#x}"))
-            .unwrap_or_else(|e| panic!("BUG-168 corpus form {a:#x},{b:#x} must encode: {e}"));
+            .unwrap_or_else(|e| panic!("8-bit UPLOP3.LUT form {a:#x},{b:#x} must encode: {e}"));
     }
-    // poza krata post-168: v1 nieparzyste / >0xfe, v2 >0xff
+    // poza krata: v1/v2 > 0xff lub ujemne
     for t in [
-        "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x43, 0x4",
         "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x100, 0x0",
         "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x40, 0x100",
+        "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, -0x1, 0x0",
     ] {
         enc(t).expect_err(&format!("{t:?} must be refused"));
     }

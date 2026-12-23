@@ -224,7 +224,7 @@ fn t474_6b_mintdesc_sealed_parity() {
 #[test]
 fn t474_7_census_and_source() {
     // Current byte-pinned cut; historical fixture provenance remains unchanged.
-    const CURRENT_VENDORED_CANON: &str = "aae7f15f05fb385977d466a4cc0113aac16831c7" /* 2026-11-06 T-11 (was c258f8a, T-10) */ /* 2026-11-06 T-10 (was b75cc20, T-9) */;
+    const CURRENT_VENDORED_CANON: &str = "ecdfa298e67079976d0b91e950bf63d0c6832cd4" /* 2026-11-06 T-11 (was c258f8a, T-10) */ /* 2026-11-06 T-10 (was b75cc20, T-9) */;
     assert_eq!(CANON474, "9c0e4ce", "historical fixture revision drift");
 
     for (leg, want) in CENSUS474 {

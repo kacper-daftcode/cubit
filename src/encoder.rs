@@ -1353,7 +1353,7 @@ fn check_uplop3_lut_lattice(insn: &Instruction) -> Result<()> {
         .iter()
         .all(|o| matches!(o, Operand::UPred { .. }));
     if up_form {
-        for (oi, max, even) in [(5usize, 0xfei64, true), (6usize, 0xff, false)] {
+        for (oi, max, even) in [(5usize, 0xffi64, false), (6usize, 0xff, false)] {
             let v = match &insn.operands[oi] {
                 Operand::Imm32(v) => *v,
                 Operand::Imm64(v) => *v as i64,
@@ -7060,7 +7060,7 @@ fn apply_branch_encoding(
             } else {
                 -((-*offset) >> 2)
             };
-            if sm120 {
+            if sm120 || sm103a {
                 let rq56 = (rq as u64) & ((1u64 << 56) - 1);
                 code = (code & !(0xFF_u128 << 16)) | (((rq56 & 0xFF) as u128) << 16);
                 code = (code & !(0xFFFF_FFFF_FFFF_u128 << 34)) | ((((rq56 >> 8) & 0xFFFF_FFFF_FFFF) as u128) << 34);

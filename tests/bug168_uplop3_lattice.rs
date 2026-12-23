@@ -148,11 +148,18 @@ fn t168_3_encode_payload_byte_exact() {
 #[test]
 fn t168_4_fail_closed_outside_lattice() {
     let t = t103a();
+    // Live B300 nvjet_sm103 witness proves bit 64 is bit 0 of v1 (odd v1 legal).
+    let nvjet_w: u128 = (0x000fec000071e1f7u128 << 64) | 0x000000000000789cu128;
+    let nvjet_txt = "UPLOP3.LUT UP0, UPT, UP0, !UPT, !UPT, 0xf, 0x0";
+    let idx = DecodeIndex::build(&t);
+    assert_eq!(dec(&idx, nvjet_w, &t), nvjet_txt);
+    assert_eq!(enc(&t, nvjet_txt), nvjet_w & !SCHED);
+
     for bad in [
-        "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x41, 0x4",  // v1 odd (bit0 bez magazynu)
-        "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x100, 0x4", // v1 > 0xfe
+        "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x100, 0x4", // v1 > 0xff
         "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x40, 0x100", // v2 > 0xff
         "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, -0x8, 0x4",  // ujemny
+        "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x40, -0x1", // ujemny
     ] {
         let insn = parse_sass(bad, 0).expect("parse");
         assert!(encode_instruction(&insn, &t).is_err(), "must fail-closed: {bad}");

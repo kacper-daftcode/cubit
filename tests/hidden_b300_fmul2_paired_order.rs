@@ -131,10 +131,12 @@ fn measured_lattice_and_provenance() {
         let entry = &raw["instructions"]["FMUL2_R_R_R"];
         assert_eq!(entry["operand_sig"], "R_R_R");
         assert_eq!(entry["base_op"], "FMUL2");
-        assert_eq!(entry["_src"], source);
-        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 2);
+        // Original `""` + `"RZ"` groups (`source`) + 10 `b300-corpus-closure-2026-12-23`
+        // rounding/FTZ/FMZ groups (`tablefmt.py` moves `_src` per mod_group).
+        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 12);
         let group = &entry["mod_groups"][""];
         assert_eq!(group["_src"], source);
+        assert_eq!(entry["mod_groups"]["RZ"]["_src"], source);
         assert!(group["claim_forbid"].as_array().unwrap().len() >= 3);
         let mask = group["fields"]
             .as_array()

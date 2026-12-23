@@ -265,8 +265,8 @@ fn cr19_sm121a_qmma_omma_provenance_and_census() {
         .flat_map(|m| m.values())
         .filter(|g| g.get("claim_forbid").and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
         .count();
-    assert_eq!((forms, variants, cf), (1656, 49941, 23519));
-    assert_eq!(raw["_meta"]["provenance"]["rows_without_src"].as_u64(), Some(755));
+    assert_eq!((forms, variants, cf), (1657, 49949, 23525));
+    assert_eq!(raw["_meta"]["provenance"]["rows_without_src"].as_u64(), Some(750));
     assert_eq!(
         raw["_meta"]["provenance"]["sources"]["qmma-omma-sm121a-fix-2026-12-13"]["rows"].as_u64(),
         Some(52)

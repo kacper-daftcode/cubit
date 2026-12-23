@@ -143,8 +143,8 @@ fn t126_6_uniform_guard() {
     assert!(got.starts_with("@UP3 USHF.R.U32"), "{got}");
 }
 
-/// t126_7: table shape — the imm-form key has the full 32 rows; the reg-form
-/// klucze nietkniete.
+/// t126_7: table shape — both the imm-form key and the reg-form key carry the
+/// full 32 rows (`b300-corpus-closure-2026-12-23` closed the reg-form lattice).
 #[test]
 fn t126_7_table_shape() {
     let t = t103();
@@ -152,5 +152,5 @@ fn t126_7_table_shape() {
     let imm = ins.get("USHF_UR_UR_II_UR").expect("USHF_UR_UR_II_UR");
     assert_eq!(imm.mod_groups.len(), 32);
     let rr = ins.get("USHF_UR_UR_UR_UR").expect("USHF_UR_UR_UR_UR");
-    assert_eq!(rr.mod_groups.len(), 4);
+    assert_eq!(rr.mod_groups.len(), 32);
 }

@@ -322,33 +322,67 @@ fn extract_shared_and_kparams(cubin_bytes: &[u8], kernel_name: &str) -> (u32, Ve
         if sname == info_sec_name {
             let off = section.sh_offset(endian) as usize;
             let sz = section.sh_size(endian) as usize;
-            if off + sz <= cubin_bytes.len() {
-                let data = &cubin_bytes[off..off + sz];
-                let mut pos = 0;
-                while pos + 4 <= data.len() {
-                    let fmt = data[pos];
-                    let attr = data[pos + 1];
-                    let dsz = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
-                    pos += 4;
-                    if pos + dsz > data.len() {
-                        break;
-                    }
-                    let payload = &data[pos..pos + dsz];
-                    if fmt == 0x04 && attr == 0x08 && dsz >= 4 && shared_size == 0 {
-                        let v = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                        if v > 0 {
-                            shared_size = v;
+            if let Some(data) = cubin_bytes.get(off..off.saturating_add(sz)) {
+                match eiattr::NvInfoSection::parse(&info_sec_name, data) {
+                    Ok(sec) => {
+                        for rec in &sec.records {
+                            if rec.attr == 0x0008 && shared_size == 0 {
+                                if let Some(v) = rec.as_u32() {
+                                    if v > 0 {
+                                        shared_size = v;
+                                    }
+                                }
+                            } else if rec.attr == 0x0017 && rec.data.len() >= 12 {
+                                kparams.push(eiattr::KernelParam::from_record(
+                                    u32::from_le_bytes(rec.data[0..4].try_into().unwrap()),
+                                    u16::from_le_bytes([rec.data[4], rec.data[5]]) as u32,
+                                    u16::from_le_bytes([rec.data[6], rec.data[7]]) as u32,
+                                    u32::from_le_bytes(rec.data[8..12].try_into().unwrap()),
+                                ));
+                            }
                         }
                     }
-                    if fmt == 0x04 && attr == 0x17 && dsz >= 12 {
-                        kparams.push(eiattr::KernelParam::from_record(
-                            u32::from_le_bytes(payload[0..4].try_into().unwrap()),
-                            u16::from_le_bytes([payload[4], payload[5]]) as u32,
-                            u16::from_le_bytes([payload[6], payload[7]]) as u32,
-                            u32::from_le_bytes(payload[8..12].try_into().unwrap()),
-                        ));
+                    Err(_) => {
+                        // Resilient fallback matching NvInfoSection::parse format rules
+                        // (NVAL/BVAL/HVAL = 4 bytes inline; SVAL = 4 + size, 4-byte aligned).
+                        let mut pos = 0usize;
+                        while pos + 4 <= data.len() {
+                            let fmt = data[pos];
+                            if fmt == 0 && data[pos..].iter().all(|&b| b == 0) {
+                                break;
+                            }
+                            let attr = data[pos + 1];
+                            match fmt {
+                                0x01 | 0x02 | 0x03 => {
+                                    pos += 4;
+                                }
+                                0x04 => {
+                                    let dsz = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
+                                    let start = pos + 4;
+                                    let Some(end) = start.checked_add(dsz) else { break };
+                                    if end > data.len() {
+                                        break;
+                                    }
+                                    let payload = &data[start..end];
+                                    if attr == 0x08 && dsz >= 4 && shared_size == 0 {
+                                        let v = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                                        if v > 0 {
+                                            shared_size = v;
+                                        }
+                                    } else if attr == 0x17 && dsz >= 12 {
+                                        kparams.push(eiattr::KernelParam::from_record(
+                                            u32::from_le_bytes(payload[0..4].try_into().unwrap()),
+                                            u16::from_le_bytes([payload[4], payload[5]]) as u32,
+                                            u16::from_le_bytes([payload[6], payload[7]]) as u32,
+                                            u32::from_le_bytes(payload[8..12].try_into().unwrap()),
+                                        ));
+                                    }
+                                    pos = (end + 3) & !3;
+                                }
+                                _ => break,
+                            }
+                        }
                     }
-                    pos += dsz;
                 }
             }
             break;

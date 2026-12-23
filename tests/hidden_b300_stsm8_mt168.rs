@@ -101,11 +101,13 @@ fn new_rows_have_provenance_and_disjoint_fail_closed_fields() {
         let path = std::env::var("CUBIT_TABLE").unwrap_or_else(|_| format!("tables/{arch}.json.gz"));
         let raw: Value = serde_json::from_slice(
             &cubit::table::read_table_bytes(Path::new(&path)).unwrap()).unwrap();
+        let mut checked = 0usize;
         for key in ["STSM_ARI_R", "STSM_ARURI_R"] {
             for (name, group) in raw["instructions"][key]["mod_groups"].as_object().unwrap() {
-                // The separately sourced .16 group is outside this .8 family.
-                if key == "STSM_ARURI_R" && name == "16,4,MT88" { continue; }
-                if key == "STSM_ARI_R" && !name.contains("8,MT168") { continue; }
+                // Separately sourced `.16` groups (both `16,4,MT88` and the
+                // `b300-corpus-closure-2026-12-23` `.16` siblings) are outside this `.8` family.
+                if !name.contains("8,MT168") { continue; }
+                checked += 1;
                 assert_eq!(group["_src"], SRC, "{key}:{name}");
                 assert!(group["count"].is_null());
                 assert_eq!(group["row_probe"], true, "{key}:{name}: broad fallback must stay closed");
@@ -126,6 +128,7 @@ fn new_rows_have_provenance_and_disjoint_fail_closed_fields() {
                 assert_eq!(number(&group["and_base"]) >> 105, 0);
             }
         }
+        assert_eq!(checked, 6, "{arch}: expected all 6 .8.MT168 rows");
         assert!(!raw["instructions"]["STSM_ARI_R"]["mod_groups"]
             .as_object().unwrap().contains_key("16,ARURI"));
     }

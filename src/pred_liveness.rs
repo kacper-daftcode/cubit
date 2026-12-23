@@ -345,7 +345,7 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
         // Any other shape (sm_103a's `VIMNMX R, P, P, R, R, P` with two predicates behind the
         // destination) stays outside the family: no evidence for the roles of those slots.
         // Compat stays blind (predcheck.py parity), exactly as for SEL.
-        "FMNMX" | "VIMNMX" | "HMNMX2"
+        "FMNMX" | "VIMNMX" | "HMNMX2" | "FMNMX3" | "VIADDMNMX"
             if mode == XferMode::Strict
                 && p.len() == 1
                 && p[0] == insn.operands.len() - 1
@@ -353,6 +353,83 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
         {
             use_at(&mut x, p[0]);
             true
+        }
+        // Blackwell mbarrier / cluster sync (`SYNCS.PHASECHK.* Pd, [addr], Rm`,
+        // `SYNCS.ARRIVE.*`, `SYNCS.EXCH.*`): predicate at operand 0 is the phase-check DEF;
+        // any later predicate operands are USEs.
+        "SYNCS" if mode == XferMode::Strict => {
+            if matches!(insn.operands.first(), Some(Operand::Pred { .. })) {
+                def_at(&mut x, 0);
+            } else if matches!(insn.operands.first(), Some(Operand::UPred { .. })) {
+                if let Some(n) = pred_num_at(insn, 0, true) {
+                    x.udefs.insert(n);
+                }
+            }
+            for &idx in p.iter().filter(|&&i| i != 0) {
+                use_at(&mut x, idx);
+            }
+            for &idx in has_up.iter().filter(|&&i| i != 0) {
+                if let Some(n) = pred_num_at(insn, idx, true) {
+                    x.uuses.insert(n);
+                }
+            }
+            true
+        }
+        // tcgen05 UMMA (`UTCHMMA`, `UTCQMMA`, `UTCIMMA`, `UTCMMA`, `UTCOMMA`): trailing UP is
+        // the accumulate/enable predicate USE.
+        "UTCHMMA" | "UTCQMMA" | "UTCIMMA" | "UTCMMA" | "UTCOMMA"
+            if mode == XferMode::Strict =>
+        {
+            for &idx in &has_up {
+                if let Some(n) = pred_num_at(insn, idx, true) {
+                    x.uuses.insert(n);
+                }
+            }
+            true
+        }
+        // Uniform-predicate-returning tcgen05 / CTA register-pool control ops:
+        // `UTCATOMSWS.* UPd, URd, URs` and `USETMAXREG.TRY_ALLOC.CTAPOOL UPd, imm`.
+        "UTCATOMSWS" | "USETMAXREG" if mode == XferMode::Strict => {
+            if matches!(insn.operands.first(), Some(Operand::UPred { .. })) {
+                if let Some(n) = pred_num_at(insn, 0, true) {
+                    x.udefs.insert(n);
+                }
+            }
+            for &idx in has_up.iter().filter(|&&i| i != 0) {
+                if let Some(n) = pred_num_at(insn, idx, true) {
+                    x.uuses.insert(n);
+                }
+            }
+            true
+        }
+        // Uniform twin of IMAD: `UIMAD.WIDE.* URd, UP_carry_out, ...[, UP_carry_in]`.
+        "UIMAD" if mode == XferMode::Strict => {
+            if wide || insn.modifiers.iter().any(|m| m == ".HI") {
+                if matches!(insn.operands.get(1), Some(Operand::UPred { .. })) {
+                    if let Some(n) = pred_num_at(insn, 1, true) {
+                        x.udefs.insert(n);
+                    }
+                }
+                if is_x {
+                    if let Some(&last) = has_up.last() {
+                        if last == insn.operands.len() - 1 && last != 1 {
+                            if let Some(n) = pred_num_at(insn, last, true) {
+                                x.uuses.insert(n);
+                            }
+                        }
+                    }
+                }
+                true
+            } else if is_x {
+                if let Some(&last) = has_up.last() {
+                    if let Some(n) = pred_num_at(insn, last, true) {
+                        x.uuses.insert(n);
+                    }
+                }
+                true
+            } else {
+                false
+            }
         }
         "BRA" if convdiv => {
             if let Some(&first) = p.first() {

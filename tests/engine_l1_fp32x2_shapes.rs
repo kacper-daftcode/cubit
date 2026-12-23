@@ -193,20 +193,32 @@ fn canonical_rows_have_clean_fields_and_provenance() {
                 "{arch}: synthetic key {key}"
             );
         }
-        for (key, source) in [
-            ("FADD2_R_R_R", "engine-l1a-fadd2-shapes-2026-11-13"),
-            ("FADD2_R_R_UR", "engine-l1a-fadd2-ur-shape-2026-11-13"),
-            ("FMUL2_R_R_R", "engine-l1a-fmul2-shapes-2026-11-13"),
+        for (key, source, base_groups) in [
+            ("FADD2_R_R_R", "engine-l1a-fadd2-shapes-2026-11-13", &[""][..]),
+            ("FADD2_R_R_UR", "engine-l1a-fadd2-ur-shape-2026-11-13", &[""][..]),
+            ("FMUL2_R_R_R", "engine-l1a-fmul2-shapes-2026-11-13", &["", "RZ"][..]),
             (
                 "FMUL2_R_R_UR",
                 "engine-l1a-fmul2-resolved-ur-shape-2026-11-13",
+                &[""][..],
             ),
-            ("FFMA2_R_R_R_R", "engine-l1a-ffma2-shapes-2026-11-13"),
-            ("FFMA2_R_R_R_UR", "engine-l1a-ffma2-ur-shape-2026-11-13"),
+            ("FFMA2_R_R_R_R", "engine-l1a-ffma2-shapes-2026-11-13", &[""][..]),
+            ("FFMA2_R_R_R_UR", "engine-l1a-ffma2-ur-shape-2026-11-13", &[""][..]),
         ] {
             let entry = &instructions[key];
-            assert_eq!(entry["_src"], source, "{arch}/{key}");
-            for (_, row) in entry["mod_groups"].as_object().unwrap() {
+            let groups = entry["mod_groups"].as_object().unwrap();
+            // `tablefmt.py` moves `_src` to per-mod_group once `b300-corpus-closure-2026-12-23`
+            // rounding/FTZ/FMZ groups sit alongside the original Engine L1a group(s).
+            for mg in base_groups {
+                assert_eq!(groups[*mg]["_src"], source, "{arch}/{key}/{mg}");
+            }
+            for (mg, row) in groups {
+                if !base_groups.contains(&mg.as_str()) {
+                    assert_eq!(
+                        row["_src"], "b300-corpus-closure-2026-12-23",
+                        "{arch}/{key}/{mg}"
+                    );
+                }
                 let mask = row["fields"]
                     .as_array()
                     .unwrap()

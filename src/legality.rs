@@ -1399,42 +1399,188 @@ impl Difference {
     }
 }
 
-/// The keyed findings of one list of a line: key -> (smallest distance, text).
-fn keyed(line: &Value, list: &'static str) -> std::collections::BTreeMap<String, (Option<u64>, String)> {
-    let mut out: std::collections::BTreeMap<String, (Option<u64>, String)> = std::collections::BTreeMap::new();
+/// Maximum absolute instruction-index shift tolerated when matching an untouched
+/// pre-existing finding across a zero-net-delta interior rewrite.
+const MAX_INDEX_SHIFT: i64 = 16;
+
+/// Normalize one SASS instruction line for structural index-shift matching:
+/// strip optional label prefix, optional `[B...:Sxx]` control code prefix,
+/// trailing `;`, and collapse surrounding whitespace.
+fn normalize_insn_text(raw: &str) -> String {
+    let mut s = raw.trim().trim_end_matches(';').trim();
+    // Strip optional label prefix (`L_1234: ...`)
+    if let Some((lbl, rest)) = s.split_once(':') {
+        if !lbl.is_empty()
+            && !lbl.contains('[')
+            && !lbl.contains(char::is_whitespace)
+            && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$')
+        {
+            s = rest.trim();
+        }
+    }
+    // Strip optional `[B...:Sxx]` control code prefix
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((_, after)) = rest.split_once(']') {
+            s = after.trim();
+        }
+    }
+    s.trim_end_matches(';').trim().to_string()
+}
+
+/// Extract an index-invariant structural signature from a `dep_stall::describe` string:
+/// `"[412] <prod> -> [415] <cons> (<kind> <detail>): distance <have> < <need>..."`
+fn dep_shift_signature(f: &Value) -> Option<String> {
+    let text = f["text"].as_str()?;
+    let (left, _) = text.split_once("): distance ")?;
+    let (prod_part, cons_and_detail) = left.split_once(" -> [")?;
+    let prod_raw = prod_part.strip_prefix('[')?.split_once("] ")?.1;
+    let cons_rest = cons_and_detail.split_once("] ")?.1;
+    let (cons_raw, detail) = cons_rest.rsplit_once(" (")?;
+    let kind = f["kind"].as_str().unwrap_or("?");
+    let defaulted = f["defaulted"].as_bool().unwrap_or(false);
+    let need = f["need"].as_u64().unwrap_or(0);
+    Some(format!(
+        "dep|{kind}|{defaulted}|{need}|{detail}|{}|{}",
+        normalize_insn_text(prod_raw),
+        normalize_insn_text(cons_raw),
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct KeyedEntry {
+    distance: Option<u64>,
+    text: String,
+    idx_a: Option<u64>,
+    idx_b: Option<u64>,
+    idx_c: Option<u64>,
+    shift_sig: Option<String>,
+}
+
+/// The keyed findings of one list of a line: key -> `KeyedEntry` (with smallest distance).
+fn keyed(line: &Value, list: &'static str) -> std::collections::BTreeMap<String, KeyedEntry> {
+    let mut out: std::collections::BTreeMap<String, KeyedEntry> = std::collections::BTreeMap::new();
     let Some(findings) = line[list]["findings"].as_array() else { return out };
     for f in findings {
         let s = |k: &str| f[k].as_str().unwrap_or("?").to_string();
         let n = |k: &str| f[k].as_u64().map_or("?".to_string(), |v| v.to_string());
-        let (key, distance, text) = match list {
-            "scoreboard" => (
-                format!("{} [{}] -> [{}] {}", s("kind"), n("other"), n("at"), s("register")),
-                None,
-                format!("{} ; / {} ;", s("other_text").trim_end_matches(';').trim_end(), s("at_text").trim_end_matches(';').trim_end()),
-            ),
-            "flow" => (
-                format!("{} [{}] -> [{}] {}", s("kind"), n("other"), n("at"), s("register")),
-                f["distance"].as_u64(),
-                format!("{} ; / {} ;", s("other_text").trim_end_matches(';').trim_end(), s("at_text").trim_end_matches(';').trim_end()),
-            ),
+        let (key, distance, text, idx_a, idx_b, idx_c, shift_sig) = match list {
+            "scoreboard" => {
+                let ot = s("other_text");
+                let at = s("at_text");
+                let sig = (ot != "?" && at != "?").then(|| {
+                    format!(
+                        "sb|{}|{}|{}|{}",
+                        s("kind"),
+                        s("register"),
+                        normalize_insn_text(&ot),
+                        normalize_insn_text(&at),
+                    )
+                });
+                (
+                    format!("{} [{}] -> [{}] {}", s("kind"), n("other"), n("at"), s("register")),
+                    None,
+                    format!("{} ; / {} ;", ot.trim_end_matches(';').trim_end(), at.trim_end_matches(';').trim_end()),
+                    f["other"].as_u64(),
+                    f["at"].as_u64(),
+                    None,
+                    sig,
+                )
+            }
+            "flow" => {
+                let ot = s("other_text");
+                let at = s("at_text");
+                let sig = (ot != "?" && at != "?").then(|| {
+                    format!(
+                        "flow|{}|{}|{}|{}",
+                        s("kind"),
+                        s("register"),
+                        normalize_insn_text(&ot),
+                        normalize_insn_text(&at),
+                    )
+                });
+                (
+                    format!("{} [{}] -> [{}] {}", s("kind"), n("other"), n("at"), s("register")),
+                    f["distance"].as_u64(),
+                    format!("{} ; / {} ;", ot.trim_end_matches(';').trim_end(), at.trim_end_matches(';').trim_end()),
+                    f["other"].as_u64(),
+                    f["at"].as_u64(),
+                    None,
+                    sig,
+                )
+            }
             // a flag whose register is written inside its window is wrong at any distance: by key
-            "reuse" => (
-                format!("reuse-flag {} [{}] -> [{}] {} (slot {})", s("path"), n("flagged"), n("reader"), s("register"), s("slot")),
+            "reuse" => {
+                let ft = s("flagged_text");
+                let rt = s("reader_text");
+                let wt = s("writer_text");
+                let sig = if ft != "?" && rt != "?" {
+                    Some(format!(
+                        "reuse|{}|{}|{}|{}|{}|{}",
+                        s("path"),
+                        s("register"),
+                        s("slot"),
+                        normalize_insn_text(&ft),
+                        normalize_insn_text(&wt),
+                        normalize_insn_text(&rt),
+                    ))
+                } else {
+                    Some(format!("reuse-apart|{}|{}|{}", s("path"), s("register"), s("slot")))
+                };
+                (
+                    format!("reuse-flag {} [{}] -> [{}] {} (slot {})", s("path"), n("flagged"), n("reader"), s("register"), s("slot")),
+                    None,
+                    format!("{} ; / {} ;", ft.trim_end_matches(';').trim_end(), rt.trim_end_matches(';').trim_end()),
+                    f["flagged"].as_u64(),
+                    f["reader"].as_u64(),
+                    f["writer"].as_u64(),
+                    sig,
+                )
+            }
+            "store_paths" => {
+                let st = s("store_text");
+                let ow = s("overwriter_text");
+                let sig = (st != "?" && ow != "?").then(|| {
+                    format!(
+                        "sp|{}|{}|{}|{}|{}",
+                        s("class"),
+                        s("register"),
+                        s("operand"),
+                        normalize_insn_text(&st),
+                        normalize_insn_text(&ow),
+                    )
+                });
+                (
+                    format!("{} [{}] -> [{}] {} ({})", s("class"), n("store"), n("overwriter"), s("register"), s("operand")),
+                    f["distance"].as_u64(),
+                    format!("{} ; / {} ;", st.trim_end_matches(';').trim_end(), ow.trim_end_matches(';').trim_end()),
+                    f["store"].as_u64(),
+                    f["overwriter"].as_u64(),
+                    None,
+                    sig,
+                )
+            }
+            _ => (
+                format!("{} [{}] -> [{}]", s("kind"), n("producer"), n("consumer")),
+                f["have"].as_u64(),
+                s("text"),
+                f["producer"].as_u64(),
+                f["consumer"].as_u64(),
                 None,
-                format!("{} ; / {} ;", s("flagged_text").trim_end_matches(';').trim_end(), s("reader_text").trim_end_matches(';').trim_end()),
+                dep_shift_signature(f),
             ),
-            "store_paths" => (
-                format!("{} [{}] -> [{}] {} ({})", s("class"), n("store"), n("overwriter"), s("register"), s("operand")),
-                f["distance"].as_u64(),
-                format!("{} ; / {} ;", s("store_text").trim_end_matches(';').trim_end(), s("overwriter_text").trim_end_matches(';').trim_end()),
-            ),
-            _ => (format!("{} [{}] -> [{}]", s("kind"), n("producer"), n("consumer")), f["have"].as_u64(), s("text")),
         };
-        let e = out.entry(key).or_insert((distance, text.clone()));
-        // several findings under one key (a consumer that reads two registers of one producer): the closest
-        if let (Some(d), Some(old)) = (distance, e.0) {
-            if d < old {
-                *e = (Some(d), text);
+        let entry = KeyedEntry { distance, text, idx_a, idx_b, idx_c, shift_sig };
+        match out.entry(key) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(entry);
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                // several findings under one key (a consumer that reads two registers of one producer): the closest
+                if let (Some(d), Some(old)) = (entry.distance, o.get().distance) {
+                    if d < old {
+                        o.insert(entry);
+                    }
+                }
             }
         }
     }
@@ -1450,9 +1596,12 @@ fn keyed(line: &Value, list: &'static str) -> std::collections::BTreeMap<String,
 /// has it** -- a dependency finding's `have`, a store path's `distance`. The scoreboard findings
 /// carry no distance; they are compared by key.
 ///
-/// A key is the finding's kind and its instruction indices, so the two lines must be reports of
-/// the same instruction list under the same model: another kernel, instruction count,
-/// `sync_classes` or dependency table is `not_comparable`, never clean.
+/// Exact `[idx] -> [idx]` matching is the primary fast path. When a zero-net-delta interior
+/// rewrite shifts an untouched block by a small number of slots (`<= MAX_INDEX_SHIFT`), any
+/// remaining unmatched finding whose normalized `(category, register/detail, producer_text,
+/// consumer_text)` matches an unconsumed seed finding at a locally shifted index is paired 1-to-1
+/// as pre-existing (while still flagging any worsened distance in `closer` and failing closed on
+/// any genuinely new or duplicated finding).
 pub fn compare(seed: &Value, candidate: &Value) -> Difference {
     let mut d = Difference::default();
     for (what, v) in [("seed", seed), ("candidate", candidate)] {
@@ -1478,13 +1627,99 @@ pub fn compare(seed: &Value, candidate: &Value) -> Difference {
     };
     for &list in lists {
         let s = keyed(seed, list);
-        for (key, (cand, text)) in keyed(candidate, list) {
+        let c = keyed(candidate, list);
+        let mut consumed_seed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut unmatched_cand: Vec<(String, KeyedEntry)> = Vec::new();
+
+        // Phase 1: primary fast path — exact `[idx]` key matching.
+        for (key, ce) in c {
             match s.get(&key) {
-                None => d.new.push(DiffFinding { list, key, seed: None, candidate: cand, text }),
-                Some((Some(old), _)) if cand.is_some_and(|c| c < *old) => {
-                    d.closer.push(DiffFinding { list, key, seed: Some(*old), candidate: cand, text })
+                Some(se) => {
+                    consumed_seed.insert(key.clone());
+                    if let (Some(old), Some(cand_d)) = (se.distance, ce.distance) {
+                        if cand_d < old {
+                            d.closer.push(DiffFinding {
+                                list,
+                                key,
+                                seed: Some(old),
+                                candidate: Some(cand_d),
+                                text: ce.text,
+                            });
+                        }
+                    }
                 }
-                Some(_) => {}
+                None => unmatched_cand.push((key, ce)),
+            }
+        }
+
+        // Phase 2: 1-to-1 local index-shift matching among remaining unmatched entries.
+        if !unmatched_cand.is_empty() {
+            let mut rem_seed: Vec<(String, &KeyedEntry)> = s
+                .iter()
+                .filter(|(k, _)| !consumed_seed.contains(*k))
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let require_rigid = matches!(list, "scoreboard" | "reuse");
+
+            for (key, ce) in unmatched_cand {
+                let best_match: Option<(usize, (u8, i64))> =
+                    if let (Some(csig), Some(ca), Some(cb)) = (&ce.shift_sig, ce.idx_a, ce.idx_b) {
+                        rem_seed
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(si, (_, se))| {
+                                if se.shift_sig.as_ref() != Some(csig) {
+                                    return None;
+                                }
+                                let (sa, sb) = (se.idx_a?, se.idx_b?);
+                                let da = ca as i64 - sa as i64;
+                                let db = cb as i64 - sb as i64;
+                                if da.abs() > MAX_INDEX_SHIFT || db.abs() > MAX_INDEX_SHIFT {
+                                    return None;
+                                }
+                                let rigid = da == db;
+                                if require_rigid && !rigid {
+                                    return None;
+                                }
+                                if !rigid && (da - db).abs() > 4 {
+                                    return None;
+                                }
+                                if let (Some(cc), Some(sc)) = (ce.idx_c, se.idx_c) {
+                                    if cc as i64 - sc as i64 != da {
+                                        return None;
+                                    }
+                                }
+                                // Prefer exact rigid shifts first, then smallest total index shift.
+                                let rank = (if rigid { 0u8 } else { 1u8 }, da.abs() + db.abs());
+                                Some((si, rank))
+                            })
+                            .min_by_key(|&(_, rank)| rank)
+                    } else {
+                        None
+                    };
+
+                if let Some((si, _)) = best_match {
+                    let (_, se) = rem_seed.remove(si);
+                    if let (Some(old), Some(cand_d)) = (se.distance, ce.distance) {
+                        if cand_d < old {
+                            d.closer.push(DiffFinding {
+                                list,
+                                key,
+                                seed: Some(old),
+                                candidate: Some(cand_d),
+                                text: ce.text,
+                            });
+                        }
+                    }
+                } else {
+                    d.new.push(DiffFinding {
+                        list,
+                        key,
+                        seed: None,
+                        candidate: ce.distance,
+                        text: ce.text,
+                    });
+                }
             }
         }
     }

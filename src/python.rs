@@ -1275,6 +1275,9 @@ fn legality_report<'py>(
     dep_table: Option<&str>,
 ) -> PyResult<Vec<Bound<'py, PyDict>>> {
     let mut cfg = parse_py_config(config)?;
+    if cfg.sync_classes.is_none() {
+        cfg.sync_classes = Some(true);
+    }
     cfg.verify_flow = Some(flow);
     let table = get_table();
     let index = get_index();

@@ -79,16 +79,18 @@ static GOLD: &[(u128, u32, &str)] = &[
     ),
     (0x000fe2000383ffffffffffe900187947u128, 0x7830, "BRA.U 0x60a0"),
     (0x010fe2000383ffffffffffbd00a07947u128, 0xc750, "BRA.U 0x85e0"),
-    // BRXU 1-token era: both dispatch to 0xc850
+    // BRXU era words: measured BRXU_UR_II renders true nvdisasm 13.1 vendor
+    // syntax (`BRXU URZ <signed_rel_off>` without comma); both resolve to
+    // PC+0x10+off == 0xc850 (0x7820+0x10+0x5020, 0x9cd0+0x10+0x2b70).
     (
         0x000fe2000b80000000000050ff087958u128,
         0x7820,
-        "BRXU 0xc850",
+        "BRXU URZ 0x5020",
     ),
     (
         0x000fe2000b80000000000028ffdc7958u128,
         0x9cd0,
-        "BRXU 0xc850",
+        "BRXU URZ 0x2b70",
     ),
 ];
 
@@ -122,7 +124,8 @@ fn b4fill3_decode_render() {
 #[test]
 fn b4fill3_brxu_reencode_byte_exact() {
     let _test_env_guard = ENV_LOCK.lock().unwrap();
-    // era-grounded BRXU_II and_base: canonical text -> exact era bytes
+    // Measured BRXU_UR_II vendor text AND legacy 1-operand BRXU_II (encode_only)
+    // absolute shorthand must both re-encode byte-exact to the era words
     // (modulo sched bits, which the file pipeline regenerates via @sched).
     let t = t103a();
     for &(word, addr, golden) in GOLD {
@@ -134,7 +137,14 @@ fn b4fill3_brxu_reencode_byte_exact() {
         assert_eq!(
             w2 & !SCHED,
             word & !SCHED,
-            "BRXU encode {w2:032x} != era {word:032x}"
+            "BRXU vendor encode {w2:032x} != era {word:032x}"
+        );
+        let legacy = parse_sass("BRXU 0xc850 ;", addr).unwrap();
+        let w_legacy = encode_instruction(&legacy, &t).unwrap();
+        assert_eq!(
+            w_legacy & !SCHED,
+            word & !SCHED,
+            "BRXU 1-operand encode {w_legacy:032x} != era {word:032x}"
         );
     }
 }

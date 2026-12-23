@@ -128,7 +128,8 @@ fn scoped_row_fields_and_provenance_match_measurement() {
         let entry = &raw["instructions"][KEY];
         assert_eq!(entry["base_op"], "UTMALDG");
         assert_eq!(entry["operand_sig"], "AURI_AURI_UR");
-        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 2);
+        // `2CTA,4D,MULTICAST` (`SOURCE`) + `5D,IM2COL` (`tc5-mk307`) + 11 `b300-corpus-closure-2026-12-23` groups.
+        assert_eq!(entry["mod_groups"].as_object().unwrap().len(), 13);
         let row = &entry["mod_groups"][GROUP];
         assert_eq!(row["_src"], SOURCE);
         assert_eq!(hex(&row["and_base"]) >> 96, 0);
