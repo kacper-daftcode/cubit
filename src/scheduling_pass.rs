@@ -13691,6 +13691,148 @@ mod sync_class_symmetry_tests {
         assert_eq!(flow_rb.count("raw"), 0, "0 RAW rb: {:?}", flow_rb.findings);
         assert_eq!(flow_rb.count("war"), 0, "0 WAR rb: {:?}", flow_rb.findings);
     }
+
+    #[test]
+    fn cr22_bare_lds_cover_limit_intervening_late_lds_never_exposes_bare_raw() {
+        // Synthetic unit edge case: `[W- LDS R40, W2 LDS R41 (waited late), W1 LDS R42 (waited early)]`
+        // where `R40` is read right behind `W1`'s early wait while `R41` and `R42` are read late.
+        // An unconditional early `break` at `W2 LDS R41` misses bare `R40` and lets `W1 LDS R42`
+        // defer past `R40`'s reader -> exposing bare `R40` to RAW.
+        let src = ".entry bare_lds_late_intervening\n\
+            [B------:R-:W-:Y:S04] LDS R40, [R48+0x00] ;\n\
+            [B------:R-:W2:Y:S04] LDS R41, [R48+0x10] ;\n\
+            [B------:R-:W1:Y:S04] LDS R42, [R48+0x20] ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x1, RZ ;\n\
+            [B-1----:R-:W-:Y:S04] IADD3 R61, PT, PT, R40, 0x1, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x2, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x3, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x4, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x5, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x6, RZ ;\n\
+            [B--2---:R-:W-:Y:S04] IADD3 R62, PT, PT, R41, R42, RZ ;\n\
+            [B------:R-:W-:Y:S05] EXIT ;\n";
+        let mut insns = crate::sass_file::parse_sass_file_str_strict(src)
+            .unwrap()
+            .kernels[0]
+            .instructions
+            .clone();
+        for ins in &mut insns {
+            ins.hand_sched = false;
+        }
+        let c = crate::cfg_flow::Cfg::build(&insns);
+        let rk = |u: bool, r: u16| ((u as u16) << 9) | r;
+        let reads: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| src_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let writes: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| dest_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let guarded = vec![false; insns.len()];
+        let can_wait = vec![true; insns.len()];
+        let ltop = vec![usize::MAX; insns.len()];
+        let dram_loops = std::collections::HashSet::new();
+
+        apply_post_wait_drained_cr17_r3(
+            &mut insns,
+            None,
+            &PostR3Ctx {
+                cfg: &c,
+                reads: &reads,
+                writes: &writes,
+                guarded: &guarded,
+                can_wait: &can_wait,
+                ltop: &ltop,
+                dram_loops: &dram_loops,
+                depbar_res: 0,
+                full_post_r3: true,
+            },
+        );
+        let flow = crate::sb_flow::walk(&insns, None, true);
+        assert_eq!(flow.count("raw"), 0, "bare LDS R40 must stay covered (0 RAW): {:?}", flow.findings);
+        assert_eq!(flow.count("war"), 0, "0 WAR: {:?}", flow.findings);
+        assert_eq!(flow.count("recycle-stale"), 0, "0 recycle-stale: {:?}", flow.findings);
+    }
+
+    #[test]
+    fn cr22_phase_b_surplus_sb_reclamation_guards_w_idx_write_bar_against_recycle_stale() {
+        // Synthetic unit edge case: `w_idx` (`MUFU.RCP R153 [B1:R0:W1]`) both waits `SB1` AND
+        // re-arms `W1` on the same word. Phase B surplus-SB reclamation must NOT slide `MUFU R154`
+        // onto `SB1` while `w_idx` owns `W1` (would create synthetic `recycle-stale`).
+        let src = ".entry loop3_w_idx_rearms_s_sb\n\
+            [B------:R-:W1:Y:S04] LDS R44, [R48+0x00] ;\n\
+            [B------:R-:W1:Y:S04] LDS R45, [R48+0x20] ;\n\
+            [B------:R-:W1:Y:S04] LDS R46, [R48+0x40] ;\n\
+            [B------:R-:W1:Y:S04] LDS R47, [R48+0x60] ;\n\
+            [B------:R-:W2:Y:S04] LDS R147, [R48+0xa0] ;\n\
+            [B------:R-:W4:Y:S04] LDS R152, [R48+0xc0] ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0xa, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0xb, RZ ;\n\
+            [B-1----:R0:W1:Y:S03] MUFU.RCP R153, R44 ;\n\
+            [B------:R-:W1:Y:S04] LDS R150, [R48+0xe0] ;\n\
+            [B------:R0:W5:Y:S03] MUFU.RCP R154, R45 ;\n\
+            [B0-----:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x1, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0xc, RZ ;\n\
+            [B------:R0:W2:Y:S04] MUFU.RCP R155, R46 ;\n\
+            [B-1----:R-:W-:Y:S04] FMUL.FTZ R82, R82, R153 ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x2, RZ ;\n\
+            [B------:R0:W3:Y:S04] MUFU.RCP R156, R47 ;\n\
+            [B0-----:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x3, RZ ;\n\
+            [B-----5:R-:W-:Y:S04] FMUL.FTZ R142, R142, R154 ;\n\
+            [B--2---:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R147, R155 ;\n\
+            [B---3--:R-:W-:Y:S04] FMUL.FTZ R85, R85, R156 ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x4, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x5, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x6, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x7, RZ ;\n\
+            [B------:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, 0x8, RZ ;\n\
+            [B----4-:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R152, RZ ;\n\
+            [B-1----:R-:W-:Y:S04] IADD3 R60, PT, PT, R60, R150, RZ ;\n\
+            [B------:R-:W-:Y:S05] EXIT ;\n";
+        let mut insns = crate::sass_file::parse_sass_file_str_strict(src)
+            .unwrap()
+            .kernels[0]
+            .instructions
+            .clone();
+        for ins in &mut insns {
+            ins.hand_sched = false;
+        }
+        let c = crate::cfg_flow::Cfg::build(&insns);
+        let rk = |u: bool, r: u16| ((u as u16) << 9) | r;
+        let reads: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| src_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let writes: Vec<Vec<u16>> = insns
+            .iter()
+            .map(|i| dest_regs_plain(i).into_iter().map(|(u, r)| rk(u, r)).collect())
+            .collect();
+        let guarded = vec![false; insns.len()];
+        let can_wait = vec![true; insns.len()];
+        let ltop = vec![usize::MAX; insns.len()];
+        let dram_loops = std::collections::HashSet::new();
+
+        apply_post_wait_drained_cr17_r3(
+            &mut insns,
+            None,
+            &PostR3Ctx {
+                cfg: &c,
+                reads: &reads,
+                writes: &writes,
+                guarded: &guarded,
+                can_wait: &can_wait,
+                ltop: &ltop,
+                dram_loops: &dram_loops,
+                depbar_res: 0,
+                full_post_r3: true,
+            },
+        );
+        assert_ne!(
+            insns[10].ctrl.write_bar, 1,
+            "Phase B must not reclaim s_sb=1 when w_idx sets write_bar == s_sb"
+        );
+    }
 }
 
 struct PostR3Ctx<'a> {
@@ -13946,7 +14088,7 @@ fn apply_post_wait_drained_cr17_r3(
     // `k`'s in-order SMEM completion (`sb_flow::readers_bare`). Returns `bhi` when `k` covers no
     // bare SMEM load, and `0` when `k` cannot safely preserve coverage (e.g. guarded `k` or `LDSM`
     // covering a bare load, or a covered bare load with empty `writes`).
-    let bare_lds_cover_limit = |insns: &[Instruction], blo: usize, bhi: usize, k: usize| -> usize {
+    let bare_lds_cover_limit = |insns: &[Instruction], blo: usize, bhi: usize, k: usize, old_w: usize| -> usize {
         let opk = insns[k].opcode.as_str();
         if !matches!(opk, "LDS" | "LDSM") {
             return bhi;
@@ -13984,7 +14126,21 @@ fn apply_post_wait_drained_cr17_r3(
                         }
                     }
                 } else if opm == "LDS" && !guarded[m] {
-                    break;
+                    // Only stop scanning backward if `m`'s write barrier is ALREADY drained at
+                    // or before `k`'s old wait `old_w`; an intervening late-waited `LDS`
+                    // (waited strictly after `old_w`) does NOT guarantee earlier bare `LDS`
+                    // loads completed before consumers that relied on `old_w`.
+                    let wb_m = insns[m].ctrl.write_bar;
+                    let drained_by_old_w = wb_m < NUM_BARRIERS as u8
+                        && ((m + 1)..=old_w.min(bhi.saturating_sub(1))).any(|j| {
+                            !crate::sync_class::never_executes(&insns[j])
+                                && !guarded[j]
+                                && (((insns[j].ctrl.wait_mask >> wb_m) & 1 != 0)
+                                    || insns[j].opcode == "DEPBAR")
+                        });
+                    if drained_by_old_w {
+                        break;
+                    }
                 }
             }
         }
@@ -14072,7 +14228,7 @@ fn apply_post_wait_drained_cr17_r3(
                                 && insns[m].opcode != "DEPBAR"
                         })
                     });
-                    let cover_lim = bare_lds_cover_limit(insns, blo, bhi, i);
+                    let cover_lim = bare_lds_cover_limit(insns, blo, bhi, i, w_idx);
                     if let Some(nb) = chosen_nb {
                         for &k in &rbs {
                             insns[k].ctrl.read_bar = nb;
@@ -14225,12 +14381,12 @@ fn apply_post_wait_drained_cr17_r3(
                 if old_b >= NUM_BARRIERS as u8 || writes[k].is_empty() {
                     continue;
                 }
-                let cover_lim = bare_lds_cover_limit(insns, blo, bhi, k);
                 let Some(w_idx) =
                     ((k + 1)..bhi).find(|&j| (insns[j].ctrl.wait_mask & (1 << old_b)) != 0)
                 else {
                     continue;
                 };
+                let cover_lim = bare_lds_cover_limit(insns, blo, bhi, k, w_idx);
                 if cover_lim <= w_idx {
                     continue;
                 }
@@ -14423,6 +14579,8 @@ fn apply_post_wait_drained_cr17_r3(
                         && !crate::sync_class::never_executes(&insns[w_idx])
                         && insns[w_idx].opcode != "DEPBAR"
                         && insns[real_c].opcode != "DEPBAR"
+                        && insns[w_idx].ctrl.write_bar != old_b
+                        && insns[w_idx].ctrl.read_bar != old_b
                         && war_safe_to_defer(insns, table, k, real_c, writes, guarded)
                     {
                         let s_sb = old_b;
@@ -14483,7 +14641,7 @@ fn apply_post_wait_drained_cr17_r3(
                                     let setters_ok = s_set.iter().all(|&s| {
                                         insns[s].ctrl.read_bar != r_sb
                                             && (pend[s][r_sb as usize] & !PEND_LDS) == 0
-                                            && w_r <= bare_lds_cover_limit(insns, blo, bhi, s)
+                                            && w_r <= bare_lds_cover_limit(insns, blo, bhi, s, w_s)
                                             && settled_cyc(insns, s, w_r) >= 36
                                     });
                                     if !setters_ok {

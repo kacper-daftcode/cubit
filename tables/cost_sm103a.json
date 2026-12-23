@@ -234,6 +234,52 @@
   "TC_NVFP4_flop": 0.133,
   "_regime": "Exact EngW / rate (valid across both iso-clock and TDP-throttled pipes; RD7 #027)"
  },
+ "energy_pj_warp_v3": {
+  "F2FP": 310.0,
+  "FADD": 306.0,
+  "FFMA": 319.0,
+  "FHADD": 185.0,
+  "FHFMA": 280.0,
+  "FHFMA.BF16": 264.0,
+  "FMUL": 314.0,
+  "HADD2": 280.0,
+  "HFMA2": 325.0,
+  "HMUL2": 320.0,
+  "IADD3": 315.0,
+  "IMAD": 362.0,
+  "IMAD.WIDE": 754.0,
+  "ISETP": 199.0,
+  "LDC": 261.0,
+  "LDCU": 75.5,
+  "LDCU_MISS64K": 92.5,
+  "LDC_DIV32": 7371.0,
+  "LDC_MISS64K": 604.0,
+  "LDGSTS_DRAM": 56240.0,
+  "LDGSTS_L2": 14280.0,
+  "LDG_DRAM": 60008.0,
+  "LDG_L2": 16560.0,
+  "LDS": 2138.0,
+  "LDSM": 2127.0,
+  "LEA": 356.0,
+  "LOP3": 323.0,
+  "MOV": 126.0,
+  "MOV.IMM": 73.0,
+  "MUFU": 366.0,
+  "MUFU.TANH": 415.0,
+  "NANOSLEEP": 0.0,
+  "NOP": 11.6,
+  "PRMT": 329.0,
+  "SGXT": 319.0,
+  "SHF": 319.0,
+  "SHFL": 780.0,
+  "STG_DRAM": 57317.0,
+  "STG_L2": 29827.0,
+  "STS": 2604.0,
+  "UDP": 43.1,
+  "UTCHMMA_BF16": 703500.0,
+  "UTCHMMA_FP8": 701500.0,
+  "_anchor": "RedTeam-S V3 delta_XOR=0.50 standardized (2-src ALU; add extra_3rd_read_pj when len(src_regs)>=3); true 14-kernel held-out OOS MAPE = 5.44% SM103a; SOLO B300 local-L2 MemUtil=0%"
+ },
  "icache_limits": {
   "l0_kb_per_smsp": 5,
   "l15_kb_per_gpc": 128,
@@ -241,6 +287,23 @@
   "l1_kb_per_tpc": 32,
   "note": "sm_103a halves L1 I$ to 32 KB/TPC (vs 64 KB/TPC SM120); <=1.4% on Flash-like compute, +7-46% on low-occupancy (W=4..8) 4-role warp-spec kernels and +14-64% on branchy 512 B state machines.",
   "warn_threshold_bytes": 32768
+ },
+ "mio_credit_queue": {
+  "formula": "dt(N,S,D) = 7 + max((N - 1) * S, L_ret + (N - Q_hw) * D); N_burst(S,D) = floor((D * Q_hw - L_ret - S) / (D - S)) for S < D (RD8 Front T C1 / Front U C8)",
+  "hmma_q_hw": 1,
+  "ldcu_q_hw": 4,
+  "pred_0_of_32_bypasses_mio": true,
+  "sfu_q_hw": 3,
+  "utchmma_cy_per_op": 32.0,
+  "utchmma_lds128_overlap_disjoint_smsp": 0.347,
+  "utchmma_lds128_overlap_same_smsp": 0.3,
+  "utchmma_q_hw": 7,
+  "vector_mio_l_ret_cy": [
+   6,
+   8
+  ],
+  "vector_mio_q_hw": 10,
+  "y0_s01_per_warp_floor_cy": 2.0
  },
  "model": {
   "assumptions": [
@@ -403,6 +466,129 @@
   "rfc_write_snoop": false
  },
  "schema": 1,
+ "scoreboard_hw": {
+  "counter_depth": 54,
+  "counter_depth_hex": "0x36",
+  "depbar_le_min_stall_both_y": 4,
+  "ldgdepbar_dynamic_wx": true,
+  "lds_addr_post_fifo_war": true,
+  "num_barriers": 6,
+  "wx_y_s01_to_bx_illegal": true,
+  "y1_stall_ge12_illegal": true
+ },
+ "special_value_mult_rd9": {
+  "FFMA": {
+   "inf": 0.416,
+   "qnan": 0.43,
+   "subnorm": 0.539,
+   "subnorm_ftz": 0.462,
+   "zero": 0.332
+  },
+  "FFMA2": {
+   "inf": 0.413,
+   "qnan": 0.412,
+   "subnorm": 0.544,
+   "zero": 0.333
+  },
+  "HFMA2_BF16": {
+   "qnan": 0.689,
+   "subnorm": 0.851,
+   "zero": 0.55
+  },
+  "HFMA2_FP16": {
+   "inf": 0.602,
+   "qnan": 0.638,
+   "subnorm": 0.825,
+   "subnorm_ftz": 0.695,
+   "zero": 0.476
+  },
+  "MUFU_EX2": {
+   "neg_127p5": 0.723,
+   "neg_128p5": 0.44,
+   "neg_130p5": 0.401,
+   "neg_inf": 0.296,
+   "pos_inf": 0.296,
+   "qnan": 0.366,
+   "sub_in": 0.384,
+   "zero": 0.334
+  },
+  "MUFU_RCP": {
+   "pos_inf": 0.264,
+   "qnan": 0.33,
+   "sub_in": 0.312,
+   "zero": 0.335
+  },
+  "QFMA4_E4M3": {
+   "qnan": 0.533,
+   "subnorm": 0.561,
+   "zero": 0.37
+  },
+  "UTCHMMA_BF16": {
+   "inf": 0.243,
+   "qnan": 0.278,
+   "subnorm_pm": 0.608,
+   "subnorm_pos": 0.467,
+   "zero": 0.225
+  },
+  "UTCOMMA_MX96": {
+   "sf_00": 0.761,
+   "sf_FF": 0.881,
+   "subnorm_pm": 0.674,
+   "zero": 0.257
+  },
+  "UTCOMMA_NVFP4": {
+   "sf_00": 0.703,
+   "sf_7F": 0.845,
+   "subnorm_pm": 0.681,
+   "zero": 0.261
+  },
+  "UTCQMMA_E4M3": {
+   "qnan": 0.28,
+   "sf_00": 0.758,
+   "sf_FF": 0.84,
+   "subnorm_pm": 0.806,
+   "subnorm_pos": 0.499,
+   "zero": 0.245,
+   "zero_sf00": 0.221
+  },
+  "UTCQMMA_SP_E4M3": {
+   "sp_pm_nan_vs_rand": 0.66,
+   "sp_unif_const1_vs_rand": 0.361,
+   "sp_unif_nan_vs_rand": 0.389
+  },
+  "_anchor": "RedTeam-P certified & corrected RD9 special-value dynamic energy multipliers on SM103a (219 independent >=7.2s NVML windows, true delta_XOR=0.50); 0.00c latency penalty across all vector & TC datapaths",
+  "mufu_ex2_early_out_abs_x": 128.0
+ },
+ "subinsn_physics_v3": {
+  "bank_conflict_cy_pj": 35.0,
+  "extra_3rd_read_pj": 25.0,
+  "imad_wide_mult": 2.084,
+  "mov_imm_save_pj": 53.0,
+  "pred_0_of_32_frac": 0.01,
+  "pred_1_of_32_pedestal_frac": {
+   "alu": 0.35,
+   "dram": 0.257,
+   "mufu": 0.25
+  },
+  "reuse_hit_save_pj": 23.0,
+  "rf_write_pj": 27.3,
+  "setd_tc_intra_exp_bf16_frac": 0.184,
+  "setd_tc_intra_exp_fp8_frac": 0.251,
+  "width_mult": {
+   "128": 1.0,
+   "256": 1.93,
+   "32": 0.28,
+   "64": 0.52
+  }
+ },
+ "tc_ba_spatial_ratio_rd9": {
+  "UTCQMMA_ACOLLECTOR": 208.5,
+  "UTCQMMA_SMEM_KMAJ": 29.1,
+  "UTCQMMA_SMEM_MNMAJ": 32.1,
+  "UTCQMMA_TMEM_A": 93.4,
+  "_anchor": "Universal Blackwell A-stationary / B-streaming spatial energy ratios (RD9 Front P); structured row-wise sparsity always benefits from C^T=B^T*A^T transpose (+5.9%..+14.6% TDP); unstructured elementwise sparsity hurts <=50% (-2.6%..-5.4%), crossover ~60%",
+  "unstructured_transpose_crossover_sparsity": 0.6
+ },
  "urf_128b_quad_read_port": {
   "cy_by_distinct_quads": {
    "1": 2.0,

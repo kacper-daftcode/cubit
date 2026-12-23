@@ -43,13 +43,10 @@ fn cr20_urf_128b_quad_port_supersedes_64b_pair_on_sm120_and_sm103a() {
         &cubit::table::read_table_bytes(Path::new("tables/sm103a.json")).unwrap(),
     )
     .unwrap();
-    for (k, v) in raw103.as_object().unwrap() {
-        assert_eq!(
-            raw_tbl103["cost_model"].get(k),
-            Some(v),
-            "tables/cost_sm103a.json key {k} must equal sm103a.json[cost_model][{k}]"
-        );
-    }
+    assert_eq!(
+        raw103, raw_tbl103["cost_model"],
+        "tables/cost_sm103a.json must equal sm103a.json[cost_model] byte-for-key"
+    );
 
     for (label, raw) in [("sm120", &raw120), ("sm103a", &raw103)] {
         assert!(

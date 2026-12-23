@@ -139,6 +139,68 @@ pub struct CostModel {
     /// 100 % backward compatibility.
     #[serde(default)]
     pub urf_128b_quad_read_port: Option<UrfQuadPortModel>,
+    /// RD8 exact credit-return MIO FIFO model (`Q_hw = 5` SM120 vs `10` SM103a).
+    #[serde(default)]
+    pub mio_credit_queue: Option<MioCreditQueueModel>,
+    /// RD8/RD9 hardware scoreboard capacity & soundness laws (`6 x 54`, `DEPBAR.LE S>=4`).
+    #[serde(default)]
+    pub scoreboard_hw: Option<ScoreboardHwModel>,
+    /// RD8 RedTeam-S V3 (`delta_XOR = 0.50`) calibrated warp dynamic energy table (raw JSON).
+    #[serde(default)]
+    pub energy_pj_warp_v3: Option<serde_json::Value>,
+    /// RD8 sub-instruction energy physics V3 (width multipliers, `.reuse`, RF write, bank conflict).
+    #[serde(default)]
+    pub subinsn_physics_v3: Option<serde_json::Value>,
+    /// RD9 certified special-value dynamic energy multipliers & `MUFU.EX2` `|x| >= 128.0f` early-out.
+    #[serde(default)]
+    pub special_value_mult_rd9: Option<serde_json::Value>,
+    /// RD9 universal Blackwell `A`-stationary / `B`-streaming spatial energy ratios.
+    #[serde(default)]
+    pub tc_ba_spatial_ratio_rd9: Option<serde_json::Value>,
+}
+
+/// RD8 exact credit-return MIO FIFO parameters (`Q_hw = 5` SM120 vs `10` SM103a, `2.00x`).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct MioCreditQueueModel {
+    #[serde(default)]
+    pub formula: String,
+    #[serde(default)]
+    pub vector_mio_q_hw: u32,
+    #[serde(default)]
+    pub vector_mio_l_ret_cy: Vec<u32>,
+    #[serde(default)]
+    pub ldcu_q_hw: u32,
+    #[serde(default)]
+    pub sfu_q_hw: u32,
+    #[serde(default)]
+    pub hmma_q_hw: u32,
+    #[serde(default)]
+    pub utchmma_q_hw: Option<u32>,
+    #[serde(default)]
+    pub pred_0_of_32_bypasses_mio: bool,
+    #[serde(default)]
+    pub y0_s01_per_warp_floor_cy: f64,
+}
+
+/// RD8/RD9 hardware scoreboard capacity and barrier soundness invariants (`6 x 54`).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ScoreboardHwModel {
+    #[serde(default)]
+    pub num_barriers: u8,
+    #[serde(default)]
+    pub counter_depth: u32,
+    #[serde(default)]
+    pub counter_depth_hex: String,
+    #[serde(default)]
+    pub depbar_le_min_stall_both_y: u8,
+    #[serde(default)]
+    pub wx_y_s01_to_bx_illegal: bool,
+    #[serde(default)]
+    pub ldgdepbar_dynamic_wx: bool,
+    #[serde(default)]
+    pub lds_addr_post_fifo_war: bool,
+    #[serde(default)]
+    pub y1_stall_ge12_illegal: bool,
 }
 
 /// Blackwell single 128-bit aligned quad URF read port model (`UR[4k:4k+3]`, `UR >> 2`,
@@ -2437,6 +2499,12 @@ pub struct Tier2CostHints {
     pub urf_128b_quad_read_port: Option<UrfQuadPortModel>,
     pub energy_pj_iso_dyn: BTreeMap<String, f64>,
     pub energy_pj_total_tdp: BTreeMap<String, f64>,
+    pub mio_credit_queue: Option<MioCreditQueueModel>,
+    pub scoreboard_hw: Option<ScoreboardHwModel>,
+    pub energy_pj_warp_v3: BTreeMap<String, f64>,
+    pub subinsn_physics_v3: Option<serde_json::Value>,
+    pub special_value_mult_rd9: Option<serde_json::Value>,
+    pub tc_ba_spatial_ratio_rd9: Option<serde_json::Value>,
     credits: BTreeMap<String, f64>,
 }
 
@@ -2507,6 +2575,32 @@ impl Tier2CostHints {
                     out.energy_pj_total_tdp.insert(k.clone(), f);
                 }
             }
+        }
+        if let Some(mq) = v.get("mio_credit_queue") {
+            if let Ok(m) = serde_json::from_value::<MioCreditQueueModel>(mq.clone()) {
+                out.mio_credit_queue = Some(m);
+            }
+        }
+        if let Some(sb) = v.get("scoreboard_hw") {
+            if let Ok(m) = serde_json::from_value::<ScoreboardHwModel>(sb.clone()) {
+                out.scoreboard_hw = Some(m);
+            }
+        }
+        if let Some(obj) = v.get("energy_pj_warp_v3").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(f) = val.as_f64() {
+                    out.energy_pj_warp_v3.insert(k.clone(), f);
+                }
+            }
+        }
+        if let Some(sub) = v.get("subinsn_physics_v3") {
+            out.subinsn_physics_v3 = Some(sub.clone());
+        }
+        if let Some(sv) = v.get("special_value_mult_rd9") {
+            out.special_value_mult_rd9 = Some(sv.clone());
+        }
+        if let Some(ba) = v.get("tc_ba_spatial_ratio_rd9") {
+            out.tc_ba_spatial_ratio_rd9 = Some(ba.clone());
         }
         out
     }

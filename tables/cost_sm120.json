@@ -451,6 +451,68 @@
   "UDP_UIADD3_warp": 181.36,
   "_regime": "Exact EngW / rate across TDP-capped pipes on SM120 (RD7 #027)"
  },
+ "energy_pj_warp_v3": {
+  "F2FP": 355.0,
+  "FADD": 327.0,
+  "FFMA": 348.0,
+  "FHADD": 225.0,
+  "FHFMA": 268.0,
+  "FHFMA.BF16": 248.0,
+  "FMUL": 350.0,
+  "HADD2": 315.0,
+  "HFMA2": 395.0,
+  "HMMA": 4285.0,
+  "HMUL2": 390.0,
+  "IADD3": 331.0,
+  "IDP": 385.0,
+  "IMAD": 384.0,
+  "IMAD.WIDE": 794.0,
+  "ISETP": 192.0,
+  "LDC": 302.0,
+  "LDCU": 75.0,
+  "LDCU_MISS64K": 163.0,
+  "LDC_DIV32": 17706.0,
+  "LDC_MISS64K": 763.0,
+  "LDGSTS_DRAM": 80275.0,
+  "LDGSTS_L2": 25050.0,
+  "LDG_DRAM": 89392.0,
+  "LDG_L2": 26567.0,
+  "LDS": 2086.0,
+  "LDSM": 2090.0,
+  "LEA": 328.0,
+  "LOP3": 299.0,
+  "MOV": 138.0,
+  "MOV.IMM": 80.0,
+  "MUFU": 392.0,
+  "NANOSLEEP": 0.0,
+  "NOP": 16.5,
+  "OMMA": 3000.0,
+  "PRMT": 311.0,
+  "QMMA": 3600.0,
+  "SGXT": 304.0,
+  "SHF": 304.0,
+  "SHFL": 868.0,
+  "STG_DRAM": 93844.0,
+  "STG_L2": 30012.0,
+  "STG_L2_EF_CS": 70557.0,
+  "STS": 2683.0,
+  "UDP": 71.0,
+  "_anchor": "RedTeam-S V3 delta_XOR=0.50 standardized (2-src ALU; add extra_3rd_read_pj when len(src_regs)>=3); true 14-kernel held-out OOS MAPE = 6.00% SM120; SM120 GPU 4 above-VRM grid=48"
+ },
+ "mio_credit_queue": {
+  "formula": "dt(N,S,D) = 7 + max((N - 1) * S, L_ret + (N - Q_hw) * D); N_burst(S,D) = floor((D * Q_hw - L_ret - S) / (D - S)) for S < D (RD8 Front T C1 / Front U C8)",
+  "hmma_q_hw": 1,
+  "ldcu_q_hw": 4,
+  "pred_0_of_32_bypasses_mio": true,
+  "sfu_q_hw": 2,
+  "utchmma_q_hw": null,
+  "vector_mio_l_ret_cy": [
+   7,
+   9
+  ],
+  "vector_mio_q_hw": 5,
+  "y0_s01_per_warp_floor_cy": 2.0
+ },
  "model": {
   "assumptions": [
    "Tier-2 intra-block list scheduling operates strictly within basic blocks bounded by labels, control flow, and sync barriers",
@@ -680,6 +742,107 @@
   "rfc_write_snoop": false
  },
  "schema": 2,
+ "scoreboard_hw": {
+  "counter_depth": 54,
+  "counter_depth_hex": "0x36",
+  "depbar_le_min_stall_both_y": 4,
+  "ldgdepbar_dynamic_wx": true,
+  "lds_addr_post_fifo_war": true,
+  "num_barriers": 6,
+  "wx_y_s01_to_bx_illegal": true,
+  "y1_stall_ge12_illegal": true
+ },
+ "special_value_mult_rd9": {
+  "FFMA": {
+   "inf": 0.455,
+   "qnan": 0.486,
+   "subnorm": 0.529,
+   "subnorm_ftz": 0.488,
+   "zero": 0.397
+  },
+  "HFMA2_BF16": {
+   "qnan": 0.709,
+   "subnorm": 0.843,
+   "zero": 0.609
+  },
+  "HFMA2_FP16": {
+   "inf": 0.628,
+   "qnan": 0.666,
+   "subnorm": 0.818,
+   "subnorm_ftz": 0.711,
+   "zero": 0.556
+  },
+  "HMMA_BF16": {
+   "inf": 0.321,
+   "qnan": 0.368,
+   "subnorm": 0.46,
+   "zero": 0.321
+  },
+  "MUFU_EX2": {
+   "neg_127": 0.713,
+   "neg_128": 0.314,
+   "neg_inf": 0.181,
+   "qnan": 0.203,
+   "sub_in": 0.293,
+   "sub_out_m130": 0.258,
+   "zero": 0.309
+  },
+  "MUFU_RCP": {
+   "pos_inf": 0.283,
+   "qnan": 0.38,
+   "sub_in": 0.253,
+   "zero": 0.197
+  },
+  "OMMA_SF_NVFP4": {
+   "sf_00": 0.73,
+   "sf_7F": 0.825,
+   "subnorm_pm": 0.684,
+   "zero": 0.271,
+   "zero_sf00": 0.248,
+   "zero_sf7F": 0.486
+  },
+  "QMMA_SF_E4M3": {
+   "qnan": 0.242,
+   "sf_00": 0.826,
+   "sf_FF": 0.862,
+   "subnorm": 0.88,
+   "zero": 0.337,
+   "zero_sf00": 0.225
+  },
+  "QMMA_SF_SP_E4M3": {
+   "sp_unif_nan_vs_rand": 0.507,
+   "zero": 0.337
+  },
+  "_anchor": "RedTeam-P certified & corrected RD9 special-value dynamic energy multipliers on SM120 (145 independent >=7.2s NVML windows, true delta_XOR=0.50); 0.00c latency penalty across all vector & TC datapaths",
+  "mufu_ex2_early_out_abs_x": 128.0
+ },
+ "subinsn_physics_v3": {
+  "bank_conflict_cy_pj": 43.0,
+  "extra_3rd_read_pj": 28.0,
+  "imad_wide_mult": 2.068,
+  "mov_imm_save_pj": 58.0,
+  "pred_0_of_32_frac": 0.01,
+  "pred_1_of_32_pedestal_frac": {
+   "alu": 0.35,
+   "dram": 0.257,
+   "mufu": 0.25
+  },
+  "reuse_hit_save_pj": 24.0,
+  "rf_write_pj": 29.0,
+  "setd_tc_intra_exp_frac": 0.112,
+  "width_mult": {
+   "128": 1.0,
+   "256": 1.93,
+   "32": 0.28,
+   "64": 0.52
+  }
+ },
+ "tc_ba_spatial_ratio_rd9": {
+  "HMMA_BF16": 2.55,
+  "OMMA_SF_NVFP4": 2.95,
+  "QMMA_SF_E4M3": 4.43,
+  "_anchor": "Universal Blackwell A-stationary / B-streaming spatial energy ratios on SM120 warp-level MMAs (RD9 Front P)"
+ },
  "urf_128b_quad_read_port": {
   "cy_by_distinct_quads": {
    "1": 1.0,

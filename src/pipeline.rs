@@ -353,7 +353,7 @@ fn extract_shared_and_kparams(cubin_bytes: &[u8], kernel_name: &str) -> (u32, Ve
                             }
                             let attr = data[pos + 1];
                             match fmt {
-                                0x01 | 0x02 | 0x03 => {
+                                0x01..=0x03 => {
                                     pos += 4;
                                 }
                                 0x04 => {

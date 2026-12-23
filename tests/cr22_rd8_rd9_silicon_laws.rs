@@ -258,12 +258,14 @@ fn c1_f2_tc_fp8_base_sched2_lower_keeps_uisetp_to_utcqmma_ge_10_and_zero_y1_s12(
     };
 
     for flag_rule_opt in [Some("1"), Some("none")] {
-        let mut cfg = SchedConfig::default();
-        cfg.sched2 = Some(true);
-        cfg.sched2_lat = Some("sm103a".to_string());
-        cfg.sched2_memstall = Some("table".to_string());
-        cfg.sched2_lower = Some(true);
-        cfg.flag_rule = flag_rule_opt.map(|s| s.to_string());
+        let cfg = SchedConfig {
+            sched2: Some(true),
+            sched2_lat: Some("sm103a".to_string()),
+            sched2_memstall: Some("table".to_string()),
+            sched2_lower: Some(true),
+            flag_rule: flag_rule_opt.map(|s| s.to_string()),
+            ..SchedConfig::default()
+        };
 
         let asm_res = sched_config::with_config(&cfg, || {
             pipeline::assemble_directive_to_bytes(&table, sass, &opts)
@@ -1134,4 +1136,103 @@ fn c3_rd8_dep_latency_umov_desc_ur_r2ur_ldg_uiadd3_ldcu_and_uisetp_brau_split() 
             );
         }
     });
+}
+
+// ============================================================================
+// C4 (A132): V3 Cost Tables (MIO / Scoreboard / Energy V3 / RD9 Special-Value & B/A)
+// ============================================================================
+
+#[test]
+fn c4_cost_tables_v3_mio_scoreboard_and_rd9_special_value_ba_ratios() {
+    let raw120: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tables/cost_sm120.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let raw103: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tables/cost_sm103a.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let raw_tbl103: serde_json::Value = serde_json::from_slice(
+        &cubit::table::read_table_bytes(Path::new("tables/sm103a.json")).unwrap(),
+    )
+    .unwrap();
+
+    // Exact byte-for-key parity between tables/cost_sm103a.json and sm103a.json["cost_model"]!
+    assert_eq!(
+        raw103, raw_tbl103["cost_model"],
+        "tables/cost_sm103a.json must equal sm103a.json[cost_model] byte-for-key"
+    );
+
+    // 1. MIO credit queue: Q_hw = 5 (SM120) vs 10 (SM103a, exact 2.00x)
+    assert_eq!(raw120["mio_credit_queue"]["vector_mio_q_hw"].as_u64(), Some(5));
+    assert_eq!(raw103["mio_credit_queue"]["vector_mio_q_hw"].as_u64(), Some(10));
+    assert_eq!(raw120["mio_credit_queue"]["y0_s01_per_warp_floor_cy"].as_f64(), Some(2.0));
+    assert_eq!(raw103["mio_credit_queue"]["y0_s01_per_warp_floor_cy"].as_f64(), Some(2.0));
+
+    // 2. Scoreboard HW: 6 x 54 (0x36), depbar_le_min_stall_both_y = 4
+    for (label, raw) in [("sm120", &raw120), ("sm103a", &raw103)] {
+        assert_eq!(raw["scoreboard_hw"]["num_barriers"].as_u64(), Some(6), "{label}");
+        assert_eq!(raw["scoreboard_hw"]["counter_depth"].as_u64(), Some(54), "{label}");
+        assert_eq!(raw["scoreboard_hw"]["depbar_le_min_stall_both_y"].as_u64(), Some(4), "{label}");
+        assert_eq!(raw["scoreboard_hw"]["wx_y_s01_to_bx_illegal"].as_bool(), Some(true), "{label}");
+        assert_eq!(raw["scoreboard_hw"]["ldgdepbar_dynamic_wx"].as_bool(), Some(true), "{label}");
+        assert_eq!(raw["scoreboard_hw"]["lds_addr_post_fifo_war"].as_bool(), Some(true), "{label}");
+    }
+
+    // 3. RedTeam-S V3 (delta_XOR=0.50) energy tables (no VRM-step / 74-MiB spill bugs!)
+    assert_eq!(raw120["energy_pj_warp_v3"]["FFMA"].as_f64(), Some(348.0));
+    assert_eq!(raw103["energy_pj_warp_v3"]["FFMA"].as_f64(), Some(319.0));
+    assert_eq!(raw120["energy_pj_warp_v3"]["STG_L2"].as_f64(), Some(30012.0));
+    assert_eq!(raw103["energy_pj_warp_v3"]["STG_L2"].as_f64(), Some(29827.0));
+    assert_eq!(raw120["energy_pj_warp_v3"]["LDS"].as_f64(), Some(2086.0));
+    assert_eq!(raw103["energy_pj_warp_v3"]["LDS"].as_f64(), Some(2138.0));
+    assert_eq!(raw120["subinsn_physics_v3"]["reuse_hit_save_pj"].as_f64(), Some(24.0));
+    assert_eq!(raw103["subinsn_physics_v3"]["reuse_hit_save_pj"].as_f64(), Some(23.0));
+
+    // 4. RD9 special-value multipliers & universal Blackwell A-stationary / B-streaming spatial ratios
+    assert_eq!(raw120["special_value_mult_rd9"]["mufu_ex2_early_out_abs_x"].as_f64(), Some(128.0));
+    assert_eq!(raw103["special_value_mult_rd9"]["mufu_ex2_early_out_abs_x"].as_f64(), Some(128.0));
+    assert_eq!(raw120["tc_ba_spatial_ratio_rd9"]["QMMA_SF_E4M3"].as_f64(), Some(4.43));
+    assert_eq!(raw103["tc_ba_spatial_ratio_rd9"]["UTCQMMA_SMEM_KMAJ"].as_f64(), Some(29.1));
+    assert_eq!(raw103["tc_ba_spatial_ratio_rd9"]["UTCQMMA_ACOLLECTOR"].as_f64(), Some(208.5));
+
+    // 5. Existing RD7 fields preserved 100% and CostModel/Tier2CostHints load cleanly.
+    assert!(raw120.get("urf_128b_quad_read_port").is_some());
+    assert!(raw103.get("urf_128b_quad_read_port").is_some());
+    assert!(raw120.get("scalar_rf_banking").is_some());
+    assert!(raw103.get("scalar_rf_banking").is_some());
+    let cm120 = cubit::sched::CostModel::load(Path::new("tables/cost_sm120.json")).unwrap();
+    let cm103 = cubit::sched::CostModel::load(Path::new("tables/cost_sm103a.json")).unwrap();
+    assert_eq!(cm120.arch, "sm_120");
+    assert_eq!(cm103.arch, "sm_103a");
+    assert_eq!(cm120.mio_credit_queue.as_ref().unwrap().vector_mio_q_hw, 5);
+    assert_eq!(cm103.mio_credit_queue.as_ref().unwrap().vector_mio_q_hw, 10);
+    assert_eq!(cm120.scoreboard_hw.as_ref().unwrap().counter_depth, 54);
+    assert_eq!(cm103.scoreboard_hw.as_ref().unwrap().counter_depth, 54);
+    assert_eq!(cm120.scoreboard_hw.as_ref().unwrap().depbar_le_min_stall_both_y, 4);
+    assert_eq!(cm103.scoreboard_hw.as_ref().unwrap().depbar_le_min_stall_both_y, 4);
+    let h120 = cubit::sched::Tier2CostHints::sm120();
+    let h103 = cubit::sched::Tier2CostHints::sm103a();
+    assert!(!h120.energy_pj_iso_dyn.is_empty());
+    assert!(!h103.energy_pj_iso_dyn.is_empty());
+    assert_eq!(h120.mio_credit_queue.as_ref().unwrap().vector_mio_q_hw, 5);
+    assert_eq!(h103.mio_credit_queue.as_ref().unwrap().vector_mio_q_hw, 10);
+    assert_eq!(h120.energy_pj_warp_v3.get("FFMA").copied(), Some(348.0));
+    assert_eq!(h103.energy_pj_warp_v3.get("FFMA").copied(), Some(319.0));
+    assert_eq!(h120.energy_pj_warp_v3.get("STG_L2").copied(), Some(30012.0));
+    assert_eq!(h103.energy_pj_warp_v3.get("STG_L2").copied(), Some(29827.0));
+    assert_eq!(h120.energy_pj_warp_v3.get("LDS").copied(), Some(2086.0));
+    assert_eq!(h103.energy_pj_warp_v3.get("LDS").copied(), Some(2138.0));
+    assert!(h120.special_value_mult_rd9.is_some());
+    assert!(h103.special_value_mult_rd9.is_some());
+    assert!(h120.tc_ba_spatial_ratio_rd9.is_some());
+    assert!(h103.tc_ba_spatial_ratio_rd9.is_some());
 }

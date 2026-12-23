@@ -31,6 +31,12 @@ fn cost(lat: f64) -> CostModel {
         dep_latency_default_cy: None,
         anti_pairing: Vec::new(),
         urf_128b_quad_read_port: None,
+        mio_credit_queue: None,
+        scoreboard_hw: None,
+        energy_pj_warp_v3: None,
+        subinsn_physics_v3: None,
+        special_value_mult_rd9: None,
+        tc_ba_spatial_ratio_rd9: None,
     }
 }
 

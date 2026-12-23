@@ -152,7 +152,7 @@ fn fix1_disassemble_frozen_parses_kparams_past_hval_bval_nval_and_unaligned_sval
         }
     }
     let sh = target_sh.expect("found .nv.info.nvjet_param_probe section");
-    while cubin_bytes.len() % 4 != 0 {
+    while !cubin_bytes.len().is_multiple_of(4) {
         cubin_bytes.push(0);
     }
     let new_off = cubin_bytes.len() as u64;
@@ -291,6 +291,12 @@ fn fix2c_sched_apply_window_scoped_allows_unknown_outside_and_refuses_inside() {
         dep_latency_default_cy: None,
         anti_pairing: Vec::new(),
         urf_128b_quad_read_port: None,
+        mio_credit_queue: None,
+        scoreboard_hw: None,
+        energy_pj_warp_v3: None,
+        subinsn_physics_v3: None,
+        special_value_mult_rd9: None,
+        tc_ba_spatial_ratio_rd9: None,
     };
 
     // idx 0 is an unknown-role op strictly OUTSIDE window [1, 4).
