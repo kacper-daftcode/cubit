@@ -1576,8 +1576,9 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     // 726 prior cells + A102/A103 (+146 -> 872) + A106 K4-L (-1 mis-roled UTCBAR u1 + 11 measured -> 882)
     // + A112 K4-L Phase 2 (+15 new + 1 upgraded silicon -> 897) + 8 FHADD (-> 905)
     // + 7 RD7 MOV->FP32 (-> 912) + 4 live B300 EP2 MegaMoE silicon cells (-> 916)
-    // + 5 B300 silicon floors (F2FP/F2FP.PACK->STTM r1=4, LOP3->STS a0/r1=3, UISETP->SYNCS g=11 -> 921).
-    assert_eq!(cells.len(), 921, "expected 921 cells in {TABLE_PATH}, got {}", cells.len());
+    // + 5 B300 silicon floors (F2FP/F2FP.PACK->STTM r1=4, LOP3->STS a0/r1=3, UISETP->SYNCS g=11 -> 921)
+    // + 29 RD9 5-tier tcgen05 UR/UP cells (A129 -> 950).
+    assert_eq!(cells.len(), 950, "expected 950 cells in {TABLE_PATH}, got {}", cells.len());
     let keys: Vec<(&str, &str, &str)> = cells
         .iter()
         .map(|c| {
@@ -1592,7 +1593,7 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
     sorted_keys.sort();
     assert_eq!(keys, sorted_keys, "{TABLE_PATH} cells must stay strictly sorted by (producer, consumer, role)");
     sorted_keys.dedup();
-    assert_eq!(sorted_keys.len(), 921, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
+    assert_eq!(sorted_keys.len(), 950, "{TABLE_PATH} must have 0 duplicate (producer, consumer, role) cells");
 
     // K4-L..K4-L4 source-cell provenance stays honestly unchanged at 75 source cells / 252 rows.
     let exp = &doc["provenance"]["k4l4_export"];
@@ -1607,8 +1608,8 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
             .find(|x| x["producer"] == p && x["consumer"] == c && x["role"] == r)
     };
 
-    // Exact 25 silicon-measured cells carrying explicit "silicon" provenance.
-    const MEASURED_25: [(&str, &str, &str, u64); 25] = [
+    // Exact 27 silicon-measured cells carrying explicit "silicon" provenance (25 prior + ULEA/ULOP3 -> UTCQMMA u0 upgraded in A129).
+    const MEASURED_27: [(&str, &str, &str, u64); 27] = [
         ("R2UR", "LDTM", "u1", 13),
         ("R2UR", "UBLKCP", "u0", 7),
         ("R2UR", "UBLKCP", "u1", 13),
@@ -1634,8 +1635,10 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
         ("UIADD3", "UTCHMMA", "u0", 9),
         ("UIADD3", "UTCQMMA", "u0", 9),
         ("UIADD3", "UTMALDG", "u1", 9),
+        ("ULEA", "UTCQMMA", "u0", 9),
+        ("ULOP3", "UTCQMMA", "u0", 9),
     ];
-    for (p, c, r, want) in MEASURED_25 {
+    for (p, c, r, want) in MEASURED_27 {
         let cell = find(p, c, r).unwrap_or_else(|| panic!("missing measured cell {p} -> {c} {r}"));
         assert_eq!(cell["L"].as_u64(), Some(want), "{p} -> {c} {r} must be L={want}");
         assert!(
@@ -1644,9 +1647,10 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
         );
     }
 
-    // Exact 23 remaining conservative sibling cells omitting "silicon" and stating conservative soundness floor
-    // (mis-roled R2UR -> UTCBAR u1=13 replaced by K4-L silicon-measured R2UR -> UTCBAR u2=8 in A106).
-    const CONSERVATIVE_23: [(&str, &str, &str, u64); 23] = [
+    // Exact 21 remaining conservative sibling cells omitting "silicon" and stating conservative soundness floor
+    // (mis-roled R2UR -> UTCBAR u1=13 replaced by K4-L silicon-measured R2UR -> UTCBAR u2=8 in A106;
+    // ULEA/ULOP3 -> UTCQMMA u0 upgraded to RD9 silicon-measured in A129).
+    const CONSERVATIVE_21: [(&str, &str, &str, u64); 21] = [
         ("R2UR", "UBLKCP", "u2", 13),
         ("R2UR", "UTCHMMA", "u3", 13),
         ("R2UR", "UTCIMMA", "u0", 13),
@@ -1666,12 +1670,10 @@ fn sm103a_table_carries_r2ur_and_ualu_to_tcgen05_and_tma_cells() {
         ("R2UR", "UTMASTG", "u2", 13),
         ("UIADD3.X", "UTCQMMA", "u0", 9),
         ("UIMAD", "UTCQMMA", "u0", 9),
-        ("ULEA", "UTCQMMA", "u0", 9),
-        ("ULOP3", "UTCQMMA", "u0", 9),
         ("USEL", "UTCQMMA", "u0", 9),
         ("USHF", "UTCQMMA", "u0", 9),
     ];
-    for (p, c, r, want) in CONSERVATIVE_23 {
+    for (p, c, r, want) in CONSERVATIVE_21 {
         let cell = find(p, c, r).unwrap_or_else(|| panic!("missing conservative cell {p} -> {c} {r}"));
         assert_eq!(cell["L"].as_u64(), Some(want), "{p} -> {c} {r} must be L={want}");
         assert!(
@@ -1734,7 +1736,7 @@ fn sm103a_table_carries_conservative_ldtm_u2_cells() {
     let doc: Value = serde_json::from_str(&text).expect("valid JSON");
     let cells = doc["cells"].as_array().expect("cells array");
 
-    assert_eq!(cells.len(), 921, "expected 921 cells in {TABLE_PATH}, got {}", cells.len());
+    assert_eq!(cells.len(), 950, "expected 950 cells in {TABLE_PATH}, got {}", cells.len());
     let exp = &doc["provenance"]["k4l4_export"];
     assert_eq!(exp["total_source_cells"].as_u64(), Some(75));
     assert_eq!(exp["total_exported_rows"].as_u64(), Some(252));

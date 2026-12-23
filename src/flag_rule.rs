@@ -773,20 +773,93 @@ fn vector_pred_carry_and_guard_uses(insn: &Instruction) -> (u8, u8) {
     (carry, guard)
 }
 
-/// B300 `sm_103a` carry/guard yield-hazard guardrail (extending K4-L `L5-2` below `S12`):
-/// clears `yield_flag` (and drops `.reuse` marks on newly flagless words) on any non-frozen
-/// plain fixed-latency ALU hold (`stall >= 3`, no barrier armed) that produces or holds a
-/// live vector predicate (`P0..P6`) consumed by a carry-in (`.X` / `SEL` / `FSEL`) or `@P`
-/// guard consumer within the fixed-latency hold window.
+/// Bitmask of real uniform predicates (`UP0..UP6`, bit `u`) written by a fixed-latency ALU word.
+fn uniform_pred_defs(insn: &Instruction) -> u8 {
+    let mut mask = 0u8;
+    match insn.opcode.as_str() {
+        "UISETP" | "UFSETP" | "UPLOP3" | "UIADD3" | "UIMNMX" => {
+            let mut ord = 0usize;
+            for o in &insn.operands {
+                if let Operand::UPred { num, .. } = o {
+                    if ord < 2 && *num < 7 {
+                        mask |= 1u8 << *num;
+                    }
+                    ord += 1;
+                }
+            }
+        }
+        "ULEA" | "UIADD" | "UIMAD" => {
+            if let Some(Operand::UPred { num, .. }) = insn.operands.get(1) {
+                if *num < 7 {
+                    mask |= 1u8 << *num;
+                }
+            }
+        }
+        "ULOP3" | "UR2UP" | "R2UP" => {
+            if let Some(Operand::UPred { num, .. }) = insn.operands.first() {
+                if *num < 7 {
+                    mask |= 1u8 << *num;
+                }
+            }
+        }
+        "VOTEU" => match insn.operands.first() {
+            Some(Operand::UPred { num, .. }) => {
+                if *num < 7 {
+                    mask |= 1u8 << *num;
+                }
+            }
+            Some(Operand::UReg { .. }) => {
+                if let Some(Operand::UPred { num, .. }) = insn.operands.get(1) {
+                    if *num < 7 {
+                        mask |= 1u8 << *num;
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    mask
+}
+
+/// Bitmask of real uniform predicates (`UP0..UP6`) consumed by `insn` as a `@UPx` guard or as a
+/// `tcgen05` (`UTC*MMA` / `UTCBAR`) accumulator/control predicate operand (`acc_op`).
+fn uniform_pred_tcgen05_and_guard_uses(insn: &Instruction) -> u8 {
+    let mut mask = 0u8;
+    if let Some(g) = &insn.guard {
+        if g.uniform && g.pred < 7 {
+            mask |= 1u8 << g.pred;
+        }
+    }
+    if matches!(
+        insn.opcode.as_str(),
+        "UTCHMMA" | "UTCQMMA" | "UTCOMMA" | "UTCIMMA" | "UTCMMA" | "UTCBAR"
+    ) {
+        for o in &insn.operands {
+            if let Operand::UPred { num, .. } = o {
+                if *num < 7 {
+                    mask |= 1u8 << *num;
+                }
+            }
+        }
+    }
+    mask
+}
+
+/// B300 `sm_103a` carry/guard yield-hazard guardrail (extending K4-L `L5-2` below `S12` + RD9
+/// `tcgen05` `UP0..UP6` holds & `[Y=1, S12..S15]` belt-and-suspenders): clears `yield_flag` (and
+/// drops `.reuse` marks on newly flagless words) on any non-frozen plain fixed-latency ALU hold
+/// (`stall >= 3`, no barrier armed) that produces or holds a live vector predicate (`P0..P6`)
+/// consumed by a carry-in (`.X` / `SEL` / `FSEL`) or `@P` guard consumer, OR a live uniform
+/// predicate (`UP0..UP6`) feeding a `UTC*MMA`/`UTCBAR` `acc_op` or `@UPx` guard within the
+/// fixed-latency hold window, plus any non-frozen `stall >= 12` word.
 ///
-/// On `sm_103a`, forcing `Y` on fixed-latency carry holds (`IADD3 Rd, P2 -> IADD3.X ... P2`
-/// at `S04:Y`/`S05:Y`, e.g. under `CUBIT_FLAG_RULE=none`) causes silent data corruption,
-/// whereas flagless holds (`-`) are bit-exact. Hand-scheduled (`hand_sched`) words, stalls,
-/// wait masks, and barriers are never modified.
+/// Hand-scheduled (`hand_sched`) words, stalls, wait masks, and barriers are never modified.
 pub fn guard_sm103a_carry_yield(insns: &mut [Instruction]) -> Sm103aCarryYieldReport {
     const WINDOW: usize = 24;
     const MAX_CARRY_DIST: u32 = 11;
     const MAX_GUARD_DIST: u32 = 13;
+    const MAX_UGUARD_DIST: u32 = 12;
 
     let n = insns.len();
     let mut clear_mask = vec![false; n];
@@ -796,19 +869,27 @@ pub fn guard_sm103a_carry_yield(insns: &mut [Instruction]) -> Sm103aCarryYieldRe
             continue;
         }
         let mut live = vector_pred_defs(&insns[d]);
-        if live == 0 {
+        let mut live_up = uniform_pred_defs(&insns[d]);
+        if live == 0 && live_up == 0 {
             continue;
         }
         let mut dist: u32 = insns[d].ctrl.stall as u32;
         let end = (d + 1 + WINDOW).min(n);
         for c in (d + 1)..end {
             let (carry_u, guard_u) = vector_pred_carry_and_guard_uses(&insns[c]);
+            let up_u = uniform_pred_tcgen05_and_guard_uses(&insns[c]);
             let hit_carry = (live & carry_u) != 0 && dist <= MAX_CARRY_DIST;
             let hit_guard = (live & guard_u) != 0 && dist <= MAX_GUARD_DIST;
-            if hit_carry || hit_guard {
+            let hit_up = (live_up & up_u) != 0 && dist <= MAX_UGUARD_DIST;
+            if hit_carry || hit_guard || hit_up {
                 for (k, ins) in insns.iter().enumerate().take(c).skip(d) {
+                    let hold_ok = if hit_up {
+                        matches!(kind(ins), Kind::Alu | Kind::Nop)
+                    } else {
+                        kind(ins) == Kind::Alu
+                    };
                     if !ins.hand_sched
-                        && kind(ins) == Kind::Alu
+                        && hold_ok
                         && !arms_barrier(ins)
                         && ins.ctrl.stall >= 3
                         && ins.ctrl.yield_flag
@@ -829,7 +910,8 @@ pub fn guard_sm103a_carry_yield(insns: &mut [Instruction]) -> Sm103aCarryYieldRe
             // An unguarded writer of a predicate kills our earlier definition of that predicate.
             if insns[c].guard.as_ref().is_none_or(|g| g.pred >= 7) {
                 live &= !vector_pred_defs(&insns[c]);
-                if live == 0 {
+                live_up &= !uniform_pred_defs(&insns[c]);
+                if live == 0 && live_up == 0 {
                     break;
                 }
             }
@@ -837,6 +919,13 @@ pub fn guard_sm103a_carry_yield(insns: &mut [Instruction]) -> Sm103aCarryYieldRe
             if dist > MAX_GUARD_DIST {
                 break;
             }
+        }
+    }
+
+    // Belt-and-suspenders RD9 enforcement: on sm_103a, any non-frozen stall >= 12 must have Y=0.
+    for (i, ins) in insns.iter().enumerate() {
+        if !ins.hand_sched && ins.ctrl.stall >= 12 && ins.ctrl.yield_flag {
+            clear_mask[i] = true;
         }
     }
 

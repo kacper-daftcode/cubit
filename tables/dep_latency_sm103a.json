@@ -6224,17 +6224,55 @@
     },
     {
       "producer": "UIADD3",
+      "consumer": "UTCHMMA",
+      "role": "u1",
+      "L": 9,
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; UIADD3 -> UTCHMMA gdesc_b u1: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCHMMA W=1 & W=32, 444 CTAs/pt): UIADD3 -> gdesc_b (u1) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
+    },
+    {
+      "producer": "UIADD3",
+      "consumer": "UTCIMMA",
+      "role": "u0",
+      "L": 9,
+      "basis": "conservative soundness floor (UIADD3 -> UTCIMMA u0 = 9, sibling of RD9 silicon-certified UTCQMMA/UTCHMMA/UTCOMMA u0 floor=8)"
+    },
+    {
+      "producer": "UIADD3",
+      "consumer": "UTCIMMA",
+      "role": "u1",
+      "L": 9,
+      "basis": "conservative soundness floor (UIADD3 -> UTCIMMA u1 = 9, sibling of RD9 silicon-certified UTCQMMA/UTCHMMA/UTCOMMA u1 floor=8)"
+    },
+    {
+      "producer": "UIADD3",
+      "consumer": "UTCMMA",
+      "role": "u0",
+      "L": 9,
+      "basis": "conservative soundness floor (UIADD3 -> UTCMMA u0 = 9, sibling of RD9 silicon-certified UTCQMMA/UTCHMMA/UTCOMMA u0 floor=8)"
+    },
+    {
+      "producer": "UIADD3",
+      "consumer": "UTCMMA",
+      "role": "u1",
+      "L": 9,
+      "basis": "conservative soundness floor (UIADD3 -> UTCMMA u1 = 9, sibling of RD9 silicon-certified UTCQMMA/UTCHMMA/UTCOMMA u1 floor=8)"
+    },
+    {
+      "producer": "UIADD3",
       "consumer": "UTCOMMA",
       "role": "u0",
       "L": 9,
-      "basis": "conservative soundness floor (UIADD3 -> UTCOMMA u0 = 9, sibling of silicon-certified UTCQMMA u0 floor=8)"
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; UIADD3 -> UTCOMMA gdesc_a u0: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): UIADD3 -> gdesc_a (u0) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
     },
     {
       "producer": "UIADD3",
       "consumer": "UTCOMMA",
       "role": "u1",
       "L": 9,
-      "basis": "conservative soundness floor (UIADD3 -> UTCOMMA u1 = 9, sibling of silicon-certified UTCQMMA u0 floor=8)"
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; UIADD3 -> UTCOMMA gdesc_b u1: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): UIADD3 -> gdesc_b (u1) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
     },
     {
       "producer": "UIADD3",
@@ -6271,6 +6309,14 @@
       "L": 9,
       "basis": "B300 sm_103a silicon floor 8 (+1 margin = ptxas 9; closes UTCQMMA defaults.mma_input=7 < 8 soundness bug; sm_103a silicon sweep)",
       "silicon": "UIADD3 -> UTCQMMA gdesc_a (u0): max_fail=7 (0/628), min_pass=8 (628/628), ptxas=9; L=9 matches ptxas (+1 cy margin)"
+    },
+    {
+      "producer": "UIADD3",
+      "consumer": "UTCQMMA",
+      "role": "u1",
+      "L": 9,
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; UIADD3 -> UTCQMMA gdesc_b u1: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): UIADD3 -> gdesc_b (u1) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
     },
     {
       "producer": "UIADD3",
@@ -6786,6 +6832,89 @@
       "silicon": "K4-L L6-2: UISETP -> @UP guard 10/8/6/4/0/0 @1w & @8w (dirty d0 S09: 648064/655360, d3 S03: 200512/655360)"
     },
     {
+      "producer": "UISETP",
+      "consumer": "UTCBAR",
+      "role": "g",
+      "L": 10,
+      "basis": "conservative soundness floor (UISETP -> @UPx UTCBAR guard g = 10, sibling of RD9 silicon-certified UTCQMMA/UTCHMMA/UTCOMMA g floor=10)"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCHMMA",
+      "role": "g",
+      "L": 10,
+      "basis": "sm_103a RD9 silicon floor 10 (UISETP -> @UPx UTCHMMA guard: 1..9c fail, 10..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCHMMA W=1 & W=32, 444 CTAs/pt): UISETP -> @UPx guard (role g) 1..9c FAIL, 10..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCHMMA",
+      "role": "p",
+      "L": 10,
+      "basis": "sm_103a RD9 silicon floor 9 (+1 margin -> L=10; UISETP -> UTCHMMA acc_op UPx: 1..8c fail, 9..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCHMMA W=1 & W=32, 444 CTAs/pt): UISETP -> acc_op UPx (role p) 1..8c FAIL, 9..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=10 with +1 margin"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCIMMA",
+      "role": "g",
+      "L": 10,
+      "basis": "conservative soundness floor (UISETP -> @UPx UTCIMMA guard g = 10, sibling of RD9 silicon-certified UTCQMMA/UTCHMMA/UTCOMMA g floor=10)"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCIMMA",
+      "role": "p",
+      "L": 10,
+      "basis": "conservative soundness floor (UISETP -> UTCIMMA acc_op p = 10, sibling of RD9 silicon-certified UTCQMMA/UTCHMMA/UTCOMMA p floor=9)"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCMMA",
+      "role": "g",
+      "L": 10,
+      "basis": "conservative soundness floor (UISETP -> @UPx UTCMMA guard g = 10, sibling of RD9 silicon-certified UTCQMMA/UTCHMMA/UTCOMMA g floor=10)"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCMMA",
+      "role": "p",
+      "L": 10,
+      "basis": "conservative soundness floor (UISETP -> UTCMMA acc_op p = 10, sibling of RD9 silicon-certified UTCQMMA/UTCHMMA/UTCOMMA p floor=9)"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCOMMA",
+      "role": "g",
+      "L": 10,
+      "basis": "sm_103a RD9 silicon floor 10 (UISETP -> @UPx UTCOMMA guard: 1..9c fail, 10..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): UISETP -> @UPx guard (role g) 1..9c FAIL, 10..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCOMMA",
+      "role": "p",
+      "L": 10,
+      "basis": "sm_103a RD9 silicon floor 9 (+1 margin -> L=10; UISETP -> UTCOMMA acc_op UPx: 1..8c fail, 9..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): UISETP -> acc_op UPx (role p) 1..8c FAIL, 9..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=10 with +1 margin"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCQMMA",
+      "role": "g",
+      "L": 10,
+      "basis": "sm_103a RD9 silicon floor 10 (UISETP -> @UPx UTCQMMA guard: 1..9c fail, 10..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): UISETP -> @UPx guard (role g) 1..9c FAIL (9c: 129-158/444), 10..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444"
+    },
+    {
+      "producer": "UISETP",
+      "consumer": "UTCQMMA",
+      "role": "p",
+      "L": 10,
+      "basis": "sm_103a RD9 silicon floor 9 (+1 margin -> L=10; UISETP -> UTCQMMA acc_op UPx: 1..8c fail, 9..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): UISETP -> acc_op UPx (role p) 1..8c FAIL (8c: 143-192/444), 9..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=10 with +1 margin"
+    },
+    {
       "producer": "ULEA",
       "consumer": "IADD3",
       "role": "u1",
@@ -7156,6 +7285,13 @@
     {
       "producer": "ULEA",
       "consumer": "UTCBAR",
+      "role": "u0",
+      "L": 9,
+      "basis": "conservative soundness floor (ULEA -> UTCBAR u0 = 9, sibling of silicon-certified UIADD3 -> UTCBAR u0 floor=8)"
+    },
+    {
+      "producer": "ULEA",
+      "consumer": "UTCBAR",
       "role": "u2",
       "L": 4,
       "basis": "sm_103a K4-L silicon floor 3 (+1 margin -> L=4)",
@@ -7163,17 +7299,35 @@
     },
     {
       "producer": "ULEA",
+      "consumer": "UTCHMMA",
+      "role": "u0",
+      "L": 9,
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULEA -> UTCHMMA gdesc_a u0: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCHMMA W=1 & W=32, 444 CTAs/pt): ULEA -> gdesc_a (u0) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
+    },
+    {
+      "producer": "ULEA",
+      "consumer": "UTCHMMA",
+      "role": "u1",
+      "L": 9,
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULEA -> UTCHMMA gdesc_b u1: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCHMMA W=1 & W=32, 444 CTAs/pt): ULEA -> gdesc_b (u1) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
+    },
+    {
+      "producer": "ULEA",
       "consumer": "UTCOMMA",
       "role": "u0",
       "L": 9,
-      "basis": "conservative soundness floor (ULEA -> UTCOMMA u0 = 9, sibling of silicon-certified UTCQMMA u0 floor=8)"
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULEA -> UTCOMMA gdesc_a u0: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): ULEA -> gdesc_a (u0) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
     },
     {
       "producer": "ULEA",
       "consumer": "UTCOMMA",
       "role": "u1",
       "L": 9,
-      "basis": "conservative soundness floor (ULEA -> UTCOMMA u1 = 9, sibling of silicon-certified UTCQMMA u0 floor=8)"
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULEA -> UTCOMMA gdesc_b u1: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): ULEA -> gdesc_b (u1) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
     },
     {
       "producer": "ULEA",
@@ -7208,7 +7362,16 @@
       "consumer": "UTCQMMA",
       "role": "u0",
       "L": 9,
-      "basis": "conservative soundness floor (uniform-ALU sibling of UIADD3 -> UTCQMMA u0; silicon floor=8, ptxas=9; closes defaults.mma_input=7 < 8 bug)"
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULEA -> UTCQMMA gdesc_a u0: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): ULEA -> gdesc_a (u0) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
+    },
+    {
+      "producer": "ULEA",
+      "consumer": "UTCQMMA",
+      "role": "u1",
+      "L": 9,
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULEA -> UTCQMMA gdesc_b u1: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): ULEA -> gdesc_b (u1) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
     },
     {
       "producer": "ULOP3",
@@ -7565,6 +7728,13 @@
     {
       "producer": "ULOP3",
       "consumer": "UTCBAR",
+      "role": "u0",
+      "L": 9,
+      "basis": "conservative soundness floor (ULOP3 -> UTCBAR u0 = 9, sibling of silicon-certified UIADD3 -> UTCBAR u0 floor=8)"
+    },
+    {
+      "producer": "ULOP3",
+      "consumer": "UTCBAR",
       "role": "u2",
       "L": 4,
       "basis": "sm_103a K4-L silicon floor 3 (+1 margin -> L=4)",
@@ -7572,17 +7742,35 @@
     },
     {
       "producer": "ULOP3",
+      "consumer": "UTCHMMA",
+      "role": "u0",
+      "L": 9,
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULOP3 -> UTCHMMA gdesc_a u0: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCHMMA W=1 & W=32, 444 CTAs/pt): ULOP3 -> gdesc_a (u0) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
+    },
+    {
+      "producer": "ULOP3",
+      "consumer": "UTCHMMA",
+      "role": "u1",
+      "L": 9,
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULOP3 -> UTCHMMA gdesc_b u1: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCHMMA W=1 & W=32, 444 CTAs/pt): ULOP3 -> gdesc_b (u1) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
+    },
+    {
+      "producer": "ULOP3",
       "consumer": "UTCOMMA",
       "role": "u0",
       "L": 9,
-      "basis": "conservative soundness floor (ULOP3 -> UTCOMMA u0 = 9, sibling of silicon-certified UTCQMMA u0 floor=8)"
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULOP3 -> UTCOMMA gdesc_a u0: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): ULOP3 -> gdesc_a (u0) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
     },
     {
       "producer": "ULOP3",
       "consumer": "UTCOMMA",
       "role": "u1",
       "L": 9,
-      "basis": "conservative soundness floor (ULOP3 -> UTCOMMA u1 = 9, sibling of silicon-certified UTCQMMA u0 floor=8)"
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULOP3 -> UTCOMMA gdesc_b u1: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): ULOP3 -> gdesc_b (u1) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
     },
     {
       "producer": "ULOP3",
@@ -7617,7 +7805,16 @@
       "consumer": "UTCQMMA",
       "role": "u0",
       "L": 9,
-      "basis": "conservative soundness floor (uniform-ALU sibling of UIADD3 -> UTCQMMA u0; silicon floor=8, ptxas=9; closes defaults.mma_input=7 < 8 bug)"
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULOP3 -> UTCQMMA gdesc_a u0: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): ULOP3 -> gdesc_a (u0) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
+    },
+    {
+      "producer": "ULOP3",
+      "consumer": "UTCQMMA",
+      "role": "u1",
+      "L": 9,
+      "basis": "sm_103a RD9 silicon floor 8 (+1 margin -> L=9; ULOP3 -> UTCQMMA gdesc_b u1: 1..7c fail, 8..15c pass Y=0 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): ULOP3 -> gdesc_b (u1) 1..7c FAIL, 8..15c PASS (Y=0), [Y=1,S12..S15] FAIL 444/444; L=9 with +1 margin"
     },
     {
       "producer": "UMOV",
@@ -8014,6 +8211,14 @@
     {
       "producer": "UMOV",
       "consumer": "UTCHMMA",
+      "role": "u1",
+      "L": 2,
+      "basis": "sm_103a RD9 silicon floor 2 (UMOV -> UTCHMMA gdesc_b u1: S01:Y fails 444/444, S02..S11 pass at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCHMMA W=1 & W=32, 444 CTAs/pt): UMOV -> gdesc_b (u1) S01:Y FAIL 444/444, S02..S11 PASS, [Y=1,S12..S13] FAIL 444/444"
+    },
+    {
+      "producer": "UMOV",
+      "consumer": "UTCHMMA",
       "role": "u4",
       "L": 2,
       "basis": "B300 sm_103a silicon floor 2 Y-safe (UMOV -> UTCHMMA u4)",
@@ -8024,14 +8229,16 @@
       "consumer": "UTCOMMA",
       "role": "u0",
       "L": 2,
-      "basis": "conservative soundness floor (UMOV -> UTCOMMA u0 = 2, Stage-0 Y-safe sibling of UMOV -> UTCHMMA)"
+      "basis": "sm_103a RD9 silicon floor 2 (UMOV -> UTCOMMA gdesc_a u0: S01:Y fails 444/444, S02..S11 pass at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): UMOV -> gdesc_a (u0) S01:Y FAIL 444/444, S02..S11 PASS, [Y=1,S12..S13] FAIL 444/444"
     },
     {
       "producer": "UMOV",
       "consumer": "UTCOMMA",
       "role": "u1",
       "L": 2,
-      "basis": "conservative soundness floor (UMOV -> UTCOMMA u1 = 2, Stage-0 Y-safe sibling of UMOV -> UTCHMMA)"
+      "basis": "sm_103a RD9 silicon floor 2 (UMOV -> UTCOMMA gdesc_b u1: S01:Y fails 444/444, S02..S11 pass at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCOMMA.4X W=1 & W=32, 444 CTAs/pt): UMOV -> gdesc_b (u1) S01:Y FAIL 444/444, S02..S11 PASS, [Y=1,S12..S13] FAIL 444/444"
     },
     {
       "producer": "UMOV",
@@ -8060,6 +8267,30 @@
       "role": "u5",
       "L": 2,
       "basis": "conservative soundness floor (UMOV -> UTCOMMA u5 = 2, Stage-0 Y-safe sibling of UMOV -> UTCHMMA)"
+    },
+    {
+      "producer": "UMOV",
+      "consumer": "UTCQMMA",
+      "role": "u0",
+      "L": 2,
+      "basis": "sm_103a RD9 silicon floor 2 (UMOV -> UTCQMMA gdesc_a u0: S01:Y fails 444/444, S02..S11 pass at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): UMOV -> gdesc_a (u0) S01:Y FAIL 444/444, S02..S11 PASS, [Y=1,S12..S13] FAIL 444/444"
+    },
+    {
+      "producer": "UMOV",
+      "consumer": "UTCQMMA",
+      "role": "u1",
+      "L": 2,
+      "basis": "sm_103a RD9 silicon floor 2 (UMOV -> UTCQMMA gdesc_b u1: S01:Y fails 444/444, S02..S11 pass at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): UMOV -> gdesc_b (u1) S01:Y FAIL 444/444, S02..S11 PASS, [Y=1,S12..S13] FAIL 444/444"
+    },
+    {
+      "producer": "UMOV",
+      "consumer": "UTCQMMA",
+      "role": "u2",
+      "L": 1,
+      "basis": "sm_103a RD9 silicon floor 1 (UMOV -> UTCQMMA tmem u2: S01..S15 pass Y=0 & Y=1 at W=1 & W=32)",
+      "silicon": "RD9 Front V Attack #1 (UTCQMMA W=1 & W=32, 444 CTAs/pt): UMOV -> tmem[UR] (u2) passes 444/444 at S01..S15 for both Y=0 and Y=1"
     },
     {
       "producer": "UMOV",

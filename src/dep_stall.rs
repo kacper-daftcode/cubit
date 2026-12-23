@@ -956,20 +956,32 @@ impl DepLatTable {
     /// of `<r>` | for `*` the largest cell of the pair | the default by the role's kind.
     pub(crate) fn class_number(&self, producer: &str, consumer: &str, role: &str) -> u8 {
         let key = |r: &str| (producer.to_string(), consumer.to_string(), r.to_string());
+        let is_tcgen05_cons = matches!(
+            consumer,
+            "UTCHMMA" | "UTCQMMA" | "UTCOMMA" | "UTCIMMA" | "UTCMMA" | "UTCBAR"
+        );
+        let is_upred_prod = matches!(
+            producer,
+            "UISETP" | "UFSETP" | "UPLOP3" | "VOTEU" | "ULOP3" | "UIADD3" | "ULEA" | "UR2UP" | "UIMNMX" | "R2UP"
+        );
         if let Some(l) = self.cells.get(&key(role)) {
             *l
         } else if let Some(l) = role.strip_suffix('h').and_then(|r| self.cells.get(&key(r))) {
             *l
         } else if let Some(l) = self.any_role.get(&(producer.to_string(), consumer.to_string())).filter(|_| role == "*") {
             *l
-        } else if self.is_mma_class(consumer) {
-            self.defaults.mma_input
-        } else if (role == "g" || role == "gc") && matches!(producer, "UISETP" | "UFSETP" | "UPLOP3" | "VOTEU" | "ULOP3") {
+        } else if (role == "g" || role == "gc") && is_upred_prod {
+            // Evaluate @UP guard BEFORE cons_mma so @UPx on any MMA never drops to mma_input=7.
             self.defaults.uguard.unwrap_or(self.defaults.guard)
         } else if role == "g" || role == "gc"
             || (role == "p" && (consumer == "LDGSTS" || (crate::sync_class::enabled() && matches!(consumer, "VOTE" | "VOTEU"))))
         {
             self.defaults.guard
+        } else if role == "p" && is_tcgen05_cons && is_upred_prod {
+            // RD9: UISETP/UP -> UTC*MMA acc_op fails 1..8c, passes >= 9c (L=10 with +1 margin).
+            self.defaults.uguard.unwrap_or(10)
+        } else if self.is_mma_class(consumer) {
+            self.defaults.mma_input
         } else if role == "p" {
             self.defaults.pred_operand
         } else if role.starts_with('u') {
@@ -1185,9 +1197,12 @@ impl DepLatTable {
     #[inline]
     fn default_latency(&self, prod: &Instruction, cons: &Instruction, cons_mma: bool, role: u8, key: u16) -> u8 {
         let cc = dep_class_str(cons);
-        if cons_mma {
-            self.defaults.mma_input
-        } else if (role == ROLE_G || role == ROLE_GC) && key >= KEY_UPRED {
+        let is_tcgen05_cons = matches!(
+            cc,
+            "UTCHMMA" | "UTCQMMA" | "UTCOMMA" | "UTCIMMA" | "UTCMMA" | "UTCBAR"
+        );
+        if (role == ROLE_G || role == ROLE_GC) && key >= KEY_UPRED {
+            // Evaluate @UP guard BEFORE cons_mma so @UPx on any MMA never drops to mma_input=7.
             self.defaults.uguard.unwrap_or(self.defaults.guard)
         } else if role == ROLE_G
             || role == ROLE_GC
@@ -1196,6 +1211,11 @@ impl DepLatTable {
                     || (crate::sync_class::enabled() && matches!(cc, "VOTE" | "VOTEU"))))
         {
             self.defaults.guard
+        } else if role == ROLE_P && is_tcgen05_cons && key >= KEY_UPRED {
+            // RD9: UISETP -> UTC*MMA acc_op fails 1..8c, passes >= 9c (L=10 with +1 margin).
+            self.defaults.uguard.unwrap_or(10)
+        } else if cons_mma {
+            self.defaults.mma_input
         } else if role == ROLE_P {
             self.defaults.pred_operand
         } else if key >= KEY_UNI {
@@ -1480,14 +1500,20 @@ impl DepLatTable {
                 *l
             } else {
                 role_defaulted = true;
-                if cons_mma {
-                    self.defaults.mma_input
-                } else if (role == "g" || role == "gc") && key >= KEY_UPRED {
+                let is_tcgen05_cons = matches!(
+                    cc.as_str(),
+                    "UTCHMMA" | "UTCQMMA" | "UTCOMMA" | "UTCIMMA" | "UTCMMA" | "UTCBAR"
+                );
+                if (role == "g" || role == "gc") && key >= KEY_UPRED {
                     self.defaults.uguard.unwrap_or(self.defaults.guard)
                 } else if role == "g" || role == "gc"
                     || (role == "p" && (cc == "LDGSTS" || (crate::sync_class::enabled() && matches!(cc.as_str(), "VOTE" | "VOTEU"))))
                 {
                     self.defaults.guard
+                } else if role == "p" && is_tcgen05_cons && key >= KEY_UPRED {
+                    self.defaults.uguard.unwrap_or(10)
+                } else if cons_mma {
+                    self.defaults.mma_input
                 } else if role == "p" {
                     self.defaults.pred_operand
                 } else if key >= KEY_UNI {
@@ -2330,9 +2356,69 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
         .map(|ins| {
             let (raw_dests, raw_srcs, rx_opt) = sp::dest_and_src_regs_with_rx(ins);
             let mut uses: Vec<u16> = raw_srcs.iter().map(|&(u, k)| key_of(u, k)).collect();
+            let mut defs: Vec<u16> = raw_dests.iter().map(|&(u, k)| key_of(u, k)).collect();
+            // RD9 (`A129`): without `CUBIT_SYNC_CLASSES=1`, `scheduling_pass::{src,dest}_regs_plain`
+            // skips operand 0 (`gdesc[UR]` / `[UR]`) on `tcgen05` ops and skips `UP0..UP6` defs on
+            // `UISETP`/`UPLOP3`/`UIADD3`/`ULEA`/`ULOP3`/`VOTEU`. Surface both in `dep_stall` for
+            // `sm_103a` / `tcgen05` so `CUBIT_SCHED2_LAT=sm103a CUBIT_SCHED2_LOWER=1` can never
+            // drop `UISETP -> UTC*MMA` or `UMOV/UIADD3 -> gdesc_a` edges when `sync_classes=0`,
+            // while keeping SM120 default-path and SM120 gate baselines 100% byte-identical.
+            if !sync_on {
+                let op = ins.opcode.as_str();
+                if matches!(
+                    op,
+                    "UTCHMMA" | "UTCQMMA" | "UTCOMMA" | "UTCIMMA" | "UTCMMA" | "UTCBAR" | "UTCCP"
+                ) {
+                    if let Some(op0) = ins.operands.first() {
+                        match op0 {
+                            Operand::Label(s) => {
+                                if let Some((u, is_pair)) = crate::sync_class::desc_label_ur(s) {
+                                    uses.push(KEY_UNI + u as u16);
+                                    if is_pair && u < 254 {
+                                        uses.push(KEY_UNI + u as u16 + 1);
+                                    }
+                                }
+                            }
+                            Operand::Addr { ur_reg: Some(u), .. } if *u < 255 => {
+                                uses.push(KEY_UNI + *u as u16);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if op.starts_with("UTC") {
+                        if let Some(Operand::Label(s)) = ins.operands.get(5) {
+                            if let Some((u, _)) = crate::sync_class::desc_label_ur(s) {
+                                if u < 254 {
+                                    uses.push(KEY_UNI + u as u16 + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                if t.arch == "sm_103a"
+                    && matches!(
+                        op,
+                        "UISETP" | "UPLOP3" | "UIADD3" | "ULEA" | "ULOP3" | "VOTEU" | "UR2UP" | "R2UP"
+                    )
+                {
+                    if let Some(Operand::UPred { num, .. }) = ins.operands.first() {
+                        if *num < 7 {
+                            defs.push(KEY_UPRED + *num as u16);
+                        }
+                    }
+                    let vote_2op = op == "VOTEU"
+                        && matches!(ins.operands.first(), Some(Operand::UPred { .. }));
+                    if !vote_2op {
+                        if let Some(Operand::UPred { num, .. }) = ins.operands.get(1) {
+                            if *num < 7 {
+                                defs.push(KEY_UPRED + *num as u16);
+                            }
+                        }
+                    }
+                }
+            }
             uses.sort_unstable();
             uses.dedup();
-            let mut defs: Vec<u16> = raw_dests.iter().map(|&(u, k)| key_of(u, k)).collect();
             defs.sort_unstable();
             defs.dedup();
             // PT / UPT / RZ / URZ never carry a dependency (`@!UPT UIADD3 URZ, ...` writes nothing).
