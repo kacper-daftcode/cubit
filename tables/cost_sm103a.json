@@ -47,42 +47,76 @@
   }
  ],
  "arch": "sm_103a",
+ "barriers": {
+  "bar_red_popc_staircase_warps": 4,
+  "bar_red_popc_tier_jumps_cy": [
+   9.31,
+   14.81,
+   10.98,
+   12.3,
+   11.26
+  ],
+  "bar_sync_defer_blocking_min_stall": 8,
+  "bar_sync_imm_base_cy": 12.66,
+  "bar_sync_per_warp_cy": 2.0,
+  "bar_sync_reg_tax_cy": 12.0,
+  "bar_vs_mbar_pj_tot_ratio": 3.99,
+  "bra_min_stall_no_wrong_path": 4,
+  "controller_arrivals_per_cy_sm": 0.5
+ },
  "ceilings_smsp_ipc": {
+  "b300_upper_192k_penalty_cy": 0.0,
   "credux_max_ops_per_cy_sm": 1.55,
   "ffma2_hfma2_overlap": 0.0,
   "ffma2_imad_overlap": 0.0,
   "ffma2_mufu_ex2_overlap": 1.85,
-  "ffma2_rrr_no_reuse_cy": 3.0,
+  "ffma2_rrr_no_reuse_cy": 3.002,
   "ffma2_rrr_reuse_y1_cy": 2.125,
-  "ffma2_rur_cy": 2.0,
+  "ffma2_rur_cy": 2.001,
   "fma_class_int": 0.4988,
   "fp32": 0.588,
   "hfma2": 0.4988,
   "imad_lop3_overlap": 0.94,
   "imad_shf_overlap": 0.923,
+  "l0_icache_bytes": 6144,
+  "l0_spill_base_bytes": 5888,
+  "l2_return_b_per_cy_sm": 128.0,
+  "ldsm_x4_lat_advantage_cy": 3.0,
   "ldtm_16x256b_x8_b_per_cy_sm": 187.7,
   "ldtm_32x32b_x32_b_per_cy_sm": 435.6,
+  "mio_store_fifo_q_hw": 14,
   "note_scaling": "ceiling NONLINEAR in warps/SMSP: 0.1550/0.3054/0.2460/0.2498 for 1/2/4/8 w-SMSP (measured, 2026-08-20)",
   "pair_sum_imad_ffma": 0.5949,
   "qfma4_hfma2_overlap": 0.0,
   "redux_sum_ops_per_cy_sm": 0.5,
+  "sb_max_writes": 54,
   "sts128_cy_per_op_sm": 4.571,
   "sts128_throttle_ratio": 0.875,
   "sts64_cy_per_op_sm": 2.0,
+  "sts64_stsm2_fifo_q_hw_min": 24,
+  "stsm_t_transpose_penalty_cy": 0.0,
+  "tma_1d_queue_slots": 128,
   "tmu_l1_read_b_per_cy_sm": 64.0,
   "udp_alu_1quad": 0.5,
   "udp_umov": 1.0,
   "urf_2quad": 0.5,
   "urf_3quad": 0.3333,
   "utccp_mma_contention_pct": 37.2,
-  "utcshift_down_cy_per_op": 12.05,
+  "utcshift_down_cy_per_op": 11.96,
   "utcshift_mma_switch_bubble_cy": 31.0,
   "wide_2credit": 0.2496
  },
  "credits": {
+  "ATOMS": 1.0,
+  "ATOMS.ADD": 1.0,
+  "ATOMS.CAS": 2.0,
+  "ATOMS.CAST.SPIN": 12.0,
+  "ATOMS.EXCH": 1.0,
+  "ATOMS.POPC.INC.32": 1.0,
   "BREV": 1,
-  "CREDUX": 1,
+  "CREDUX": 2.0,
   "CS2R": 1,
+  "DMMA": 584,
   "FADD": 1,
   "FADD2": 1,
   "FFMA": 1,
@@ -101,7 +135,7 @@
   "IMAD": 1,
   "IMAD.WIDE": 2,
   "IMAD.X": 1,
-  "IMMA.16832.S8": 57,
+  "IMMA.16832.S8": 65,
   "IMNMX": 1,
   "ISETP": 1,
   "LDTM": 1,
@@ -113,7 +147,12 @@
   "LEA": 1,
   "LOP3": 1,
   "MOV": 1,
-  "MUFU": 1,
+  "MUFU": 8.0,
+  "MUFU.EX2": 4.0,
+  "MUFU.EX2.BF16": 4.0,
+  "MUFU.EX2.BF16x2": 8.0,
+  "MUFU.EX2.F16": 4.0,
+  "MUFU.EX2.F16x2": 8.0,
   "PLOP3": 1,
   "POPC": 1,
   "PRMT": 1,
@@ -121,6 +160,10 @@
   "QFMA4": 1,
   "QMUL4": 1,
   "REDUX": 3,
+  "S2R": 8,
+  "S2R_LANE": 8,
+  "S2R_UNI": 8,
+  "S2UR": 8,
   "SEL": 1,
   "SHF": 1,
   "SHFL": 1,
@@ -141,6 +184,7 @@
   "TEX": 2.0,
   "TLD": 2.0,
   "TLD4": 4.0,
+  "UF2FP": 2,
   "UIADD3": 2,
   "UIMAD": 2,
   "UIMAD.WIDE": 2,
@@ -152,7 +196,7 @@
   "USEL": 2,
   "USHF": 2,
   "UTCCP": 2.0,
-  "UTCSHIFT": 12.05,
+  "UTCSHIFT": 11.96,
   "VOTE": 1
  },
  "credits_default": 1,
@@ -225,8 +269,10 @@
   "MUFU_EX2_op": 36.71,
   "MUFU_TANH_op": 66.17,
   "REDUX_SUM_S32_warp": 2078.36,
-  "STS128_byte": 12.84,
-  "STS64_byte": 12.15,
+  "STS128_byte": 12.582,
+  "STS64_byte": 11.993,
+  "STSM_x2_byte": 11.801,
+  "STSM_x4_byte": 12.505,
   "STTM_16x256b_byte": 5.6,
   "STTM_32x32b_byte": 2.05,
   "TC_BF16_flop": 0.608,
@@ -320,7 +366,7 @@
   "b300_sts128_7_8_throttle": "Hardwired sm_103a 7/8 (112.0 B/cy, 32/7 = 4.571 cy/op) throttle on STS.128 / STSM.16.{M88,MT88}.4 even with ELF [Y:S01] rbar=7. Split back-to-back 128b SMEM epilogue stores into 2x STS.64 or 2x STSM.*.2 for +13.93%..+15.67% full-chip speedup (0% SM120 delta).",
   "b300_tma_l2_hot_bdp": "Keep sm_103a L2-hot 1D TMA pipelines >= 192 KB/SM (12 x 16 KB) to hit 31.66 TB/s and beat all LDGSTS.cg.128 configs.",
   "b300_udp_alu_vs_umov": "sm_103a halves UDP ALU (UIADD3/ULOP3/UIMAD/ULEA/USHF/UISETP) to II=2 (0.50 op/cy/SMSP, 2.052 cy/op) while keeping UMOV at II=1 (1.00 op/cy/SMSP, 1.032 cy/op). 1:1 UDP + FFMA2 = 2.073 cy/pair (100% free shadow under 2-cyc FFMA2). Single 128b aligned QUAD URF read port (UR[4k:4k+3], UR >> 2; supersedes 64b-pair spec) caps 3-quad UDP ops at 3.00 cy/op (0.33 op/cy).",
-  "credux_vs_shfl": "Prefer CREDUX.MAX.{F32,S32} (0x2cc: 18c, 1.55 ops/cy/SM -- 1.574 F32 / 1.522 S32, 4.04x faster than SHFL.BFLY+FMNMX); note redux.sync.add.s32 stays on legacy REDUX.SUM.S32 (0x3c4: 44.10c, 0.499/SM).",
+  "credux_vs_shfl": "RD10 B300: CREDUX.MAX.{F32,S32} (0x2cc) is a dedicated non-MIO engine at exact 8c UR (UIADD3) / 10c R (MOV/IMAD/FADD) silicon RAW floor (ptxas 13.3 S13 over-stalls +3..5c), 1/2 rate (0.4906 wops/cy, credit=2.0), zero Q_hw=4 knee, 8.13x pJ_dyn / 6.66x pJ_tot vs SHFL_FMAX5.",
   "ffma2_mufu_ex2_ratio": "1x FFMA2 : 2x MUFU.EX2",
   "ffma2_mufu_ex2_target_hw_cy_per_ex2": 5.5,
   "ffma2_rf_port_wall": "FFMA2_R_R_R_R reads 6x32b GPR halves -> 3.07c (W1) / 3.02c (W4) with zero mod-4 pair banking; any 1 .reuse with hi[45]=1, UR source, or duplicate GPR restores 2.07c (W1) / 2.03c (W4). hi[45]=0 kills .reuse back to 3.07c; never blindly strip hi[45]=0 in LDS.128-heavy FFMA2 mainloops (-3.7%..-7.6% regression).",
@@ -333,8 +379,8 @@
   },
   "mufu_ex2_bf16x2_advisory": "Avoid MUFU.EX2.BF16x2/F16x2 in FA4 softmax on sm_103a: 1.00x raw elem/cy, +30% latency (18.69 vs 14.38 cy), 10,870x worse numerical divergence vs FP32, and -9.86% E2E FA4 regression (0/15 AB/BA wins on 148-SM B300 silicon; 0/36 adoption in shipping B300 kernels).",
   "rd7_energy_iso_vs_tdp": "Strict separation of iso-clock energy_pj_iso_dyn vs TDP energy_pj_total_tdp (RD7 #027): UDP_UIADD3_warp (24.40 pJ) << IADD3_warp (378.27 pJ, 15.5x); cross-die STG.E.CG.128 over NV-HBI adds +39.78 pJ/B dyn (+63.98 pJ/B tot, +99.01 W) while clean LDG peer-L2 shadow cache adds only +0.48 pJ/B; avoid shadow FFMA under tcgen05 (-9.03% / -162.4 TF at 0% dCyc).",
-  "utccp_contention": "Concurrent UTCCP traffic increases tcgen05 MMA stall by +37.2% (credit=2.0); avoid saturating UTCCP inside tight MMA loops.",
-  "utcshift_down_elect_sync": "UTCSHIFT.DOWN runs at 12.05c (340 B/cy/SM = 102 TB/s) under elect.sync (avoid if(tid==0) ELECT peel loop = 44.74c) with a ~31c MMA<->SHIFT mode-switch bubble."
+  "utccp_contention": "RD10 B300: UTCCP 128x256b=64.02c (19.22 TB/s), 32x128b.wx4=8.01c (76.87 TB/s, 4.00x); overlap w/ UTCHMMA = 0% at N=64/128 and 50.0% (-32.0c) at N=256; 91.9-100.2% overlap w/ LDTM/STTM; P0 UTCCP->LDTM RAW requires UTCBAR+SYNCS.",
+  "utcshift_down_elect_sync": "RD10 B300: UTCSHIFT.DOWN runs at 11.96c (340.87 B/cy/SM = 102.52 TB/s, 0.950 pJ_dyn/B) under elect.sync with a ~31c MMA<->SHIFT mode-switch bubble."
  },
  "pipes": {
   "FMA": [
@@ -382,7 +428,8 @@
    "STTM",
    "UTCCP",
    "UTMALDG",
-   "UTMASTG"
+   "UTMASTG",
+   "ATOMS"
   ],
   "QPIPE": [
    "QFMA4",
@@ -408,7 +455,7 @@
    "UR2UP",
    "LDCU",
    "S2UR",
-   "CS2UR"
+   "UF2FP"
   ],
   "XU": [
    "MUFU",
@@ -426,6 +473,7 @@
   "convention": "credit = 1 dispatch slot of the FMA-class unified pipe per SMSP (IMAD=1, role-sum convention sm120)",
   "derived": "2026-08-20 dispatch-rate measurement campaign on B300 sm_103a (occupancy sweep 128/256/512/1024 threads); later addenda widened the credit/ceiling tables without changing the derivation",
   "sm103a_microarch_update_2026_12_12": "Updated sm_103a SMSP pipe groups, var_latency_hide_cy targets, equal-16KB LDTM/STTM 16dp256bit credits (2.78 / 3.24), UTCCP contention (+37.2% MMA stall), QPIPE x HFMA2 anti-pairing, and FFMA2 RF-port wall.",
+  "sm103a_rd10_rd13_silicon_laws_2026_12_23": "RD10-RD13 B300 silicon laws (2026-12-22..23): removed erroneous CS2UR from pipes.UDP; added ATOMS to pipes.LSU and UF2FP to pipes.UDP; CREDUX exact 8c UR / 10c R (credit=2.0); MUFU.EX2 14c/4c scalar vs 18c/8c packed; S2R_UNI 25c / S2R_LANE 32c / S2UR 34-35c on disjoint 0.500/SM pipes; bit 17 (128 KiB) dual-half SMEM split; STS.128/STSM.x4 Q_hw=14 vs STSM.x2 -5.63% pJ_tot/B; LDS.64 BCAST32 254.51 B/cy & LDS.128 adjacent-pair 251.9 B/cy; TMA G2S 125.9 B/cy, W128, 7-swizzle, USETMAXREG 3-WG 504 cap, BAR.SYNC>=S08, BRA>=S04, 20-bit expect_tx.",
   "sm103a_rd5_rd6_silicon_laws_2026_12_13": "RD5-RD6 silicon laws (2026-12-13, Notes #017-#023): halved UDP ALU II=2 vs UMOV II=1, single 64b-pair URF read port max(II_ALU, r_64), FHADD 4c FP32 pipe (NO FTZ), STS.128/STSM.x4 7/8 (112 B/cy, 4.571 cy/op) throttle vs STS.64/STSM.x2, 64 B/cy half-bus TMU (TEX/TLD/TLD4), CREDUX 18c (1.55/SM) vs REDUX 44c (0.50/SM), UTCSHIFT.DOWN 12.05c + 31c MMA<->SHIFT bubble, 32 KB/TPC L1 I$ limit, and LDC 28c / LDCU 10c hide targets.",
   "sm103a_rd7_silicon_laws_2026_12_13": "RD7 silicon laws (2026-12-13, Notes #024-#027): supersedes #020/cr18 64b-pair URF model with single 128b aligned quad URF port (UR >> 2, 74 clean-room sweeps); 2-bank (R%2) scalar RF, 1-insn opposite-bank overlap, universal zero-write-snoop 6-entry (3x2) RFC at S>=6 with (p, R%2) read-eviction & hi[45]=0 W1 flush; MOV INT32 pipe (MOV->IADD3=4c, MOV->FFMA=5c); FFMA2 6-read 3.0c->2.0c wall & IMAD.WIDE.U32 same-parity 4->5c wall (0 src2 dedup); calibrated iso-clock energy_pj_iso_dyn + TDP energy_pj_total_tdp + ATOMG 76+72 NV-HBI law.",
   "source_raw_md5": "e64f61ba6b40494b5173b4dcccaef1ca"
@@ -475,6 +523,101 @@
   "num_barriers": 6,
   "wx_y_s01_to_bx_illegal": true,
   "y1_stall_ge12_illegal": true
+ },
+ "smem_atoms": {
+  "bitcell_wb_pj_per_bit": 0.028,
+  "cast_spin_hw_alu": false,
+  "cast_spin_sa32_f32_cy": 2828.0,
+  "cast_spin_sa32_u64_cy": 3276.0,
+  "cast_spin_sbda32_cy": 96.01,
+  "partial_warp_formula": "max(1, max_b U_b)",
+  "popc_inc_cy": 1.0007,
+  "popc_inc_pj_dyn_per_op": 7.87,
+  "red_shared_inc_ffffffff_no_cliff": true,
+  "rf_wb_pj_dyn": 9.5
+ },
+ "smem_broadcast_and_banks": {
+  "bank_gating_pj_dyn_per_byte": {
+   "lds128_a": 5.556,
+   "lds128_b_per_kp": 0.654,
+   "lds32_a": 6.872,
+   "lds32_b_per_k": 0.597,
+   "sram_array_read_pj_b": 1.27,
+   "sram_array_write_pj_b": 1.54,
+   "sts32_k32_ratio": 5.45
+  },
+  "cute_xor_swizzle": {
+   "alu_tax_pj_b": 0.456,
+   "breakeven_kp_dyn_dynamic": 2,
+   "breakeven_kp_dyn_static": 4,
+   "breakeven_kp_tot": 2
+  },
+  "lds128_bcast16_b_per_cy": 252.72,
+  "lds128_bcast32_b_per_cy": 252.77,
+  "lds128_bcast8_4_2_diffb_b_per_cy": 251.87,
+  "lds128_bcast_mechanism": "adjacent_lane_pair_merger (addr[2k]==addr[2k+1])",
+  "lds128_mod8_diffb_b_per_cy": 127.95,
+  "lds64_bcast32_b_per_cy": 254.51,
+  "ldsm_x4_bcast_b_per_cy": 127.93,
+  "sts32_partial_law": "max(1, max_b U_b)",
+  "sts32_same_addr_winner_lane": 0,
+  "xor_phase_bits": {
+   "LDS.128": [
+    3,
+    4
+   ],
+   "LDS.64": [
+    4
+   ],
+   "LDSM.x4": [
+    3,
+    4
+   ],
+   "STS.128": [
+    3,
+    4
+   ],
+   "STSM.x4": [
+    3,
+    4
+   ]
+  }
+ },
+ "smem_dual_partition": {
+  "cross_half_same_dir_b_per_cy": {
+   "R+R": 157.7,
+   "W+W_2x16k": 191.6,
+   "W+W_g148": 174.6
+  },
+  "opp_dir_b_per_cy": {
+   "R+W": 139.9,
+   "W+R_2x16k": 217.4,
+   "W+R_g148": 194.1
+  },
+  "same_half_same_dir_b_per_cy": {
+   "R+R": 102.6,
+   "W+W": 111.4
+  },
+  "split_bit": 17,
+  "split_bytes": 131072,
+  "warp_only_cap_b_per_cy": 128.0
+ },
+ "special_reg_pipes": {
+  "cs2r_64_symmetric_floor_cy": 6,
+  "cs2r_pipe": "INT32_ALU",
+  "cs2r_wops_per_cy_sm": 2.0,
+  "cs2ur_present": false,
+  "disjoint_parallel": true,
+  "mio_lsu_pipe_wops_per_cy_sm": 0.5,
+  "mio_members": [
+   "S2R_LANE",
+   "LDS"
+  ],
+  "uniform_members": [
+   "S2R_UNI",
+   "S2UR"
+  ],
+  "uniform_sysreg_pipe_wops_per_cy_sm": 0.5
  },
  "special_value_mult_rd9": {
   "FFMA": {
@@ -589,6 +732,82 @@
   "_anchor": "Universal Blackwell A-stationary / B-streaming spatial energy ratios (RD9 Front P); structured row-wise sparsity always benefits from C^T=B^T*A^T transpose (+5.9%..+14.6% TDP); unstructured elementwise sparsity hurts <=50% (-2.6%..-5.4%), crossover ~60%",
   "unstructured_transpose_crossover_sparsity": 0.6
  },
+ "tma_engines": {
+  "g2s_b_per_cy_sm": 125.9,
+  "gather4_l2_256b_bw_penalty_pct": -24.07,
+  "gather4_l2_64b_32b_pj_delta_pct": -22.36,
+  "gather4_queue_slots_range": [
+   120,
+   122
+  ],
+  "im2col_cy_per_pixel": 1.0,
+  "mbar_expect_tx_max_single_bytes": 1048575,
+  "oob100_zero_fill_c128_gbs": 23904.7,
+  "s2g_b_per_cy_sm": 31.9,
+  "smem_min_align_bytes": 128,
+  "syncs_arrive_trans64_tma_slots": 0,
+  "tma2d_queue_slots": 128,
+  "w128_bytes_formula": "(128 + 4*wHalo)*C_bytes",
+  "w128_supported": true
+ },
+ "tma_swizzle_7": [
+  {
+   "enum": 0,
+   "g2s": "legal",
+   "min_align_bytes": 128,
+   "name": "SWZ_NONE",
+   "s2g": "legal",
+   "w2": "0x00000010"
+  },
+  {
+   "enum": 1,
+   "g2s": "legal",
+   "min_align_bytes": 256,
+   "name": "SWZ_32B",
+   "s2g": "legal",
+   "w2": "0x00002010"
+  },
+  {
+   "enum": 2,
+   "g2s": "legal",
+   "min_align_bytes": 512,
+   "name": "SWZ_64B",
+   "s2g": "legal",
+   "w2": "0x00004010"
+  },
+  {
+   "enum": 3,
+   "g2s": "legal",
+   "min_align_bytes": 1024,
+   "name": "SWZ_128B",
+   "s2g": "legal",
+   "w2": "0x00006010"
+  },
+  {
+   "enum": 4,
+   "g2s": "legal",
+   "min_align_bytes": 512,
+   "name": "ATOM_32B",
+   "s2g": "legal",
+   "w2": "0x00086010"
+  },
+  {
+   "enum": 5,
+   "g2s": "legal",
+   "min_align_bytes": 512,
+   "name": "ATOM_32B_FLIP_8B",
+   "s2g": "trap_715",
+   "w2": "0x00106010"
+  },
+  {
+   "enum": 6,
+   "g2s": "trap_715",
+   "min_align_bytes": 256,
+   "name": "ATOM_64B",
+   "s2g": "legal",
+   "w2": "0x00186010"
+  }
+ ],
  "urf_128b_quad_read_port": {
   "cy_by_distinct_quads": {
    "1": 2.0,
@@ -600,16 +819,39 @@
   "index_formula": "UR >> 2",
   "quad_alignment": 4
  },
+ "usetmaxreg": {
+  "dec_net_cy": 53.0,
+  "external_frag": false,
+  "fail_resolve_cy": 12.5,
+  "granule_regs": 8,
+  "inc_net_base_cy": 22.0,
+  "inc_step_regs": 32,
+  "three_wg_ctapool_cap": 504,
+  "ungated_spin_leak_w": [
+   21.12,
+   29.63
+  ]
+ },
  "var_latency_hide_cy": {
-  "CREDUX": 18.0,
+  "CREDUX": 10.0,
   "LDC": 28.0,
   "LDCU": 10.0,
   "LDG": 300.0,
   "LDL": 24.0,
   "LDS": 48.0,
   "LDTM": 32.0,
-  "MUFU": 16.0,
+  "MUFU": 18.0,
+  "MUFU.EX2": 14.0,
+  "MUFU.EX2.BF16x2": 18.0,
+  "MUFU.EX2.F16x2": 18.0,
   "REDUX": 44.0,
+  "S2R": 32.0,
+  "S2R_LANE": 32.0,
+  "S2R_POOL_SZ": 28.0,
+  "S2R_UNI": 25.0,
+  "S2UR": 35.0,
+  "S2UR_UIADD3": 34.0,
+  "S2UR_VEC": 35.0,
   "TEX": 122.0,
   "TLD": 122.0,
   "TLD4": 176.0

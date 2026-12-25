@@ -219,6 +219,7 @@ pub fn classify(insn: &Instruction) -> Option<SyncClass> {
             let load = insn.opcode_full.contains(".S.G") || insn.opcode_full.contains(".S.S");
             SyncClass::new("bulk copy", if load { 12 } else { 1 }, !load).late().waits(&[TOKEN_FENCE])
         }
+        "UMEMSETS" => SyncClass::new("async smem zero", 1, true).late(),
         "UTMALDG" => SyncClass::new("tensor-map load", 12, false).late().waits(&[TOKEN_FENCE]),
         "UTMASTG" => SyncClass::new("tensor-map store", 1, true).late().waits(&[TOKEN_FENCE]),
         "UTMAPF" => SyncClass::new("tensor-map prefetch", 1, true).late().waits(&[TOKEN_CCTL]),
@@ -339,8 +340,8 @@ pub fn desc_label_ur(s: &str) -> Option<(u8, bool)> {
 }
 
 fn tma_rank(insn: &Instruction) -> u16 {
-    if insn.opcode_full.contains(".GATHER4") {
-        // 1 col + 4 row indices => extra = 1 + 5 = 6 => tracks UR+0..UR+6 (7 URs).
+    if insn.opcode_full.contains(".GATHER4") || insn.opcode_full.contains(".SCATTER4") {
+        // 1 col + 4 row indices => 5 coordinate URs.
         return 5;
     }
     for (m, r) in [(".5D", 5), (".4D", 4), (".3D", 3), (".2D", 2), (".1D", 1)] {

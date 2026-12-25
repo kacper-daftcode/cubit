@@ -239,6 +239,8 @@ fn is_uniform_alu_class(c: &str) -> bool {
             | "UIMNMX"
             | "UVIMNMX"
             | "UFADD"
+            | "UFHADD"
+            | "UFHFMA"
             | "UFMUL"
             | "UFFMA"
             | "UFSEL"
@@ -4475,7 +4477,7 @@ mod tests {
         assert_eq!(section[0]["without"], serde_json::json!([".32"]));
         assert_eq!(section[0]["L"], 7);
         assert_eq!(section[0]["except"], serde_json::json!([{"consumer": "STS", "role": "r1"}, {"consumer": "STG", "role": "r1"}]));
-        assert_eq!(j["cells"].as_array().unwrap().len(), 647);
+        assert_eq!(j["cells"].as_array().unwrap().len(), 674);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let pair = ins("CS2R R6, SRZ");
         assert_eq!(old.latency(&pair, &ins("IMAD R8, R6, R5, R4"), 6), (6, false));
@@ -4493,7 +4495,7 @@ mod tests {
         assert_eq!(section["producers"], serde_json::json!(["IMAD.WIDE"]));
         assert_eq!(section["floor"], 5);
         assert_eq!(section["cells"].as_array().unwrap().len(), 8);
-        assert_eq!(j["cells"].as_array().unwrap().len(), 647);
+        assert_eq!(j["cells"].as_array().unwrap().len(), 674);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let wide = ins("IMAD.WIDE.U32 R6, R4, R5, RZ");
         let lop3 = ins("LOP3.LUT R8, R7, R5, RZ, 0x3c, !PT");

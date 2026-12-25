@@ -310,7 +310,7 @@ fn parse_address(s: &str) -> Option<Operand> {
 
 /// Opcodes whose immediate operands are float values.
 const FLOAT_OPCODES: &[&str] = &[
-    "UFFMA", "UFADD", "UFMUL", "UFMNMX", "UFSEL",
+    "UFFMA", "UFADD", "UFHADD", "UFHFMA", "UFMUL", "UFMNMX", "UFSEL", "UF2FP", "F2FP",
     "FADD", "FMUL", "FFMA", "FHFMA", "FHADD", "FADD2", "FMUL2", "FFMA2", "FSEL", "FMNMX", "FSET", "FSETP",
     // UFSETP is the uniform-datapath FSETP: its immediate compare value is an
     // f32 (corpus bakes 1.0 as 0x3f800000 at bits[63:32]; nvdisasm prints "1").

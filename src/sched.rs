@@ -504,6 +504,8 @@ pub fn is_udp_alu_or_mov(op: &str) -> bool {
             | "UBREV"
             | "UFFMA"
             | "UFADD"
+            | "UFHADD"
+            | "UFHFMA"
             | "UFMUL"
             | "UF2FP"
             | "UFSEL"

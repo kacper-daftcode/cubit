@@ -2613,8 +2613,12 @@ pub(crate) fn dest_regs_plain(insn: &Instruction) -> Vec<(bool, u16)> {
                 // (M3.5 doctrine). Without the +1, a consumer of the hi
                 // half (URd+1) never sees this producer (BUG-108 sibling
                 // of the BUG-101 span hole, uniform domain).
+                // RD13 JJ-14: 64-bit `CS2UR` (without `.32`) writes `URd:URd+1` identically to
+                // BUG-491 on 64-bit `CS2R`, so consumers of `URd+1` (e.g. `MOV R2, UR5`) track
+                // the `CS2UR` producer and enforce the 6-cycle non-UDP-ALU floor.
                 if (insn.opcode_full.contains("WIDE")
-                    || (crate::sync_class::enabled() && insn.opcode_full.contains(".64")))
+                    || (crate::sync_class::enabled() && insn.opcode_full.contains(".64"))
+                    || (op == "CS2UR" && !insn.modifiers.iter().any(|m| m == ".32")))
                     && *num < 254
                 {
                     out.push((true, *num as u16 + 1));

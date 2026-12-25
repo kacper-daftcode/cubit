@@ -1426,6 +1426,23 @@ fn mod_priority_for(base: &str, m: &str) -> u8 {
     if matches!(base, "F2FP" | "UF2FP") && m == "RELU" {
         return 1;
     }
+    if matches!(base, "F2FP" | "UF2FP") && matches!(m, "PACK_AB" | "MERGE_C" | "PACK_AB_MERGE_C") {
+        return 6;
+    }
+    if matches!(base, "F2FP" | "UF2FP") && matches!(m, "RM" | "RP" | "RZ") {
+        return 8;
+    }
+    if base == "F2FP" && m == "RS" {
+        return 9;
+    }
+    if base == "BAR" {
+        match m {
+            "RED" => return 3,
+            "POPC" | "AND" | "OR" => return 4,
+            "DEFER_BLOCKING" => return 8,
+            _ => {}
+        }
+    }
     // 2026-11-08 (T-19, tools/probes/re_sm120_rows.py --family memory, nvdisasm 13.1): the bulk reduction prints the
     // two address spaces first (destination, then source -- `UBLKRED.G.S.ADD`, `UBLKRED.G.S.ADD.S32`), then the
     // operation, then the element type and the rounding mode (`UBLKRED.G.INVALID0.ADD.F16.RN` on the sweep).
@@ -1545,7 +1562,7 @@ fn mod_priority_for(base: &str, m: &str) -> u8 {
         match m {
             "L2" => return 1,
             "1D" | "2D" | "3D" | "4D" | "5D" => return 2,
-            "MULTICAST" | "GATHER4" => return 3,
+            "MULTICAST" | "GATHER4" | "SCATTER4" | "IM2COL" | "W" | "W128" => return 3,
             "2CTA" => return 4,
             _ => {}
         }

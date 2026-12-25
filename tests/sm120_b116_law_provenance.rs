@@ -31,7 +31,7 @@ const B116_LAW_CELLS: [(&str, &str, &str, u64); 14] = [
 fn sm120_b116_all_14_cells_carry_three_column_law_provenance_and_exact_l() {
     let t: Value = serde_json::from_str(TABLE).expect("parse dep_latency_sm120.json");
     let cells = t["cells"].as_array().expect("cells array");
-    assert_eq!(cells.len(), 647, "631 prior + 16 RD8 SM120 silicon cells");
+    assert_eq!(cells.len(), 674, "647 prior + 27 RD10/RD13 SM120 silicon cells");
 
     for (p, c, role, expected_l) in B116_LAW_CELLS {
         let cell = cells

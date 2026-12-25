@@ -290,7 +290,7 @@ fn tmem_vec_width(insn: &Instruction) -> usize {
 
 /// Coordinate rank for TMA instructions (`UTMALDG`/`UTMASTG`/`UTMAREDG`/`UTMAPF`).
 fn tma_rank(insn: &Instruction) -> usize {
-    if insn.opcode_full.contains(".GATHER4") {
+    if insn.opcode_full.contains(".GATHER4") || insn.opcode_full.contains(".SCATTER4") {
         return 5;
     }
     for (m, r) in [(".5D", 5), (".4D", 4), (".3D", 3), (".2D", 2), (".1D", 1)] {

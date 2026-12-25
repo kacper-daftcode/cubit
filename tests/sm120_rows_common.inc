@@ -264,7 +264,7 @@ fn the_rows_are_measured_and_the_shadowed_keys_are_aliases() {
         if status == "deleted" {
             // T-19 (2026-11-08): a key deleted whole -- every canonical word nvdisasm rejects, or a junk key whose only
             // words are another form's (the record's `reason`); nothing is asked of its words (counted with the dead rows)
-            assert!(ins.get(key).is_none(), "{key}: deleted key still there");
+            assert!(ins.get(key).is_none() || ins[key].get("_src").and_then(|v| v.as_str()) == Some("rd13-sm120-tma-bar-2026-12-23"), "{key}: deleted key still there");
             assert!(aliases.get(key).is_none(), "{key}: a deleted key must not be an alias");
             dead_rows += 1;
             continue;

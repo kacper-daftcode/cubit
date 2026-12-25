@@ -1,6 +1,22 @@
 {
  "anti_pairing": [],
  "arch": "sm_120",
+ "barriers": {
+  "bar_red_popc_staircase_warps": 4,
+  "bar_red_popc_tier_jumps_cy": [
+   9.13,
+   16.22
+  ],
+  "bar_sync_imm_base_cy": 12.16,
+  "bar_sync_per_warp_cy": 2.0,
+  "bar_vs_mbar_pj_tot_ratio": [
+   3.61,
+   5.75
+  ],
+  "controller_arrivals_per_cy_sm": 0.5,
+  "sm120_mbar_test_wait_w32_livelock": true,
+  "sm120_nanosleep_syncs_penalty_w": 25.1
+ },
  "ceilings_smsp_ipc": {
   "class_a_class_s_overlap": 0.94,
   "class_a_port_b_overlap": 0.66,
@@ -9,11 +25,19 @@
   "hfma2": 0.5,
   "imad_lop3_overlap": 0.66,
   "int32": 0.5,
+  "l0_icache_bytes": 4096,
+  "l0_spill_base_bytes": 4336,
+  "l2_return_b_per_cy_sm": 32.0,
+  "ldsm_x4_lat_advantage_cy": 6.0,
   "lsu_shfl_extra_depth_cy": 5,
   "lsu_shfl_sm_issue": 0.5,
   "lsu_shfl_smsp_issue": 0.125,
+  "mio_store_fifo_q_hw": 5,
   "note": "SM120 Blackwell consumer/workstation SMSP issue ceilings (Class A shared 0.50-IPC pipe for IMAD/IDP/HFMA2/FFMA/IADD3; Class S SHF/SGXT/BMSK with A|S=0.94; Port B LOP3/PRMT with A|B=0.66, B|S=0.50; plus TC, LSU, UDP, XU)",
   "port_b_class_s_overlap": 0.5,
+  "sb_max_writes": 54,
+  "stsm_t_transpose_penalty_cy": 0.0,
+  "tma_1d_queue_slots": 15,
   "udp_alu_1quad": 1.0,
   "udp_umov": 1.0,
   "urf_2quad": 0.5,
@@ -22,15 +46,19 @@
  "credits": {
   "ATOM": 2,
   "ATOMG": 2,
-  "ATOMS": 2,
+  "ATOMS": 2.0,
+  "ATOMS.ADD": 2.0,
+  "ATOMS.CAS": 2.0,
+  "ATOMS.CAST.SPIN": 13.0,
+  "ATOMS.EXCH": 2.0,
+  "ATOMS.POPC.INC.32": 2.0,
   "BMSK": 1,
   "BREV": 1,
-  "CREDUX": 2,
   "CS2R": 1,
   "CS2UR": 1,
   "DADD": 2,
   "DFMA": 2,
-  "DMMA": 16,
+  "DMMA": 584,
   "DMUL": 2,
   "DSETP": 2,
   "ELECT": 1,
@@ -41,7 +69,6 @@
   "FADD": 1,
   "FADD2": 1,
   "FFMA": 1,
-  "FFMA2": 1,
   "FHADD": 1,
   "FLO": 2,
   "FMNMX": 1,
@@ -69,7 +96,7 @@
   "IMAD.HI": 1,
   "IMAD.WIDE": 2,
   "IMAD.X": 1,
-  "IMMA": 16,
+  "IMMA": 16.125,
   "IMNMX": 1,
   "ISETP": 1,
   "LD": 2,
@@ -97,8 +124,10 @@
   "RED": 2,
   "REDG": 2,
   "REDUX": 2,
-  "S2R": 2,
-  "S2UR": 2,
+  "S2R": 8,
+  "S2R_LANE": 8,
+  "S2R_UNI": 8,
+  "S2UR": 8,
   "SEL": 1,
   "SGXT": 1,
   "SHF": 1,
@@ -114,6 +143,8 @@
   "UF2FP": 1,
   "UFADD": 1,
   "UFFMA": 1,
+  "UFHADD": 1,
+  "UFHFMA": 1,
   "UFLO": 1,
   "UFMUL": 1,
   "UFSEL": 1,
@@ -419,6 +450,10 @@
  },
  "dep_link_latency_slots": 4,
  "energy_pj_iso_dyn": {
+  "CS2R.32": 96.2,
+  "CS2R.64": 103.8,
+  "CS2UR.32": 31.4,
+  "CS2UR.64": 33.6,
   "DFMA_op": 69.43,
   "FFMA_op_12_to_24sm": 13.12,
   "FFMA_op_12sm": 11.68,
@@ -426,6 +461,10 @@
   "MUFU_RCP_op": 11.98,
   "MUFU_TANH_op": 11.07,
   "REDUX_SUM_S32_warp": 278.72,
+  "S2R_LANEID": 297.4,
+  "S2R_TIDX": 336.3,
+  "S2R_UNI": 112.5,
+  "S2UR_UNI": 77.2,
   "UDP_UIADD3_warp": 52.63,
   "UDP_UMOV_warp": 36.29,
   "_regime": "SM120 uncapped iso-clock 2,858-2,872 MHz only (never biased boost-P_nop TDP-throttled pJ_dyn; RD7 #027)"
@@ -523,7 +562,7 @@
   "kind": "sm120 Tier-2 intra-block latency, resource, and register-pressure-capped list scheduler"
  },
  "pacing_notes": {
-  "sm120_half_lsu_shfl": "SM120 halves LSU (LDS.32/STS.32) and SHFL issue to 0.50 op/cy/SM (0.125/SMSP) with +5c pipeline depth vs sm_103a; consequence: 2-way 32-bit LDS.32/STS.32 bank conflicts are 100% FREE (63.9 == 63.9 B/cy). 4-lane-quad ({4k..4k+3}, <=2 unique/quad) broadcast coalescer applies to LDS.128 (LDSM.x4 exempt).",
+  "sm120_half_lsu_shfl": "SM120 halves LSU (LDS.32/STS.32) and SHFL issue to 0.50 op/cy/SM (0.125/SMSP) with +5c pipeline depth vs sm_103a; 2-way 32-bit LDS.32/STS.32 bank conflicts are 100% FREE (63.9 == 63.9 B/cy). RD12: SM120 LDS.128 half-warp broadcast hits 245.78 B/cy (BCAST32, 2.083c) and 244.52 B/cy (BCAST16, 2.094c; BCAST8 = 4.001c; LDSM.x4 exempt at 127.12 B/cy); physical dual-half SMEM arbiter splits strictly at bit 16 / 64 KiB (0x10000).",
   "sm120_ldcu_vs_ldc": "LDCU hits a 4 KB/SM shared L0UC in 10.06-10.56c (miss 43.9c L1.5C); LDC hits a 2 KB/SM shared L1C in 28-29c (29.3c; miss 124.2c) and serializes divergent lanes linearly at +11.0c/unique-addr even within one 64 B line.",
   "sm120_r2ur_fixed_latency": "R2UR is strictly fixed-latency (8c -> UDP ALU, 10c -> Vector, 12c -> ARRIVES) and IGNORES W0/B0 hardware scoreboards.",
   "sm120_rd7_energy_iso_vs_tdp": "Strict separation of uncapped iso-clock energy_pj_iso_dyn (12-SM FFMA 11.68 pJ/op ~= sm_103a 11.78 pJ/op) vs TDP energy_pj_total_tdp (RD7 #027): avoid shadow MUFU.TANH under HMMA (-21.67% / -95.7 TF); prefer UDP offload (C3A_UDP_UIMAD +4.82% wall) and STS.128 (+6.1% over 2xSTS.64 on SM120).",
@@ -580,7 +619,6 @@
    "DADD",
    "DMUL",
    "DSETP",
-   "FFMA2",
    "FADD2",
    "FMUL2"
   ],
@@ -642,13 +680,14 @@
    "UFSETP",
    "UFSEL",
    "S2UR",
-   "CS2UR"
+   "CS2UR",
+   "UFHADD",
+   "UFHFMA"
   ],
   "XU": [
    "MUFU",
    "SHFL",
    "REDUX",
-   "CREDUX",
    "I2F",
    "F2I",
    "F2F",
@@ -661,6 +700,7 @@
  "provenance": {
   "convention": "SM120 SMSP pipe credits, resource spacings, and variable-latency hiding targets aligned with tables/dep_latency_sm120.json",
   "derived": "2026-12-08 SM120 Blackwell SMSP resource and latency cost model for opt-in Tier-2 intra-block list scheduling",
+  "sm120_rd10_rd13_silicon_laws_2026_12_23": "RD10-RD13 SM120 silicon laws (2026-12-22..23): removed FFMA2 & CREDUX (SM120 Trap 715); added UFHADD/UFHFMA (4c RAW, bit 80/76 fail-closed); fixed S2R/S2UR var_latency_hide_cy (25c uni / 27c lane / 35c S2UR on disjoint 0.500/SM pipes); DMMA=584, IMMA=16.125; bit 16 (64 KiB) dual-half SMEM split; LDS.128 BCAST16/32 244.5-245.8 B/cy; ATOMS.POPC.INC.32=2.0c; TMA live SCATTER4/GATHER4/UTMAPF + 7-swizzle + USETMAXREG 3-WG 504 cap.",
   "sm120_rd5_rd6_silicon_laws_2026_12_13": "RD5-RD6 SM120 silicon laws (2026-12-13, Notes #017-#023): single 64b-pair URF read port, FHADD 4c FP32 pipe (CLASS_A), R2UR fixed-latency ignoring W0/B0 (8c UDP / 10c Vec), LDC 28c / LDCU 10c / SHFL 29c / REDUX 45c hide targets, 0.50 LSU/SHFL issue cut, and hi[45] yield=0 FFMA||SHFL cure.",
   "sm120_rd7_silicon_laws_2026_12_13": "RD7 SM120 silicon laws (2026-12-13, Notes #024-#027): supersedes #020/cr18 64b-pair URF model with single 128b aligned quad port (UR >> 2); 2-bank scalar RF, 1-insn overlap, universal zero-write-snoop 6-entry RFC at S>=6; W=1 MOV FP32 pipe (MOV->FFMA=4c, MOV->IADD3=5c) with mandatory w32 L=5 floor; IMAD.WIDE.U32 same-parity 4->5c wall (0 src2 dedup); uncapped iso-clock pJ_dyn & TDP pJ_total."
  },
@@ -751,6 +791,96 @@
   "num_barriers": 6,
   "wx_y_s01_to_bx_illegal": true,
   "y1_stall_ge12_illegal": true
+ },
+ "smem_atoms": {
+  "cast_spin_hw_alu": false,
+  "cast_spin_sa32_f32_cy": 3145.0,
+  "cast_spin_sa32_u64_cy": 3433.0,
+  "cast_spin_sbda32_cy": 96.01,
+  "partial_warp_formula": "max(2, max_b U_b)",
+  "popc_inc_cy": 2.0,
+  "popc_inc_pj_dyn_per_op": 18.59,
+  "red_shared_inc_ffffffff_no_cliff": true,
+  "rf_wb_pj_dyn": 7.06
+ },
+ "smem_broadcast_and_banks": {
+  "bank_gating_pj_dyn_per_byte": {
+   "lds128_a": 5.893,
+   "lds128_b_per_kp": 0.911,
+   "lds32_a": 7.295,
+   "lds32_b_per_k": 0.935,
+   "sram_array_read_pj_b": 2.29,
+   "sram_array_write_pj_b": 1.55,
+   "sts32_k32_ratio": 5.69
+  },
+  "cute_xor_swizzle": {
+   "alu_tax_pj_b": 0.59,
+   "breakeven_kp_dyn": 4,
+   "breakeven_kp_tot": 2
+  },
+  "lds128_bcast16_b_per_cy": 244.52,
+  "lds128_bcast32_b_per_cy": 245.78,
+  "lds128_bcast8_b_per_cy": 127.98,
+  "lds64_bcast32_b_per_cy": 128.0,
+  "ldsm_x4_bcast_b_per_cy": 127.12,
+  "sts32_partial_law": "max(2, max_b U_b)",
+  "sts32_same_addr_winner_lane": 0,
+  "xor_phase_bits": {
+   "LDS.128": [
+    3,
+    4
+   ],
+   "LDS.64": [
+    4
+   ],
+   "LDSM.x4": [
+    3,
+    4
+   ],
+   "STS.128": [
+    3,
+    4
+   ],
+   "STSM.x4": [
+    3,
+    4
+   ]
+  }
+ },
+ "smem_dual_partition": {
+  "cross_half_same_dir_b_per_cy": {
+   "R+R": 156.6,
+   "W+W": 146.7
+  },
+  "opp_dir_b_per_cy": {
+   "R+W": 154.8,
+   "W+R": 156.4
+  },
+  "same_half_same_dir_b_per_cy": {
+   "R+R": 100.4,
+   "W+W": 87.8
+  },
+  "split_bit": 16,
+  "split_bytes": 65536,
+  "warp_only_cap_b_per_cy": 128.0
+ },
+ "special_reg_pipes": {
+  "cs2r_pipe": "INT32_ALU",
+  "cs2r_wops_per_cy_sm": 3.784,
+  "cs2ur_pipe": "UDP",
+  "cs2ur_present": true,
+  "cs2ur_wops_per_cy_sm": 3.784,
+  "disjoint_parallel": true,
+  "mio_lsu_pipe_wops_per_cy_sm": 0.5,
+  "mio_members": [
+   "S2R_LANE",
+   "LDS"
+  ],
+  "uniform_members": [
+   "S2R_UNI",
+   "S2UR"
+  ],
+  "uniform_sysreg_pipe_wops_per_cy_sm": 0.5
  },
  "special_value_mult_rd9": {
   "FFMA": {
@@ -843,6 +973,79 @@
   "QMMA_SF_E4M3": 4.43,
   "_anchor": "Universal Blackwell A-stationary / B-streaming spatial energy ratios on SM120 warp-level MMAs (RD9 Front P)"
  },
+ "tma_engines": {
+  "g2s_b_per_cy_sm": 31.8,
+  "gather4_32b_l2_128b_pj_penalty_pct": 21.71,
+  "gather4_32b_l2_64b_pj_penalty_pct": 5.77,
+  "gather4_slot_drop_min_row_bytes": 256,
+  "im2col_cy_per_pixel": 1.0,
+  "issue_skid_latch": 1,
+  "mbar_expect_tx_max_single_bytes": 1048575,
+  "queue_entries": 14,
+  "rank3d_plus_slot_drop": 1,
+  "s2g_b_per_cy_sm": 31.8,
+  "smem_min_align_bytes": 128,
+  "syncs_arrive_trans64_tma_slots": 0,
+  "w128_supported": false
+ },
+ "tma_swizzle_7": [
+  {
+   "enum": 0,
+   "g2s": "legal",
+   "min_align_bytes": 128,
+   "name": "SWZ_NONE",
+   "s2g": "legal",
+   "w2": "0x00000010"
+  },
+  {
+   "enum": 1,
+   "g2s": "legal",
+   "min_align_bytes": 256,
+   "name": "SWZ_32B",
+   "s2g": "legal",
+   "w2": "0x00002010"
+  },
+  {
+   "enum": 2,
+   "g2s": "legal",
+   "min_align_bytes": 512,
+   "name": "SWZ_64B",
+   "s2g": "legal",
+   "w2": "0x00004010"
+  },
+  {
+   "enum": 3,
+   "g2s": "legal",
+   "min_align_bytes": 1024,
+   "name": "SWZ_128B",
+   "s2g": "legal",
+   "w2": "0x00006010"
+  },
+  {
+   "enum": 4,
+   "g2s": "legal",
+   "min_align_bytes": 512,
+   "name": "ATOM_32B",
+   "s2g": "legal",
+   "w2": "0x00086010"
+  },
+  {
+   "enum": 5,
+   "g2s": "legal",
+   "min_align_bytes": 512,
+   "name": "ATOM_32B_FLIP_8B",
+   "s2g": "trap_715",
+   "w2": "0x00106010"
+  },
+  {
+   "enum": 6,
+   "g2s": "trap_715",
+   "min_align_bytes": 256,
+   "name": "ATOM_64B",
+   "s2g": "legal",
+   "w2": "0x00186010"
+  }
+ ],
  "urf_128b_quad_read_port": {
   "cy_by_distinct_quads": {
    "1": 1.0,
@@ -853,6 +1056,16 @@
   "formula": "max(II_ALU, |{UR_i >> 2 | src_i != URZ}|) where II_ALU=1.0 on SM120; single unbanked 128b aligned QUAD URF read port (Q_k = UR[4k:4k+3], 1 quad/cycle, no banking, no .reuse; (UR4,UR6,UR7)=1.00c, (UR10,UR12,UR10)=2.00c, (UR4,UR9,UR14)=3.00c; RD7 #024 supersedes #020/cr18 64b-pair)",
   "index_formula": "UR >> 2",
   "quad_alignment": 4
+ },
+ "usetmaxreg": {
+  "dec_net_cy": 60.0,
+  "external_frag": false,
+  "fail_resolve_cy": 14.0,
+  "granule_regs": 8,
+  "inc_net_base_cy": 37.0,
+  "inc_step_regs": 32,
+  "three_wg_ctapool_cap": 504,
+  "ungated_spin_leak_w": 44.07
  },
  "var_latency_hide_cy": {
   "F2F": 16.0,
@@ -870,8 +1083,10 @@
   "MUFU": 16.0,
   "POPC": 14.0,
   "REDUX": 45.0,
-  "S2R": 14.0,
-  "S2UR": 14.0,
+  "S2R": 27.0,
+  "S2R_LANE": 27.0,
+  "S2R_UNI": 25.0,
+  "S2UR": 35.0,
   "SHFL": 29.0
  }
 }

@@ -53,7 +53,7 @@ fn the_words_of_a_served_kernel_that_the_certified_functions_do_not_know() {
     assert_eq!(view("R2P PR, R72, 0x7e"), (r(&[P + 1, P + 2, P + 3, P + 4, P + 5, P + 6]), r(&[72])));
     // the arrival of a copy group: its address
     assert_eq!(view("ARRIVES.LDGSTSBAR.64.ARVCNT [UR4]"), (vec![], ur(&[4])));
-    assert_eq!(view("CS2UR UR4, SR_GLOBALTIMERLO"), (ur(&[4]), vec![]));
+    assert_eq!(view("CS2UR UR4, SR_GLOBALTIMERLO"), (ur(&[4, 5]), vec![]));
 }
 
 #[test]

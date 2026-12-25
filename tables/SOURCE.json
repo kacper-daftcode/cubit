@@ -1,13 +1,13 @@
 {
   "schema": 2,
   "repository": "https://github.com/kacper-daftcode/blackwell-isa",
-  "base_revision": "6a8e026f9ed550f0f5e1e0923530bf411ed95376",
+  "base_revision": "31d7864221f06ceef1eb2b9abf53abad384cb7cb",
   "tables": {
     "sm120.json": {
       "arch": "SM120",
-      "base_sha256": "4769437349cef421a8f0b93c4c1b6489d0b3feb21967a70ca4ebd729ee41dc4f",
-      "instruction_forms": 1018,
-      "encoding_variants": 38986,
+      "base_sha256": "aaab2128cf7f1e92bc7fdbbc303d564a89ecb54fb17966b4e1657f90d23976b3",
+      "instruction_forms": 1029,
+      "encoding_variants": 39043,
       "sched_only_entries": 597,
       "sections": [
         "operand_roles",
@@ -16,9 +16,9 @@
     },
     "sm103a.json": {
       "arch": "SM103a",
-      "base_sha256": "38265d2696a1f3eb7b837e2ec4d446461179a729342edcadecfb79609f936798",
-      "instruction_forms": 1045,
-      "encoding_variants": 38918,
+      "base_sha256": "573893eac69d951a705e36c39a770df1548131382aa8614fd77ca6ace2a14024",
+      "instruction_forms": 1053,
+      "encoding_variants": 38978,
       "sched_only_entries": 0,
       "sections": [
         "cost_model",
@@ -28,9 +28,9 @@
     },
     "sm100a.json": {
       "arch": "SM100a",
-      "base_sha256": "a9425785d4d7fa2d79eb50f42a7301caa124a920a6243057b71954492a7747e2",
-      "instruction_forms": 1044,
-      "encoding_variants": 38770,
+      "base_sha256": "071506795ffd8af9e0f593c7bde34fac7e1cf3e2aefb49811fb9f82976bc90a3",
+      "instruction_forms": 1051,
+      "encoding_variants": 38798,
       "sched_only_entries": 0,
       "sections": [
         "operand_roles"

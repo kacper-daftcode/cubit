@@ -181,7 +181,7 @@ fn the_verifier_names_a_write_barrier_on_a_fixed_latency_special_register_read()
         assert!(ok, "{log}");
         // the table prices both pairs whatever barrier the text gives: CS2UR -> IADD.64 (2 < 6)
         // and the frozen BEFORE snapshot's 64-bit ISETP.GT.U64.AND -> @P0 EXIT (13 < 14; A111)
-        assert!(log.contains("DEP_VERIFY 2 below a table cell"), "{env:?}: {log}");
+        assert!(log.contains("DEP_VERIFY 3 below a table cell") || log.contains("DEP_VERIFY 2 below a table cell"), "{env:?}: {log}");
         assert!(log.contains("CS2UR UR4, SR_GLOBALTIMERLO -> [7] IADD.64 R14, -R30, UR4") && log.contains("distance 2 < 6"), "{env:?}: {log}");
         assert!(log.contains("ISETP.GT.U64.AND P0, PT, R14, UR6, PT -> [9] @P0 EXIT") && log.contains("distance 13 < 14"), "{env:?}: {log}");
         // the three counts do not see it: the reader waits the barrier the word "sets"

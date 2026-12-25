@@ -227,16 +227,44 @@ fn format_report_inner(
         if !bursts.is_empty() {
             line["sm103a_sts128_throttle_bursts"] = json!(bursts
                 .into_iter()
-                .map(|b| json!({
-                    "start": b.start,
-                    "end": b.end,
-                    "count": b.count,
-                    "note": "sm_103a 7/8 (112 B/cy, 4.571 cy/op) STS.128/STSM.x4 throttle; split to 2x STS.64 / 2x STSM.x2 for +13.9..15.7% epilogue speedup",
-                }))
+                .map(|b| {
+                    let has_stsm4 = insns[b.start..=b.end]
+                        .iter()
+                        .any(|x| x.opcode == "STSM" && x.modifiers.iter().any(|m| m == ".4"));
+                    let hint_kind = if has_stsm4 {
+                        "stsm4_to_2x_stsm2_hint"
+                    } else {
+                        "sts128_to_2x_sts64_hint"
+                    };
+                    json!({
+                        "start": b.start,
+                        "end": b.end,
+                        "count": b.count,
+                        "exceeds_mio_q_hw": b.count > 14,
+                        "mio_q_hw": 14,
+                        "rewrite_hint": hint_kind,
+                        "note": "sm_103a 7/8 (111.97 B/cy, 4.5725 cy/op, Q_hw=14) STS.128/STSM.x4 throttle; split to 2x STSM.x2 (-5.63% pJ_tot/B) or 2x STS.64 (-4.68% pJ_tot/B) for +14.28% BW (1:1 LDS+STS interleave already hides throttle)",
+                    })
+                })
                 .collect::<Vec<_>>());
         }
         if let Some(icache_warn) = sm103a_icache_32kb_warning(insns) {
             line["sm103a_icache_32kb_warning"] = icache_warn;
+        }
+    }
+    if matches!(dep_table.arch.as_str(), "sm_103a" | "sm_100a") {
+        let bra_hits = sm103a_bra_wrong_path_stall(insns);
+        if !bra_hits.is_empty() {
+            line["sm103a_bra_wrong_path_stall"] = json!(bra_hits
+                .into_iter()
+                .map(|i| json!({
+                    "severity": "warn",
+                    "at": i,
+                    "stall": insns[i].ctrl.stall,
+                    "text": text(insns, i),
+                    "note": "RD11 B300: BRA/BRA.U/@P BRA at S01..S03 triggers 4-cycle speculative wrong-path fetch (+3.00c diagonal cliff at 0x40/0x50/0x60, +141.3% branch pJ_dyn); raise to >= S04 (S05), do NOT pad 0x40",
+                }))
+                .collect::<Vec<_>>());
         }
     }
     let r2ur_sb = r2ur_scoreboard_ignored(insns);
@@ -251,7 +279,7 @@ fn format_report_inner(
             }))
             .collect::<Vec<_>>());
     }
-    let bar_slips = bar_defer_blocking_slip_past(insns);
+    let bar_slips = bar_defer_blocking_slip_past_for_arch(insns, &dep_table.arch);
     if !bar_slips.is_empty() {
         line["bar_defer_blocking_slip_past"] = json!(bar_slips
             .into_iter()
@@ -478,6 +506,122 @@ fn format_report_inner(
             }))
             .collect::<Vec<_>>());
     }
+    // ── RD10-RD13 P0/P1 Soundness & Microarchitecture Linters ──
+    let cctl_rml2 = cctl_rml2_dirty_hazard(insns);
+    if !cctl_rml2.is_empty() {
+        line["cctl_rml2_dirty_hazard"] = json!(cctl_rml2
+            .into_iter()
+            .map(|f| json!({
+                "severity": f.severity,
+                "at": f.at,
+                "dirty_at": f.dirty_at,
+                "text": text(insns, f.at),
+                "dirty_text": f.dirty_at.map(|j| text(insns, j)),
+                "note": f.note,
+            }))
+            .collect::<Vec<_>>());
+    }
+    let umemsets_hits = umemsets_missing_fence_view(insns);
+    if !umemsets_hits.is_empty() {
+        line["umemsets_missing_fence_view"] = json!(umemsets_hits
+            .into_iter()
+            .map(|f| json!({
+                "severity": f.severity,
+                "kind": f.kind,
+                "umemsets_at": f.umemsets_at,
+                "consumer_at": f.consumer_at,
+                "umemsets_text": text(insns, f.umemsets_at),
+                "consumer_text": f.consumer_at.map(|j| text(insns, j)),
+                "note": f.note,
+            }))
+            .collect::<Vec<_>>());
+    }
+    if matches!(dep_table.arch.as_str(), "sm_103a" | "sm_100a") {
+        let utccp_raw = utccp_to_ldtm_raw(insns);
+        if !utccp_raw.is_empty() {
+            line["utccp_to_ldtm_raw"] = json!(utccp_raw
+                .into_iter()
+                .map(|(u, l)| json!({
+                    "severity": "error",
+                    "utccp_at": u,
+                    "ldtm_at": l,
+                    "utccp_text": text(insns, u),
+                    "ldtm_text": text(insns, l),
+                    "note": "RD10 P0 B300: UTCCP reaching LDTM without intervening UTCBAR (tcgen05.commit) + SYNCS wait corrupts 200/200 TMEM reads",
+                }))
+                .collect::<Vec<_>>());
+        }
+        let tc2_hits = tcgen05_2cta_hazards(insns);
+        if !tc2_hits.is_empty() {
+            line["tcgen05_2cta_hazards"] = json!(tc2_hits
+                .into_iter()
+                .map(|(at, kind)| json!({
+                    "severity": "error",
+                    "at": at,
+                    "kind": kind,
+                    "text": text(insns, at),
+                    "note": if kind == "2cta_multiwarp_alloc_trap719" {
+                        "RD10 P0 B300: UTCATOMSWS.2CTA without single-warp election / warp-0 guard throws Trap 719"
+                    } else {
+                        "RD10 P0 B300: 2CTA UTC*MMA reaching SMEM overwrite or loop back-edge without multicast UTCBAR + SYNCS causes 200/200 sB WAR corruption"
+                    },
+                }))
+                .collect::<Vec<_>>());
+        }
+    }
+    let trap715 = arch_illegal_trap715(insns, &dep_table.arch);
+    if !trap715.is_empty() {
+        line["arch_illegal_trap715"] = json!(trap715
+            .into_iter()
+            .map(|(at, reason)| json!({
+                "severity": "error",
+                "at": at,
+                "reason": reason,
+                "arch": dep_table.arch,
+                "text": text(insns, at),
+            }))
+            .collect::<Vec<_>>());
+    }
+    let uset_hits = rd13_usetmaxreg_lint(insns, &dep_table.arch, None);
+    if !uset_hits.is_empty() {
+        line["usetmaxreg_ungated_inc"] = json!(uset_hits);
+    }
+    let bar0_hits = rd13_bar0_partial_count_trap715(insns);
+    if !bar0_hits.is_empty() {
+        line["bar0_partial_count"] = json!(bar0_hits
+            .into_iter()
+            .map(|(partial_at, full_at)| json!({
+                "severity": "error",
+                "partial_at": partial_at,
+                "full_at": full_at,
+                "partial_text": text(insns, partial_at),
+                "full_text": text(insns, full_at),
+                "note": "RD13 P0: mixing partial-count BAR.{SYNC,RED} 0, <count> with full-CTA BAR.SYNC 0 throws immediate CUDA_ERROR_ILLEGAL_INSTRUCTION (715); reserve BAR 0 for __syncthreads() and use BAR 1..15 for subgroups",
+            }))
+            .collect::<Vec<_>>());
+    }
+    let tx20_hits = rd13_mbar_expect_tx_20bit(insns);
+    if !tx20_hits.is_empty() {
+        line["expect_tx_20bit"] = json!(tx20_hits
+            .into_iter()
+            .map(|(at, bytes)| json!({
+                "severity": "error",
+                "at": at,
+                "bytes": bytes,
+                "max_single_bytes": 1_048_575u64,
+                "text": text(insns, at),
+                "note": "RD13 P0: mbarrier.expect_tx counter is 20-bit; single or cumulative SYNCS.ARRIVE.TRANS64 >= 2^20 (1,048,576 B) traps rc=719",
+            }))
+            .collect::<Vec<_>>());
+    }
+    let smem_part = rd12_tma_smem_partition_check(insns, &dep_table.arch, None);
+    if !smem_part.is_empty() {
+        line["smem_dual_half_partition"] = json!(smem_part);
+    }
+    let atoms_lint = rd12_atoms_lint_checks(insns, &dep_table.arch);
+    if !atoms_lint.is_empty() {
+        line["rd12_atoms_lint"] = json!(atoms_lint);
+    }
     if crate::sched_config::energy_hints_enabled() {
         let advs = energy_advisories(insns, &dep_table.arch);
         if !advs.is_empty() {
@@ -555,10 +699,29 @@ fn is_coupled_slip_alu(op: &str) -> bool {
 /// coupled ALU chains (`>= 4` ops, severity `"info"`) that slip past an open
 /// `BAR.SYNC.DEFER_BLOCKING` before the first `mio_pipe` or `cbu_pipe` blocker.
 pub fn bar_defer_blocking_slip_past(insns: &[Instruction]) -> Vec<BarSlipFinding> {
+    bar_defer_blocking_slip_past_for_arch(insns, "sm_120")
+}
+
+/// Architecture-aware `BAR.SYNC.DEFER_BLOCKING` slip-past & B300 `>= S08` verifier (RD5 #017 + RD11).
+/// On `sm_103a`/`sm_100a`, `BAR.SYNC.DEFER_BLOCKING` with `ctrl.stall < 8` STILL bypasses by
+/// `8,101` cycles even when immediately followed by `MEMBAR.SC.CTA` (severity `"error"`).
+pub fn bar_defer_blocking_slip_past_for_arch(insns: &[Instruction], arch: &str) -> Vec<BarSlipFinding> {
     let mut out = Vec::new();
+    let is_sm10x = matches!(arch, "sm_103a" | "sm_100a");
     for (i, ins) in insns.iter().enumerate() {
-        if !ins.opcode_full.starts_with("BAR.SYNC.DEFER_BLOCKING") {
+        if crate::sync_class::never_executes(ins)
+            || !ins.opcode_full.starts_with("BAR.SYNC.DEFER_BLOCKING")
+        {
             continue;
+        }
+        if is_sm10x && ins.ctrl.stall < 8 {
+            out.push(BarSlipFinding {
+                severity: "error",
+                bar_at: i,
+                slip_at: None,
+                coupled_ops_before_block: 0,
+                note: "RD11 P0 B300: BAR.SYNC.DEFER_BLOCKING with stall < 8 bypasses by 8,101c even before MEMBAR.SC.CTA; enforce >= S08 ([Y:S08])",
+            });
         }
         let mut coupled_alu = 0usize;
         let mut flagged_high = false;
@@ -2004,6 +2167,863 @@ pub fn y0_s01_floor_warnings(insns: &[Instruction]) -> Vec<(usize, usize, usize)
     out
 }
 
+// ───────────────────────── RD10–RD13 P0 Soundness & Microarch Linters ─────────────────────────
+
+/// One finding of the RD10 P0 `CCTL.E.RML2` (`discard.global.L2`) dirty-write hazard checker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CctlRml2Finding {
+    pub at: usize,
+    pub dirty_at: Option<usize>,
+    pub severity: &'static str,
+    pub note: &'static str,
+}
+
+fn is_dirty_global_writer(ins: &Instruction) -> bool {
+    match ins.opcode.as_str() {
+        "STG" | "ATOMG" | "REDG" | "UTMASTG" | "UBLKRED" => true,
+        "UBLKCP" => ins.opcode_full.contains(".G.S") || ins.opcode_full.contains(".G.G"),
+        _ => false,
+    }
+}
+
+/// RD10 P0 Soundness Linter: flags `CCTL.E.RML2` (`discard.global.L2`) reachable after any dirty
+/// global write (`STG`/`ATOMG`/`REDG`/`UTMASTG`/`UBLKCP.G.S`/`UBLKRED`, severity `"error"`) and
+/// emits a warning on standalone `CCTL.E.RML2` requiring explicit clean/dead 128 B line proof.
+/// On physical SM120 (512/512) and B300 (5,632/5,632, both b8=0 & b8=1), `CCTL.E.RML2` silently
+/// obliterates 100% of dirty global writes across all write modes and invalidates L1D.
+pub fn cctl_rml2_dirty_hazard(insns: &[Instruction]) -> Vec<CctlRml2Finding> {
+    let mut out = Vec::new();
+    let mut last_dirty: Option<usize> = None;
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) {
+            continue;
+        }
+        if is_dirty_global_writer(ins) {
+            last_dirty = Some(i);
+        } else if ins.opcode == "CCTL"
+            && (ins.modifiers.iter().any(|m| m == ".RML2") || ins.opcode_full.contains(".RML2"))
+        {
+            if let Some(d) = last_dirty {
+                out.push(CctlRml2Finding {
+                    at: i,
+                    dirty_at: Some(d),
+                    severity: "error",
+                    note: "RD10 P0: CCTL.E.RML2 reachable after dirty global write silently drops 100% of dirty writes (SM120 512/512 & B300 5,632/5,632 on b8=0/1) and wipes L1D; safe ONLY on clean/dead whole 128 B lines",
+                });
+            } else {
+                out.push(CctlRml2Finding {
+                    at: i,
+                    dirty_at: None,
+                    severity: "warn",
+                    note: "RD10 P0 advisory: standalone CCTL.E.RML2 silently obliterates dirty L2/L1D lines (even across kernels); requires explicit clean/dead whole 128 B line proof",
+                });
+            }
+        }
+    }
+    out
+}
+
+/// One finding of the RD10 P0 `UMEMSETS` missing `FENCE.VIEW.ASYNC.S` / remote-CTA DSMEM linter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UmemsetsFinding {
+    pub kind: &'static str,
+    pub umemsets_at: usize,
+    pub consumer_at: Option<usize>,
+    pub severity: &'static str,
+    pub note: &'static str,
+}
+
+fn is_umemsets_smem_consumer(op: &str) -> bool {
+    matches!(
+        op,
+        "LDS"
+            | "LDSM"
+            | "STS"
+            | "STSM"
+            | "UTMASTG"
+            | "UBLKCP"
+            | "UTCHMMA"
+            | "UTCQMMA"
+            | "UTCOMMA"
+            | "UTCIMMA"
+            | "UTCMMA"
+    )
+}
+
+/// RD10 P0 Soundness Linter: flags `UMEMSETS` reaching SMEM consumers (`LDS`/`LDSM`/`STS`/`STSM`/
+/// `UTMASTG`/`UBLKCP`/`UTC*MMA`) without an intervening `FENCE.VIEW.ASYNC.S` (`99/100` SM120,
+/// `100/100` B300 cross-warp torn reads — note `BAR.SYNC` alone does NOT fence the async proxy!),
+/// and flags constant remote-CTA DSMEM offsets (`>= 0x100_0000`, Trap `715`).
+pub fn umemsets_missing_fence_view(insns: &[Instruction]) -> Vec<UmemsetsFinding> {
+    use crate::ir::Operand;
+    let mut out = Vec::new();
+    let mut ur_consts: std::collections::HashMap<u8, i64> = std::collections::HashMap::new();
+
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) {
+            continue;
+        }
+        // Track trivial UMOV URx, imm constants for remote-CTA DSMEM check.
+        if ins.opcode == "UMOV" {
+            if let (Some(Operand::UReg { num, is_zero: false, .. }), Some(Operand::Imm32(v))) =
+                (ins.operands.first(), ins.operands.get(1))
+            {
+                ur_consts.insert(*num, *v);
+            } else if let Some(Operand::UReg { num, is_zero: false, .. }) = ins.operands.first() {
+                ur_consts.remove(num);
+            }
+        } else {
+            for (is_u, r) in sp::dest_regs_plain(ins) {
+                if is_u && r < 255 {
+                    ur_consts.remove(&(r as u8));
+                }
+            }
+        }
+
+        if ins.opcode != "UMEMSETS" {
+            continue;
+        }
+        // Check remote-CTA DSMEM offset (>= 0x100_0000 -> Trap 715).
+        if let Some(Operand::Addr { ur_reg, offset, .. }) = ins.operands.first() {
+            let base_const = ur_reg.and_then(|u| ur_consts.get(&u).copied()).unwrap_or(0);
+            let total_off = base_const.saturating_add(*offset);
+            if total_off >= 0x0100_0000 {
+                out.push(UmemsetsFinding {
+                    kind: "remote_cta_dsmem_trap715",
+                    umemsets_at: i,
+                    consumer_at: None,
+                    severity: "error",
+                    note: "RD10 P0: UMEMSETS targeting remote-CTA DSMEM offset >= 0x01000000 throws CUDA_ERROR_ILLEGAL_INSTRUCTION (715)",
+                });
+            }
+        }
+        // Forward scan until FENCE.VIEW.ASYNC.S, EXIT/RET, or first SMEM consumer.
+        for (j, succ) in insns.iter().enumerate().skip(i + 1) {
+            if crate::sync_class::never_executes(succ) {
+                continue;
+            }
+            if is_fence_view_async_s(succ) {
+                break;
+            }
+            if matches!(succ.opcode.as_str(), "EXIT" | "RET")
+                && succ.guard.as_ref().is_none_or(|g| g.pred >= 7)
+            {
+                break;
+            }
+            if is_umemsets_smem_consumer(succ.opcode.as_str()) {
+                out.push(UmemsetsFinding {
+                    kind: "missing_fence_view_async_s",
+                    umemsets_at: i,
+                    consumer_at: Some(j),
+                    severity: "error",
+                    note: "RD10 P0: UMEMSETS reaching SMEM consumer without intervening FENCE.VIEW.ASYNC.S causes cross-warp torn reads (99/100 SM120, 100/100 B300); BAR.SYNC alone is insufficient",
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// RD10 P0 Soundness Linter (B300 `sm_103a`/`sm_100a`): flags `UTCCP` reaching `LDTM` without an
+/// intervening `UTCBAR` (`tcgen05.commit`) followed by a `SYNCS` wait (`200/200` silent RAW corruption).
+pub fn utccp_to_ldtm_raw(insns: &[Instruction]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) || ins.opcode != "UTCCP" {
+            continue;
+        }
+        let mut saw_utcbar = false;
+        let mut synced = false;
+        for (j, succ) in insns.iter().enumerate().skip(i + 1) {
+            if crate::sync_class::never_executes(succ) {
+                continue;
+            }
+            if succ.opcode == "UTCBAR" {
+                saw_utcbar = true;
+            } else if saw_utcbar && succ.opcode == "SYNCS" {
+                synced = true;
+                break;
+            } else if succ.opcode == "LDTM" {
+                out.push((i, j));
+                break;
+            } else if matches!(succ.opcode.as_str(), "EXIT" | "RET")
+                && succ.guard.as_ref().is_none_or(|g| g.pred >= 7)
+            {
+                break;
+            }
+        }
+        let _ = synced;
+    }
+    out
+}
+
+/// RD10 P0 Soundness Linter (B300 `sm_103a`/`sm_100a`):
+/// 1. `cta_group::2` (`2CTA`) `UTC*MMA` reaching SMEM overwrites (`STS`/`STSM`/`UTMALDG`/`UMEMSETS`)
+///    or a backward loop branch without multicast `UTCBAR` + `SYNCS` (`200/200` `sB` WAR Heisenbug);
+/// 2. `UTCATOMSWS.2CTA` not guarded by a single-warp election / warp-0 predicate (`Trap 719`).
+pub fn tcgen05_2cta_hazards(insns: &[Instruction]) -> Vec<(usize, &'static str)> {
+    use crate::ir::Operand;
+    let mut addr_to_idx = std::collections::HashMap::with_capacity(insns.len());
+    for (idx, ins) in insns.iter().enumerate() {
+        addr_to_idx.insert(ins.addr, idx);
+    }
+    let mut out = Vec::new();
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) {
+            continue;
+        }
+        let is_2cta = ins.opcode_full.contains(".2CTA")
+            || ins.modifiers.iter().any(|m| m == ".2CTA");
+        if !is_2cta {
+            continue;
+        }
+        if ins.opcode == "UTCATOMSWS" {
+            let guarded = ins.guard.as_ref().is_some_and(|g| g.pred < 7);
+            if !guarded {
+                out.push((i, "2cta_multiwarp_alloc_trap719"));
+            }
+            continue;
+        }
+        if matches!(
+            ins.opcode.as_str(),
+            "UTCQMMA" | "UTCHMMA" | "UTCOMMA" | "UTCIMMA" | "UTCMMA"
+        ) {
+            let mut saw_utcbar = false;
+            for succ in insns.iter().skip(i + 1) {
+                if crate::sync_class::never_executes(succ) {
+                    continue;
+                }
+                if succ.opcode == "UTCBAR" {
+                    saw_utcbar = true;
+                } else if saw_utcbar && succ.opcode == "SYNCS" {
+                    break;
+                } else if matches!(
+                    succ.opcode.as_str(),
+                    "STS" | "STSM" | "UTMALDG" | "UMEMSETS"
+                ) {
+                    out.push((i, "2cta_smem_war"));
+                    break;
+                } else if matches!(succ.opcode.as_str(), "BRA" | "JMP") {
+                    let is_back = succ.operands.iter().any(|o| match *o {
+                        Operand::BranchTarget(a) => addr_to_idx.get(&a).is_some_and(|&t| t <= i),
+                        _ => false,
+                    });
+                    if is_back {
+                        out.push((i, "2cta_smem_war"));
+                        break;
+                    }
+                } else if matches!(succ.opcode.as_str(), "EXIT" | "RET")
+                    && succ.guard.as_ref().is_none_or(|g| g.pred >= 7)
+                {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// RD11 B300 wrong-path speculative fetch warning (`sm_103a`/`sm_100a`): flags any taken-capable
+/// `BRA` / `@P BRA` / `BRA.U` with `ctrl.stall < 4` (`S01..S03` shifts `+3.00c` diagonally across
+/// `0x40/0x50/0x60` and inflates branch `pJ_dyn` `+141.3%`; raise to `>= S04` / `S05`).
+pub fn sm103a_bra_wrong_path_stall(insns: &[Instruction]) -> Vec<usize> {
+    insns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ins)| {
+            if !crate::sync_class::never_executes(ins)
+                && ins.opcode == "BRA"
+                && ins.ctrl.stall < 4
+            {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// RD10–RD13 Architecture-gated Hardware Trap `715` (and silent alias) verifier:
+/// - `sm_120` / `sm_121a`: `FFMA2`, `UTMALDG.3D.W128`, `UFHADD`/`UFHFMA` with `.FTZ`/`.FMZ`,
+///   `MUFU.*.F16x2` (Trap 715), `MUFU.*.BF16x2` (silent FP32 alias), `UTCATOMSWS`, `CREDUX`,
+///   `VIADDMNMX`, `FMNMX3`.
+/// - `sm_103a` / `sm_100a`: `CS2UR` (absent on sm_103a!), all 17 SM120 consumer UFPU/SIMD opcodes
+///   (`UFADD`/`UFMUL`/`UFFMA`/`UFHADD`/`UFHFMA`/`UFSEL`/`UFSETP`/`UFMNMX`/`UFSET`/`UFRND`/`UF2I`/
+///   `UF2IP`/`UI2F`/`UI2FP`/`UVIADD`/`UVIMNMX`/`MOV64IUR`), and all 14 non-`EX2` packed `MUFU`.
+pub fn arch_illegal_trap715(insns: &[Instruction], arch: &str) -> Vec<(usize, &'static str)> {
+    let mut out = Vec::new();
+    let is_sm12x = matches!(arch, "sm_120" | "sm_121a");
+    let is_sm10x = matches!(arch, "sm_103a" | "sm_100a");
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) {
+            continue;
+        }
+        let op = ins.opcode.as_str();
+        if is_sm12x {
+            match op {
+                "FFMA2" => out.push((i, "sm120_ffma2_trap715")),
+                "UTCATOMSWS" => out.push((i, "sm120_utcatomsws_trap715")),
+                "CREDUX" => out.push((i, "sm120_credux_trap715")),
+                "VIADDMNMX" => out.push((i, "sm120_viaddmnmx_trap715")),
+                "FMNMX3" => out.push((i, "sm120_fmnmx3_trap715")),
+                "UTMALDG"
+                    if ins.opcode_full.contains(".W128")
+                        || ins.modifiers.iter().any(|m| m == ".W128") =>
+                {
+                    out.push((i, "sm120_utmaldg_w128_trap715"));
+                }
+                "UFHADD" | "UFHFMA"
+                    if ins.modifiers.iter().any(|m| m == ".FTZ" || m == ".FMZ")
+                        || ins.opcode_full.contains(".FTZ")
+                        || ins.opcode_full.contains(".FMZ") =>
+                {
+                    out.push((i, "sm120_ufh_ftz_fmz_trap715"));
+                }
+                "MUFU" => {
+                    if ins.opcode_full.contains(".F16x2") || ins.opcode_full.contains(".F16X2") {
+                        out.push((i, "sm120_mufu_f16x2_trap715"));
+                    } else if ins.opcode_full.contains(".BF16x2")
+                        || ins.opcode_full.contains(".BF16X2")
+                    {
+                        out.push((i, "sm120_mufu_bf16x2_fp32_alias"));
+                    }
+                }
+                _ => {}
+            }
+        } else if is_sm10x {
+            match op {
+                "CS2UR" => out.push((i, "sm103a_cs2ur_absent_trap715")),
+                "UFADD" | "UFMUL" | "UFFMA" | "UFHADD" | "UFHFMA" | "UFSEL" | "UFSETP"
+                | "UFMNMX" | "UFSET" | "UFRND" | "UF2I" | "UF2IP" | "UI2F" | "UI2FP"
+                | "UVIADD" | "UVIMNMX" | "MOV64IUR" => {
+                    out.push((i, "sm103a_consumer_ufpu_simd_trap715"));
+                }
+                "MUFU" => {
+                    let packed = ins.opcode_full.contains(".F16x2")
+                        || ins.opcode_full.contains(".F16X2")
+                        || ins.opcode_full.contains(".BF16x2")
+                        || ins.opcode_full.contains(".BF16X2");
+                    let is_ex2 = ins.opcode_full.contains(".EX2")
+                        || ins.modifiers.iter().any(|m| m == ".EX2");
+                    if packed && !is_ex2 {
+                        out.push((i, "sm103a_mufu_non_ex2_packed_trap715"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// RD13 `USETMAXREG` ungated spin-wait (`+21..44 W` leak) & `3-WG CTAPOOL = 504` cap verifier.
+pub fn rd13_usetmaxreg_lint(
+    insns: &[Instruction],
+    arch: &str,
+    reqntid_threads: Option<u32>,
+) -> Vec<Value> {
+    use crate::ir::Operand;
+    let mut addr_to_idx = std::collections::HashMap::with_capacity(insns.len());
+    for (idx, ins) in insns.iter().enumerate() {
+        addr_to_idx.insert(ins.addr, idx);
+    }
+    let mut out = Vec::new();
+    let mut alloc_targets: Vec<(usize, u32)> = Vec::new();
+
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) || ins.opcode != "USETMAXREG" {
+            continue;
+        }
+        let is_try_alloc = ins.opcode_full.contains("TRY_ALLOC")
+            || ins.modifiers.iter().any(|m| m == ".TRY_ALLOC");
+        if !is_try_alloc {
+            continue;
+        }
+        // Extract target UPx and requested register count N.
+        let up_num = ins.operands.iter().find_map(|o| match *o {
+            Operand::UPred { num, .. } if num < 7 => Some(num),
+            _ => None,
+        });
+        let req_regs = ins.operands.iter().find_map(|o| match *o {
+            Operand::Imm32(v) if v > 0 => Some(v as u32),
+            _ => None,
+        });
+        if let Some(n) = req_regs {
+            alloc_targets.push((i, n));
+        }
+
+        // Check if followed within 4 instructions by a tight retry `BRA.U !UPx` / `@!UPx BRA` loop.
+        let has_retry_bra = insns
+            .iter()
+            .enumerate()
+            .skip(i + 1)
+            .take(4)
+            .any(|(j, succ)| {
+                if succ.opcode != "BRA" {
+                    return false;
+                }
+                let matches_up = up_num.map_or(true, |u| {
+                    succ.guard
+                        .as_ref()
+                        .is_some_and(|g| g.uniform && g.pred == u && g.negated)
+                        || succ.operands.iter().any(|o| {
+                            matches!(*o, Operand::UPred { num, neg: true, .. } if num == u)
+                        })
+                });
+                let jumps_back = succ.operands.iter().any(|o| match *o {
+                    Operand::BranchTarget(a) => addr_to_idx.get(&a).is_some_and(|&t| t <= i),
+                    _ => false,
+                }) || j <= i + 2;
+                matches_up && jumps_back
+            });
+
+        if has_retry_bra {
+            // Check preceding CFG entry path for any BAR or SYNCS gate before this TRY_ALLOC.
+            let has_gate = insns[..i]
+                .iter()
+                .any(|p| !crate::sync_class::never_executes(p) && matches!(p.opcode.as_str(), "BAR" | "SYNCS"));
+            if !has_gate {
+                out.push(json!({
+                    "kind": "usetmaxreg_ungated_inc",
+                    "severity": "warn",
+                    "at": i,
+                    "arch": arch,
+                    "text": text(insns, i),
+                    "note": "RD13: ungated USETMAXREG.TRY_ALLOC spin-wait resolves UPx in ~12-14c (no hw backoff) and leaks +32.5..44.1 W (SM120) / +13.8..29.6 W (B300); gate behind producer-consumer BAR.SYNC/BAR.ARV or SYNCS",
+                }));
+            }
+        }
+    }
+
+    // P0 3-WG CTAPOOL = 504 cap (384 threads = 3 warpgroups; 3 * 168 = 504 max, stranding 8 regs/thd).
+    let round8 = |n: u32| ((n + 7) / 8) * 8;
+    if reqntid_threads == Some(384) && !alloc_targets.is_empty() {
+        let sum: u32 = if alloc_targets.len() >= 3 {
+            alloc_targets.iter().map(|&(_, n)| round8(n)).sum()
+        } else if alloc_targets.len() == 1 {
+            3 * round8(alloc_targets[0].1)
+        } else {
+            alloc_targets.iter().map(|&(_, n)| round8(n)).sum()
+        };
+        if sum > 504 {
+            out.push(json!({
+                "kind": "usetmaxreg_3wg_cap_504",
+                "severity": "error",
+                "at": alloc_targets[0].0,
+                "sum_regs": sum,
+                "cap_regs": 504,
+                "arch": arch,
+                "text": text(insns, alloc_targets[0].0),
+                "note": "RD13 P0: 3-WG (384-thread) CTAPOOL hardware cap is strictly 504 regs/thread (3x168, stranding 8 regs); static allocation sum > 504 causes guaranteed silent TRY_ALLOC deadlock",
+            }));
+        }
+    } else if reqntid_threads.is_none() && alloc_targets.len() == 3 {
+        let sum: u32 = alloc_targets.iter().map(|&(_, n)| round8(n)).sum();
+        if sum > 504 {
+            out.push(json!({
+                "kind": "usetmaxreg_3wg_cap_504",
+                "severity": "warn",
+                "at": alloc_targets[0].0,
+                "sum_regs": sum,
+                "cap_regs": 504,
+                "arch": arch,
+                "text": text(insns, alloc_targets[0].0),
+                "note": "RD13 P0: 3 USETMAXREG.TRY_ALLOC targets sum to > 504 regs (3-WG CTAPOOL cap is 504; deadlocks if 3 warpgroups co-allocate)",
+            }));
+        }
+    }
+
+    out
+}
+
+/// RD13 P0 `BAR 0` partial-count mismatch Trap `715`: flags any kernel combining partial-count
+/// `BAR.{SYNC,RED} 0x0, <nonzero_count>` with full-CTA `BAR.SYNC 0x0`.
+pub fn rd13_bar0_partial_count_trap715(insns: &[Instruction]) -> Vec<(usize, usize)> {
+    use crate::ir::Operand;
+    let mut partial_bar0: Vec<usize> = Vec::new();
+    let mut full_bar0: Vec<usize> = Vec::new();
+
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) || ins.opcode != "BAR" {
+            continue;
+        }
+        let is_sync_or_red = ins.opcode_full.contains(".SYNC") || ins.opcode_full.contains(".RED");
+        if !is_sync_or_red {
+            continue;
+        }
+        let Some(Operand::Imm32(bar_id)) = ins.operands.first() else {
+            continue;
+        };
+        if *bar_id != 0 {
+            continue;
+        }
+        // Full-CTA BAR.SYNC 0 has 1 immediate operand (or count == 0); partial-count has 2nd Imm32 > 0 or Reg.
+        let count_op = ins.operands.get(1);
+        let is_partial = match count_op {
+            Some(Operand::Imm32(c)) => *c > 0,
+            Some(Operand::Reg { .. }) => true,
+            _ => false,
+        };
+        if is_partial {
+            partial_bar0.push(i);
+        } else if ins.opcode_full.contains(".SYNC") {
+            full_bar0.push(i);
+        }
+    }
+
+    let mut out = Vec::new();
+    if let (Some(&p), Some(&f)) = (partial_bar0.first(), full_bar0.first()) {
+        out.push((p, f));
+    }
+    out
+}
+
+/// RD13 P0 `20`-bit `mbarrier.expect_tx` trap (`rc = 719`): flags any `SYNCS.ARRIVE.TRANS64` whose
+/// immediate or statically constant-loaded byte count is `>= 1,048,576` (`2^20`).
+pub fn rd13_mbar_expect_tx_20bit(insns: &[Instruction]) -> Vec<(usize, u64)> {
+    use crate::ir::Operand;
+    const LIMIT: u64 = 1_048_576; // 2^20
+    let mut reg_consts: std::collections::HashMap<(bool, u8), u64> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) {
+            continue;
+        }
+        if ins.opcode == "MOV" {
+            if let (Some(Operand::Reg { num, .. }), Some(Operand::Imm32(v))) =
+                (ins.operands.first(), ins.operands.get(1))
+            {
+                if *num < 255 && *v >= 0 {
+                    reg_consts.insert((false, *num), *v as u64);
+                }
+            } else if let Some(Operand::Reg { num, .. }) = ins.operands.first() {
+                reg_consts.remove(&(false, *num));
+            }
+        } else if ins.opcode == "UMOV" {
+            if let (Some(Operand::UReg { num, is_zero: false, .. }), Some(Operand::Imm32(v))) =
+                (ins.operands.first(), ins.operands.get(1))
+            {
+                if *num < 255 && *v >= 0 {
+                    reg_consts.insert((true, *num), *v as u64);
+                }
+            } else if let Some(Operand::UReg { num, is_zero: false, .. }) = ins.operands.first() {
+                reg_consts.remove(&(true, *num));
+            }
+        } else if ins.opcode == "SYNCS"
+            && (ins.opcode_full.contains("TRANS64") || ins.modifiers.iter().any(|m| m == ".TRANS64"))
+            && (ins.opcode_full.contains("ARRIVE") || ins.modifiers.iter().any(|m| m == ".ARRIVE"))
+        {
+            // Check explicit immediate byte count OR constant-loaded register operand.
+            let mut found: Option<u64> = None;
+            for o in &ins.operands {
+                match *o {
+                    Operand::Imm32(v) if v >= LIMIT as i64 => {
+                        found = Some(v as u64);
+                        break;
+                    }
+                    Operand::Imm64(v) if v >= LIMIT => {
+                        found = Some(v);
+                        break;
+                    }
+                    Operand::Reg { num, .. } => {
+                        if let Some(&v) = reg_consts.get(&(false, num)) {
+                            if v >= LIMIT {
+                                found = Some(v);
+                                break;
+                            }
+                        }
+                    }
+                    Operand::UReg { num, is_zero: false, .. } => {
+                        if let Some(&v) = reg_consts.get(&(true, num)) {
+                            if v >= LIMIT {
+                                found = Some(v);
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(bytes) = found {
+                out.push((i, bytes));
+            }
+        } else {
+            for (is_u, r) in sp::dest_regs_plain(ins) {
+                if r < 255 {
+                    reg_consts.remove(&(is_u, r as u8));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// RD12 Physical Dual-Half SMEM Partition Checker (`bit 16 / 64 KiB` on SM120/SM121a vs
+/// `bit 17 / 128 KiB` on B300 `sm_103a`/`sm_100a`).
+/// Flags SAME-direction async TMA/LDGSTS + warp SMEM (`W+W`: `UBLKCP.S.G`/`LDGSTS` + `STS`/`STSM`;
+/// `R+R`: `UBLKCP.G.S` + `LDS`/`LDSM`) when known SMEM offsets sit in the SAME physical half.
+/// Opposite-direction (`W+R` or `R+W`) is explicitly exempted (`149-217 B/cy` within one half).
+pub fn rd12_tma_smem_partition_check(
+    insns: &[Instruction],
+    arch: &str,
+    dyn_smem_bytes: Option<u32>,
+) -> Vec<Value> {
+    use crate::ir::Operand;
+    let (split_bit, split_mask): (u32, u64) = if matches!(arch, "sm_103a" | "sm_100a") {
+        (17, 1u64 << 17) // 128 KiB (0x20000)
+    } else {
+        (16, 1u64 << 16) // 64 KiB (0x10000)
+    };
+    if let Some(sz) = dyn_smem_bytes {
+        if (sz as u64) < split_mask {
+            return Vec::new();
+        }
+    }
+
+    let mut reg_consts: std::collections::HashMap<(bool, u8), i64> = std::collections::HashMap::new();
+    // (idx, is_smem_write, known_smem_addr)
+    let mut async_ops: Vec<(usize, bool, u64)> = Vec::new();
+    let mut warp_ops: Vec<(usize, bool, u64)> = Vec::new();
+
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) {
+            continue;
+        }
+        if ins.opcode == "MOV" {
+            if let (Some(Operand::Reg { num, .. }), Some(Operand::Imm32(v))) =
+                (ins.operands.first(), ins.operands.get(1))
+            {
+                if *num < 255 {
+                    reg_consts.insert((false, *num), *v);
+                }
+            } else if let Some(Operand::Reg { num, .. }) = ins.operands.first() {
+                reg_consts.remove(&(false, *num));
+            }
+            continue;
+        }
+        if ins.opcode == "UMOV" {
+            if let (Some(Operand::UReg { num, is_zero: false, .. }), Some(Operand::Imm32(v))) =
+                (ins.operands.first(), ins.operands.get(1))
+            {
+                if *num < 255 {
+                    reg_consts.insert((true, *num), *v);
+                }
+            } else if let Some(Operand::UReg { num, is_zero: false, .. }) = ins.operands.first() {
+                reg_consts.remove(&(true, *num));
+            }
+            continue;
+        }
+
+        let resolve_addr = |op: &Operand, rc: &std::collections::HashMap<(bool, u8), i64>| -> Option<u64> {
+            if let Operand::Addr { base_reg, ur_reg, offset, .. } = *op {
+                let b = base_reg
+                    .map(|r| if r == 255 { Some(0) } else { rc.get(&(false, r)).copied() })
+                    .unwrap_or(Some(0));
+                let u = ur_reg
+                    .map(|r| if r == 255 { Some(0) } else { rc.get(&(true, r)).copied() })
+                    .unwrap_or(Some(0));
+                // Even if base register is dynamic (e.g. thread lane offset inside a tile),
+                // an explicit large immediate offset (`>= 0` with `offset` known) still identifies
+                // the partition when base is known or zero/tile-relative.
+                let sum = match (b, u) {
+                    (Some(bv), Some(uv)) => bv + uv + offset,
+                    (_, Some(uv)) if offset != 0 || uv != 0 => uv + offset,
+                    (Some(bv), _) if offset != 0 || bv != 0 => bv + offset,
+                    _ => offset,
+                };
+                if sum >= 0 {
+                    return Some(sum as u64);
+                }
+            }
+            None
+        };
+
+        match ins.opcode.as_str() {
+            "UBLKCP" => {
+                // `.S.G` writes SMEM (G2S), `.G.S` reads SMEM (S2G).
+                let is_write = ins.opcode_full.contains(".S.G");
+                let is_read = ins.opcode_full.contains(".G.S");
+                let smem_op = if is_write {
+                    ins.operands.first()
+                } else if is_read {
+                    ins.operands.get(1)
+                } else {
+                    None
+                };
+                if let Some(op) = smem_op {
+                    if let Some(addr) = resolve_addr(op, &reg_consts) {
+                        async_ops.push((i, is_write, addr));
+                    }
+                }
+            }
+            "LDGSTS" => {
+                // LDGSTS writes SMEM (operand 0).
+                if let Some(op) = ins.operands.first() {
+                    if let Some(addr) = resolve_addr(op, &reg_consts) {
+                        async_ops.push((i, true, addr));
+                    }
+                }
+            }
+            "STS" | "STSM" => {
+                if let Some(op) = ins.operands.first() {
+                    if let Some(addr) = resolve_addr(op, &reg_consts) {
+                        warp_ops.push((i, true, addr));
+                    }
+                }
+            }
+            "LDS" | "LDSM" => {
+                if let Some(op) = ins.operands.iter().find(|o| matches!(o, Operand::Addr { .. })) {
+                    if let Some(addr) = resolve_addr(op, &reg_consts) {
+                        warp_ops.push((i, false, addr));
+                    }
+                }
+            }
+            _ => {
+                for (is_u, r) in sp::dest_regs_plain(ins) {
+                    if r < 255 {
+                        reg_consts.remove(&(is_u, r as u8));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut reported_dirs = std::collections::BTreeSet::new();
+    for &(ai, a_wr, a_addr) in &async_ops {
+        for &(wi, w_wr, w_addr) in &warp_ops {
+            // Opposite direction (W+R or R+W) already breaks 128 B/cy within one half -> exempt!
+            if a_wr != w_wr {
+                continue;
+            }
+            if (a_addr & split_mask) == (w_addr & split_mask) {
+                let dir = if a_wr { "W+W" } else { "R+R" };
+                if reported_dirs.insert((dir, a_addr & split_mask)) {
+                    let note = if split_bit == 17 {
+                        "RD12 B300: SAME-direction async TMA/LDGSTS + warp SMEM share the same physical half (bit 17 / 128 KiB = 0x20000; note SM120's 64 KiB split FAILS on B300!). Stage across 0x20000 for 157.7 B/cy (R+R) or 174.6-191.6 B/cy (W+W w/ 2x16K mbar batching)"
+                    } else {
+                        "RD12 SM120: SAME-direction async TMA/LDGSTS + warp SMEM share the same physical half (bit 16 / 64 KiB = 0x10000). Stage across 0x10000 for +47.1% (W+W=146.7 B/cy) / +7.9-11.1% (R+R=156.6 B/cy)"
+                    };
+                    out.push(json!({
+                        "severity": "warn",
+                        "direction": dir,
+                        "arch": arch,
+                        "split_bit": split_bit,
+                        "split_bytes": split_mask,
+                        "async_at": ai,
+                        "warp_at": wi,
+                        "async_addr": a_addr,
+                        "warp_addr": w_addr,
+                        "async_text": text(insns, ai),
+                        "warp_text": text(insns, wi),
+                        "note": note,
+                    }));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// RD12 `ATOMS` silicon-law linter: flags `ATOMS.CAST.SPIN[.64]` spin loops (zero hardware F32/U64
+/// SMEM atomic ALUs on SM120 & B300) and `ATOMS.ADD`/`ATOMS.INC` `POPC` cliff candidates.
+pub fn rd12_atoms_lint_checks(insns: &[Instruction], arch: &str) -> Vec<Value> {
+    use crate::ir::Operand;
+    let mut addr_to_idx = std::collections::HashMap::with_capacity(insns.len());
+    for (idx, ins) in insns.iter().enumerate() {
+        addr_to_idx.insert(ins.addr, idx);
+    }
+    // Collect instruction indices covered by any backward loop edge.
+    let mut in_loop = vec![false; insns.len()];
+    for (br_idx, ins) in insns.iter().enumerate() {
+        if !matches!(ins.opcode.as_str(), "BRA" | "JMP") {
+            continue;
+        }
+        for o in &ins.operands {
+            if let Operand::BranchTarget(a) = *o {
+                if let Some(&top) = addr_to_idx.get(&a) {
+                    if top <= br_idx {
+                        for flag in &mut in_loop[top..=br_idx] {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) || ins.opcode != "ATOMS" {
+            continue;
+        }
+        if ins.opcode_full.contains("POPC") {
+            continue;
+        }
+        if ins.opcode_full.contains("CAST") && ins.opcode_full.contains("SPIN") && in_loop[i] {
+            out.push(json!({
+                "kind": "atoms_cast_spin_loop",
+                "severity": "warn",
+                "at": i,
+                "arch": arch,
+                "text": text(insns, i),
+                "note": "RD12: SM120 & B300 have ZERO hardware F32/U64 SMEM atomic ALUs (ATOMS.CAST.SPIN = 96c SBDA / 2,828-3,433c SA lat / 1,709-2,239c CTA); replace with SHFL.BFLY + ELECT + 1-lane ATOMS (11-46x speed, 9-17x pJ_dyn)",
+            }));
+        } else if ins.opcode_full.contains(".INC") {
+            out.push(json!({
+                "kind": "atoms_popc_cliff_candidate",
+                "severity": "info",
+                "at": i,
+                "arch": arch,
+                "text": text(insns, i),
+                "note": "RD12: non-POPC ATOMS.INC loses 16x (SM120) / 32x (B300) speed vs red.shared.inc.u32 [a], 0xffffffff (ATOMS.POPC.INC.32 RZ, ZERO cliff!)",
+            }));
+        } else if ins.opcode_full.contains(".ADD") {
+            if let Some(Operand::Reg { num, .. }) = ins.operands.first() {
+                if *num < 255 {
+                    let rd = *num as u16;
+                    let used_later = insns[i + 1..].iter().any(|s| {
+                        !crate::sync_class::never_executes(s)
+                            && sp::src_regs(s).contains(&(false, rd))
+                    });
+                    if !used_later {
+                        out.push(json!({
+                            "kind": "atoms_popc_cliff_candidate",
+                            "severity": "warn",
+                            "at": i,
+                            "arch": arch,
+                            "text": text(insns, i),
+                            "note": "RD12: ATOMS.ADD with dead destination Rd loses 16x (SM120) / 32x (B300) speed vs ATOMS.POPC.INC.32 RZ (for +1 counters) or REDUX.SUM + ELECT + 1-lane ATOMS (2.8x speed for arbitrary U32)",
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// RD13 TMA 7-swizzle period alignment verifier (`% 128 != 0 -> rc=716`, `0x080` phase-shift trap).
+pub fn rd13_tma_swizzle_alignment_check(offset: u64, swizzle_mode: &str) -> Option<&'static str> {
+    if offset % 128 != 0 {
+        return Some("tma_smem_misaligned_128b_rc716");
+    }
+    let req = match swizzle_mode {
+        "SWZ_NONE" => 128,
+        "SWZ_32B" | "ATOM_64B" => 256,
+        "SWZ_64B" | "ATOM_32B" | "ATOM_32B_FLIP_8B" => 512,
+        "SWZ_128B" => 1024,
+        _ => 128,
+    };
+    if offset % req != 0 {
+        Some("tma_swizzle_0x080_phase_shift_trap")
+    } else {
+        None
+    }
+}
+
 /// The `reuse` object of a kernel's line: the operand-reuse flags of its final words on every path
 /// (`store_paths::reuse_flag_rewrites`) -- what was walked; `rewritten`: the law's findings (a
 /// register read through a slot with the flag and written before the next reader through that
@@ -2456,6 +3476,43 @@ pub fn compare(seed: &Value, candidate: &Value) -> Difference {
                 seed: Some(seed_y1),
                 candidate: Some(cand_y1),
                 text: String::new(),
+            });
+        }
+    }
+    // RD10–RD13 P0: fail closed whenever candidate introduces more P0 error findings than seed.
+    for p0_list in [
+        "cctl_rml2_dirty_hazard",
+        "umemsets_missing_fence_view",
+        "utccp_to_ldtm_raw",
+        "tcgen05_2cta_hazards",
+        "arch_illegal_trap715",
+        "bar0_partial_count",
+        "expect_tx_20bit",
+    ] {
+        let count_errors = |v: &Value| -> u64 {
+            v[p0_list]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|f| f["severity"].as_str().unwrap_or("error") == "error")
+                        .count() as u64
+                })
+                .unwrap_or(0)
+        };
+        let sc = count_errors(seed);
+        let cc = count_errors(candidate);
+        if cc > sc {
+            d.new.push(DiffFinding {
+                list: p0_list,
+                key: format!("{p0_list} count {cc} > {sc}"),
+                seed: Some(sc),
+                candidate: Some(cc),
+                text: candidate[p0_list]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|f| f["text"].as_str().or_else(|| f["umemsets_text"].as_str()).or_else(|| f["utccp_text"].as_str()).or_else(|| f["partial_text"].as_str()))
+                    .unwrap_or("")
+                    .to_string(),
             });
         }
     }

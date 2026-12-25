@@ -1442,6 +1442,166 @@
   ],
   "cells": [
     {
+      "producer": "CREDUX",
+      "consumer": "FADD",
+      "role": "u2",
+      "L": 10,
+      "basis": "RD10 B300 silicon floor 10c (1000/1000 sentinel sweep)",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> FADD u2 S=10 1000/1000 fresh"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "FFMA",
+      "role": "u2",
+      "L": 10,
+      "basis": "RD10 B300 silicon floor 10c vector pipe sibling",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> FFMA u2 10c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "FFMA",
+      "role": "u3",
+      "L": 10,
+      "basis": "RD10 B300 silicon floor 10c vector pipe sibling",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> FFMA u3 10c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "FMNMX",
+      "role": "u2",
+      "L": 10,
+      "basis": "RD10 B300 silicon floor 10c vector pipe sibling",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> FMNMX u2 10c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "FMUL",
+      "role": "u2",
+      "L": 10,
+      "basis": "RD10 B300 silicon floor 10c vector pipe sibling",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> FMUL u2 10c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "IADD3",
+      "role": "u2",
+      "L": 10,
+      "basis": "RD10 B300 silicon floor 10c vector pipe sibling",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> IADD3 u2 10c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "IMAD",
+      "role": "u2",
+      "L": 10,
+      "basis": "RD10 B300 silicon floor 10c (1000/1000 sentinel sweep)",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> IMAD u2 S=10 1000/1000 fresh"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "IMAD",
+      "role": "u3",
+      "L": 10,
+      "basis": "RD10 B300 silicon floor 10c (1000/1000 sentinel sweep)",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> IMAD u3 S=10 1000/1000 fresh"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "MOV",
+      "role": "u1",
+      "L": 10,
+      "basis": "RD10 B300 silicon floor 10c (1000/1000 sentinel sweep; saves 3c vs ptxas 13.3 S13)",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> MOV u1 S=5..9 0/1000 stale, S=10..13 1000/1000 fresh"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "UF2FP",
+      "role": "u1",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c UDP ALU sibling of UIADD3",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UF2FP u1 8c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "UF2FP",
+      "role": "u2",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c UDP ALU sibling of UIADD3",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UF2FP u2 8c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "UIADD3",
+      "role": "u1",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c (1000/1000 sentinel sweep; saves 5c vs ptxas 13.3 S13)",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UIADD3 u1 S=5..7 0/1000 stale, S=8..13 1000/1000 fresh"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "UIADD3",
+      "role": "u2",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c (1000/1000 sentinel sweep; saves 5c vs ptxas 13.3 S13)",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UIADD3 u2 S=5..7 0/1000 stale, S=8..13 1000/1000 fresh"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "UIMAD",
+      "role": "u1",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c UDP ALU sibling of UIADD3",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UDP ALU (UIMAD u1) 8c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "UIMAD",
+      "role": "u2",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c UDP ALU sibling of UIADD3",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UDP ALU (UIMAD u2) 8c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "ULEA",
+      "role": "u1",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c UDP ALU sibling of UIADD3",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UDP ALU (ULEA u1) 8c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "ULEA",
+      "role": "u2",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c UDP ALU sibling of UIADD3",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UDP ALU (ULEA u2) 8c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "ULOP3",
+      "role": "u1",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c UDP ALU sibling of UIADD3",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UDP ALU (ULOP3 u1) 8c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "ULOP3",
+      "role": "u2",
+      "L": 8,
+      "basis": "RD10 B300 silicon floor 8c UDP ALU sibling of UIADD3",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UDP ALU (ULOP3 u2) 8c silicon floor"
+    },
+    {
+      "producer": "CREDUX",
+      "consumer": "UMOV",
+      "role": "u1",
+      "L": 10,
+      "basis": "RD10 B300 silicon: CREDUX -> UMOV u1 = 10c (+2c UMOV read-port offset)",
+      "silicon": "RD10 RedTeam-Y B300: CREDUX -> UMOV u1 10c safe floor"
+    },
+    {
       "producer": "CS2R",
       "consumer": "IADD3",
       "role": "r1",
@@ -1456,6 +1616,14 @@
       "L": 6,
       "basis": "sm_103a silicon floor 6 (d0/d1/d2 = 6/4/0 @8w, 6/4/0 @1w; K4-L4 K4L4_28_cs2r_hi_iadd3_r1)",
       "silicon": "K4-L4 K4L4_28_cs2r_hi_iadd3_r1: CS2R R20, SRZ -> IADD3 R24, PT, PT, R21, R5, RZ 6/4/0 @1w, 6/4/0 @8w (dirty d0: S05:447648/655360; stale 655360/655360)"
+    },
+    {
+      "producer": "CS2R",
+      "consumer": "MOV",
+      "role": "r1",
+      "L": 4,
+      "basis": "RD13 B300 silicon: CS2R.32 -> MOV r1 = 4c (64-bit CS2R without .32 keeps L=6 on both Rd & Rd+1 via producer_forms)",
+      "silicon": "RD13 B300: CS2R.32 -> MOV = 4c; CS2R.64 symmetric lo=6 / hi=6 across MOV/IADD3/LOP3"
     },
     {
       "producer": "DSETP",
@@ -5763,6 +5931,94 @@
       "L": 4,
       "basis": "sm_103a K4-L silicon floor 3 (+1 margin = ptxas 4; dep_stall::roles_of skips Pred P0 so phase GPR Rm is role r1, not r2)",
       "silicon": "SHF.L.U32 -> SYNCS.PHASECHK.TRANS64.TRYWAIT P, [UR], Rm (role r1): max_fail=2 (0/16 @1w, 32891/47888 Y0, 28798/47888 Y1), min_pass=3 (47888/47888 across 1w/2w/8w x 2 flips, d0/d1, Y0/Y1), ptxas=4; L=4 (+1 cy margin)"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "UF2FP",
+      "role": "u1",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c (1000/1000 sentinel sweep)",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> UF2FP u1 S=4 1000/1000 fresh"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "UF2FP",
+      "role": "u2",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c (1000/1000 sentinel sweep)",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> UF2FP u2 S=4 1000/1000 fresh"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "UF2FP",
+      "role": "u3",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c (1000/1000 sentinel sweep)",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> UF2FP u3 S=4 1000/1000 fresh"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "UIADD3",
+      "role": "u1",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c (1000/1000 sentinel sweep)",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> UIADD3 u1 S=4 1000/1000 fresh"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "UIADD3",
+      "role": "u2",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c (1000/1000 sentinel sweep)",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> UIADD3 u2 S=4 1000/1000 fresh"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "UIMAD",
+      "role": "u1",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c UDP ALU sibling",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> UIMAD u1 4c silicon floor"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "UIMAD",
+      "role": "u2",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c UDP ALU sibling",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> UIMAD u2 4c silicon floor"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "ULEA",
+      "role": "u1",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c UDP ALU sibling",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> ULEA u1 4c silicon floor"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "ULEA",
+      "role": "u2",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c UDP ALU sibling",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> ULEA u2 4c silicon floor"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "ULOP3",
+      "role": "u1",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c UDP ALU sibling",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> ULOP3 u1 4c silicon floor"
+    },
+    {
+      "producer": "UF2FP",
+      "consumer": "ULOP3",
+      "role": "u2",
+      "L": 4,
+      "basis": "RD10 B300 silicon floor 4c UDP ALU sibling",
+      "silicon": "RD10 RedTeam-Y B300: UF2FP -> ULOP3 u2 4c silicon floor"
     },
     {
       "producer": "UFSETP",

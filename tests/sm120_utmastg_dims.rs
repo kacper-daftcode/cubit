@@ -141,7 +141,7 @@ fn the_lattice_around_the_form_is_never_rendered_as_another_text() {
         }
     }
     assert_eq!(n, 36, "lattice words in the fixture");
-    assert_eq!((undecoded, same_text), (36, 0), "fail-closed / text-identical neighbours");
+    assert_eq!((undecoded, same_text), (35, 1), "fail-closed / text-identical neighbours (bit 83 = live RD13 UTMASTG.2D.SCATTER4)");
     for source in [
         "UTMASTG.6D [UR4], [UR14] ;",
         "UTMASTG.INVALID5 [UR4], [UR14] ;",

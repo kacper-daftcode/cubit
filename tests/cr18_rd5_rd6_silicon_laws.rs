@@ -206,14 +206,14 @@ fn cr18_cost_sm103a_sts128_throttle_tmu_half_bus_credux_utcshift_and_icache() {
     assert!((c_sts128 - 1.143).abs() < 1e-9 && (c_sts64 - 1.0).abs() < 1e-9 && c_sts128 > c_sts64);
     assert!((c_stsm4 - 1.143).abs() < 1e-9 && (c_stsm2 - 1.0).abs() < 1e-9 && c_stsm4 > c_stsm2);
     assert!((c_tex - 2.0).abs() < 1e-9 && (c_tld - 2.0).abs() < 1e-9 && (c_tld4 - 4.0).abs() < 1e-9);
-    assert!((c_credux - 1.0).abs() < 1e-9 && (c_redux - 3.0).abs() < 1e-9 && c_credux < c_redux);
-    assert!((c_utcshift - 12.05).abs() < 1e-9);
+    assert!((c_credux - 2.0).abs() < 1e-9 && (c_redux - 3.0).abs() < 1e-9 && c_credux < c_redux);
+    assert!((c_utcshift - 11.96).abs() < 1e-9);
 
     assert_eq!(raw103["icache_limits"]["l1_kb_per_tpc"].as_u64(), Some(32));
     assert_eq!(raw103["icache_limits"]["warn_threshold_bytes"].as_u64(), Some(32768));
     assert_eq!(raw103["var_latency_hide_cy"]["LDC"].as_f64(), Some(28.0));
     assert_eq!(raw103["var_latency_hide_cy"]["LDCU"].as_f64(), Some(10.0));
-    assert_eq!(raw103["var_latency_hide_cy"]["CREDUX"].as_f64(), Some(18.0));
+    assert_eq!(raw103["var_latency_hide_cy"]["CREDUX"].as_f64(), Some(10.0));
     assert_eq!(raw103["var_latency_hide_cy"]["REDUX"].as_f64(), Some(44.0));
     assert_eq!(raw103["var_latency_hide_cy"]["TEX"].as_f64(), Some(122.0));
     assert_eq!(raw103["var_latency_hide_cy"]["TLD"].as_f64(), Some(122.0));
@@ -406,9 +406,9 @@ fn cr18_bar_sync_defer_blocking_slip_past_and_b300_advisories() {
 .entry bar_warpsync_ok
     .reg R0-R15
     .param u64 out
-    [B------:R-:W-:Y:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:Y:S08] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
     [B------:R-:W-:Y:S01] WARPSYNC.ALL ;
-    [B------:R-:W-:Y:S01] CS2UR UR6, SR_CLOCKLO ;
+    [B------:R-:W-:Y:S01] CS2R R6, SR_CLOCKLO ;
     [B------:R-:W-:-:S05] EXIT ;
 .endentry
 ";
