@@ -271,11 +271,23 @@ fn opcode_of_text(t: &str) -> String {
         .to_string()
 }
 
+fn is_warpsync_collective_text(t: &str) -> bool {
+    let t = t.trim();
+    let rest = if let Some(s) = t.strip_prefix('@') {
+        s.split_once(char::is_whitespace).map(|x| x.1).unwrap_or("")
+    } else {
+        t
+    };
+    let full_op = rest.trim().split_whitespace().next().unwrap_or("");
+    let mut parts = full_op.split('.');
+    matches!(parts.next(), Some("WARPSYNC")) && parts.any(|m| m == "COLLECTIVE")
+}
+
 fn is_branch_text(t: &str) -> bool {
     matches!(
         opcode_of_text(t).as_str(),
         "BRA" | "JMP" | "CALL" | "BRX" | "BSSY" | "BSYNC"
-    )
+    ) || is_warpsync_collective_text(t)
 }
 
 fn last_hex_in_text(t: &str) -> Option<u32> {
@@ -446,11 +458,25 @@ pub fn disassemble_section_frozen_lines(
         addr += 16;
     }
 
+    let end_addr = (decoded.len() * 16) as u32;
     let mut targets: BTreeSet<u32> = BTreeSet::new();
     for d in &decoded {
         if !d.unknown && is_branch_text(&d.text) {
             if let Some(t) = last_hex_in_text(&d.text) {
-                targets.insert(t);
+                if is_warpsync_collective_text(&d.text) {
+                    // Only label valid non-negative in-section 16B-aligned instruction PCs
+                    // so unaligned/negative/out-of-section synthetic targets never emit dangling labels.
+                    let hexs = format!("0x{t:x}");
+                    let is_neg = d
+                        .text
+                        .rfind(&hexs)
+                        .is_some_and(|pos| d.text[..pos].trim_end().ends_with('-'));
+                    if !is_neg && t % 16 == 0 && t < end_addr {
+                        targets.insert(t);
+                    }
+                } else {
+                    targets.insert(t);
+                }
             }
         }
     }
@@ -536,11 +562,15 @@ pub fn disassemble_section_frozen_lines(
             let mut text = d.text.clone();
             let mut relabeled = false;
             if let Some(t) = last_hex_in_text(&text) {
-                let hexs = format!("0x{t:x}");
-                if let Some(pos) = text.rfind(&hexs) {
-                    if !text[..pos].trim_end().ends_with('-') {
-                        text.replace_range(pos..pos + hexs.len(), &format!("L_{t:x}"));
-                        relabeled = true;
+                let allow_relabel =
+                    !is_warpsync_collective_text(&d.text) || targets.contains(&t);
+                if allow_relabel {
+                    let hexs = format!("0x{t:x}");
+                    if let Some(pos) = text.rfind(&hexs) {
+                        if !text[..pos].trim_end().ends_with('-') {
+                            text.replace_range(pos..pos + hexs.len(), &format!("L_{t:x}"));
+                            relabeled = true;
+                        }
                     }
                 }
             }
@@ -1470,6 +1500,7 @@ fn schedule_directive_kernel_pre(
             for insn in insns_with_ctrl.iter_mut() {
                 let abs_imm_branch = insn.opcode == "BRA"
                     || insn.opcode == "BSSY"
+                    || (insn.opcode == "WARPSYNC" && insn.opcode_full.contains("COLLECTIVE"))
                     || ((insn.opcode == "BRX" || insn.opcode == "BRXU")
                         && insn.operands.len() == 1);
                 for op in insn.operands.iter_mut() {
@@ -2820,4 +2851,147 @@ pub fn legality_report_for_sass(
     })?;
 
     Ok(reports)
+}
+
+#[cfg(test)]
+mod warpsync_frozen_label_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn warpsync_collective_disassemble_frozen_emits_label_and_relocates_plus_0x20() {
+        let table = IsaTable::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tables/sm120.json"),
+        )
+        .expect("load sm120 table");
+        let index = DecodeIndex::build(&table);
+
+        // 1. Assemble a frozen SM120 kernel containing WARPSYNC.COLLECTIVE R81, L_after
+        //    and WARPSYNC.ALL.COLLECTIVE L_after2.
+        let seed_sass = "\
+.entry ws_reloc_test
+    .reg R0-R95
+    .regcount 96
+    [B------:R-:W-:Y:S01] MOV R81, 0xffffffff ;
+    [B------:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, L_after ;
+    [B------:R-:W0:Y:S02] SHFL.IDX P5, R53, R66, R67, R80 ;
+    [B0-----:R-:W-:-:S05] ENDCOLLECTIVE ;
+L_after:  [B------:R-:W-:Y:S01] MOV R66, R57 ;
+    [B------:R-:W-:-:S05] WARPSYNC.ALL.COLLECTIVE L_after2 ;
+    [B------:R-:W-:-:S05] ENDCOLLECTIVE ;
+L_after2:  [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+        let opts_standalone = AsmOptions {
+            template_bytes: None,
+            eiattr_bytes: None,
+            only_kernel: None,
+            mercury_stub: None,
+            allow_regcount_change: false,
+            allow_stale_metadata: false,
+            relocate_metadata: true,
+            driver_abi: 13,
+            verbose: false,
+            output_label: None,
+        };
+        let seed_res = assemble_directive_to_bytes(&table, seed_sass, &opts_standalone)
+            .expect("assemble seed cubin");
+        let seed_cubin = CubinFile::from_bytes(seed_res.cubin_bytes.clone()).unwrap();
+        let seed_text = seed_cubin.text_bytes(0).unwrap();
+        let orig_ws_word = u128::from_le_bytes(seed_text[0x10..0x20].try_into().unwrap());
+        let orig_ws_all_word = u128::from_le_bytes(seed_text[0x50..0x60].try_into().unwrap());
+
+        // 2. disassemble --frozen MUST emit symbolic L_40 and L_70 (no raw numeric targets!)
+        let dis_kernels = disassemble_frozen_kernels(
+            &seed_res.cubin_bytes,
+            &table,
+            &index,
+            None,
+            false,
+            false,
+        )
+        .expect("disassemble --frozen");
+        assert_eq!(dis_kernels.len(), 1);
+        let frozen = &dis_kernels[0].1;
+        assert!(
+            frozen.contains("WARPSYNC.COLLECTIVE R81, L_40 ;"),
+            "expected symbolic L_40 on WARPSYNC.COLLECTIVE:\n{frozen}"
+        );
+        assert!(
+            frozen.contains("L_40:  [") && !frozen.contains("WARPSYNC.COLLECTIVE R81, 0x40"),
+            "expected L_40 label definition and no raw numeric target:\n{frozen}"
+        );
+        assert!(
+            frozen.contains("WARPSYNC.ALL.COLLECTIVE L_70 ;") && frozen.contains("L_70:  ["),
+            "expected symbolic L_70 on WARPSYNC.ALL.COLLECTIVE:\n{frozen}"
+        );
+
+        // 3. Insert 2 prologue UMOV instructions (+0x20 B) like sasskit l2-policy:evict-first
+        let prologue = "\
+    [B------:R-:W-:Y:S01] UMOV UR24, URZ ;
+    [B------:R-:W-:-:S13] UMOV UR25, 0x12f00000 ;
+";
+        let anchor = "    [B------:R-:W-:Y:S01] MOV R81, 0xffffffff ;";
+        assert!(frozen.contains(anchor), "missing anchor in frozen sass:\n{frozen}");
+        let shifted_sass = frozen.replacen(anchor, &format!("{prologue}{anchor}"), 1);
+
+        // 4. Re-assemble with template cubin and verify clean +0x20 relocation
+        let opts_tpl = AsmOptions {
+            template_bytes: Some(&seed_res.cubin_bytes),
+            eiattr_bytes: None,
+            only_kernel: Some("ws_reloc_test"),
+            mercury_stub: None,
+            allow_regcount_change: false,
+            allow_stale_metadata: false,
+            relocate_metadata: true,
+            driver_abi: 13,
+            verbose: false,
+            output_label: None,
+        };
+        let reloc_res = assemble_directive_to_bytes(&table, &shifted_sass, &opts_tpl)
+            .expect("re-assemble relocated cubin");
+        let reloc_cubin = CubinFile::from_bytes(reloc_res.cubin_bytes.clone()).unwrap();
+        let reloc_text = reloc_cubin.text_bytes(0).unwrap();
+        let reloc_ws_word = u128::from_le_bytes(reloc_text[0x30..0x40].try_into().unwrap());
+        let reloc_ws_all_word = u128::from_le_bytes(reloc_text[0x70..0x80].try_into().unwrap());
+        assert_eq!(
+            reloc_ws_word, orig_ws_word,
+            "PC-relative WARPSYNC.COLLECTIVE word must be identical after +0x20 shift"
+        );
+        assert_eq!(
+            reloc_ws_all_word, orig_ws_all_word,
+            "PC-relative WARPSYNC.ALL.COLLECTIVE word must be identical after +0x20 shift"
+        );
+
+        // 5. Re-disassemble relocated cubin: targets must now be L_60 and L_90!
+        let dis_reloc = disassemble_frozen_kernels(
+            &reloc_res.cubin_bytes,
+            &table,
+            &index,
+            None,
+            false,
+            false,
+        )
+        .expect("re-disassemble relocated cubin");
+        let frozen_reloc = &dis_reloc[0].1;
+        assert!(
+            frozen_reloc.contains("WARPSYNC.COLLECTIVE R81, L_60 ;")
+                && frozen_reloc.contains("L_60:  ["),
+            "expected relocated L_60:\n{frozen_reloc}"
+        );
+        assert!(
+            frozen_reloc.contains("WARPSYNC.ALL.COLLECTIVE L_90 ;")
+                && frozen_reloc.contains("L_90:  ["),
+            "expected relocated L_90:\n{frozen_reloc}"
+        );
+
+        // 6. Legality report must have 0 warpsync_collective_targets errors on relocated kernel
+        let reps = legality_report_for_sass(&table, &index, frozen_reloc, None)
+            .expect("legality report");
+        assert!(
+            reps[0].get("warpsync_collective_targets").is_none(),
+            "relocated kernel must have 0 WARPSYNC.COLLECTIVE target hazards: {}",
+            reps[0]
+        );
+    }
 }

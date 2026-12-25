@@ -194,3 +194,58 @@ fn retired_six_mixed_key_canonical_words_still_decode_vendor_true() {
         assert_eq!(cubit::printer::to_sass_lossless(&d), want);
     }
 }
+
+#[test]
+fn warpsync_collective_symbolic_label_disasm_and_relocation_plus_0x20() {
+    use cubit::pipeline::{assemble_directive_to_bytes, disassemble_frozen_kernels, AsmOptions};
+
+    let (t, idx) = load120();
+    let src = "\
+.entry ws_sym_test
+    .reg R0-R95
+    .regcount 96
+    [B------:R-:W-:Y:S01] MOV R81, 0xffffffff ;
+    [B------:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, L_target ;
+    [B------:R-:W0:Y:S02] SHFL.IDX P5, R53, R66, R67, R80 ;
+    [B0-----:R-:W-:-:S05] ENDCOLLECTIVE ;
+L_target:  [B------:R-:W-:Y:S01] MOV R66, R57 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+";
+    let opts = AsmOptions {
+        template_bytes: None,
+        eiattr_bytes: None,
+        only_kernel: None,
+        mercury_stub: None,
+        allow_regcount_change: false,
+        allow_stale_metadata: false,
+        relocate_metadata: true,
+        driver_abi: 13,
+        verbose: false,
+        output_label: None,
+    };
+    let assembled = assemble_directive_to_bytes(&t, src, &opts).unwrap();
+    let frozen = &disassemble_frozen_kernels(&assembled.cubin_bytes, &t, &idx, None, false, false)
+        .unwrap()[0]
+        .1;
+    assert!(frozen.contains("WARPSYNC.COLLECTIVE R81, L_40 ;"), "{frozen}");
+    assert!(frozen.contains("L_40:  ["), "{frozen}");
+
+    // Insert 2 prologue instructions (+0x20 B) and re-assemble
+    let with_prologue = frozen.replacen(
+        "    [B------:R-:W-:Y:S01] MOV R81, 0xffffffff ;",
+        "    [B------:R-:W-:Y:S01] UMOV UR24, URZ ;\n    [B------:R-:W-:-:S13] UMOV UR25, 0x12f00000 ;\n    [B------:R-:W-:Y:S01] MOV R81, 0xffffffff ;",
+        1,
+    );
+    let opts_reloc = AsmOptions {
+        template_bytes: Some(&assembled.cubin_bytes),
+        only_kernel: Some("ws_sym_test"),
+        ..opts
+    };
+    let relocated = assemble_directive_to_bytes(&t, &with_prologue, &opts_reloc).unwrap();
+    let frozen2 = &disassemble_frozen_kernels(&relocated.cubin_bytes, &t, &idx, None, false, false)
+        .unwrap()[0]
+        .1;
+    assert!(frozen2.contains("WARPSYNC.COLLECTIVE R81, L_60 ;"), "{frozen2}");
+    assert!(frozen2.contains("L_60:  ["), "{frozen2}");
+}

@@ -582,6 +582,22 @@ fn format_report_inner(
             }))
             .collect::<Vec<_>>());
     }
+    let ws_targets = warpsync_collective_target_hazards(insns);
+    if !ws_targets.is_empty() {
+        line["warpsync_collective_targets"] = json!(ws_targets
+            .into_iter()
+            .map(|f| json!({
+                "severity": "error",
+                "at": f.at,
+                "pc": format!("0x{:x}", f.pc),
+                "target": f.target.map(|t| if t < 0 { format!("-0x{:x}", t.unsigned_abs()) } else { format!("0x{t:x}") }),
+                "endcollective_pc": f.endcollective_pc.map(|p| format!("0x{p:x}")),
+                "reason": f.reason,
+                "text": text(insns, f.at),
+                "note": "P0 SM120 silicon trap: WARPSYNC.COLLECTIVE target must resolve to a valid 16B-aligned instruction PC >= pc + 0x10 (and strictly after its closing ENDCOLLECTIVE); stale targets throw CUDA_ERROR_ILLEGAL_INSTRUCTION (715)",
+            }))
+            .collect::<Vec<_>>());
+    }
     let uset_hits = rd13_usetmaxreg_lint(insns, &dep_table.arch, None);
     if !uset_hits.is_empty() {
         line["usetmaxreg_ungated_inc"] = json!(uset_hits);
@@ -2537,6 +2553,125 @@ pub fn arch_illegal_trap715(insns: &[Instruction], arch: &str) -> Vec<(usize, &'
     out
 }
 
+/// P0 Soundness finding for a `WARPSYNC.COLLECTIVE` instruction whose PC-relative target
+/// is unresolved, misaligned, out-of-section, `< pc + 0x10`, or lands on/before its closing
+/// `ENDCOLLECTIVE` (throws `CUDA_ERROR_ILLEGAL_INSTRUCTION (715)` on live SM120 silicon).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarpsyncTargetFinding {
+    pub at: usize,
+    pub pc: u32,
+    pub target: Option<i64>,
+    pub endcollective_pc: Option<u32>,
+    pub reason: &'static str,
+}
+
+/// P0 Soundness Linter: verify every live `WARPSYNC.COLLECTIVE` target points to a valid
+/// in-section 16B-aligned instruction PC `>= pc + 0x10` (and strictly past its closing
+/// straight-line `ENDCOLLECTIVE` when present).
+pub fn warpsync_collective_target_hazards(insns: &[Instruction]) -> Vec<WarpsyncTargetFinding> {
+    use crate::ir::Operand;
+    let addr_of = |idx: usize| -> u32 {
+        if insns[idx].addr > 0 || idx == 0 {
+            insns[idx].addr
+        } else {
+            (idx * 16) as u32
+        }
+    };
+    let valid_pcs: std::collections::BTreeSet<u32> = (0..insns.len()).map(&addr_of).collect();
+    let mut out = Vec::new();
+    for (i, ins) in insns.iter().enumerate() {
+        if crate::sync_class::never_executes(ins) || ins.opcode != "WARPSYNC" {
+            continue;
+        }
+        let is_collective = ins.opcode_full.contains("COLLECTIVE")
+            || ins.modifiers.iter().any(|m| m == ".COLLECTIVE");
+        if !is_collective {
+            continue;
+        }
+        let pc = addr_of(i);
+        // Locate closing ENDCOLLECTIVE in the immediate straight-line collective region (if any).
+        let mut endcollective_pc: Option<u32> = None;
+        for j in (i + 1)..insns.len().min(i + 17) {
+            let opj = insns[j].opcode.as_str();
+            if opj == "ENDCOLLECTIVE" {
+                endcollective_pc = Some(addr_of(j));
+                break;
+            }
+            if matches!(
+                opj,
+                "WARPSYNC" | "EXIT" | "RET" | "BRA" | "BRX" | "BRXU" | "JMP" | "JMX" | "JMXU"
+            ) {
+                break;
+            }
+        }
+        let raw_target: Option<i64> = match ins.operands.last() {
+            Some(Operand::BranchTarget(t)) => Some(*t as i64),
+            Some(Operand::Imm32(v)) => Some(*v),
+            Some(Operand::Imm64(v)) => Some(*v as i64),
+            Some(Operand::Label(_)) => {
+                out.push(WarpsyncTargetFinding {
+                    at: i,
+                    pc,
+                    target: None,
+                    endcollective_pc,
+                    reason: "warpsync_collective_unresolved_label",
+                });
+                continue;
+            }
+            _ => {
+                out.push(WarpsyncTargetFinding {
+                    at: i,
+                    pc,
+                    target: None,
+                    endcollective_pc,
+                    reason: "warpsync_collective_missing_target",
+                });
+                continue;
+            }
+        };
+        let Some(rt) = raw_target else { continue };
+        if rt < 0 || rt > u32::MAX as i64 {
+            out.push(WarpsyncTargetFinding {
+                at: i,
+                pc,
+                target: Some(rt),
+                endcollective_pc,
+                reason: "warpsync_collective_target_out_of_range",
+            });
+            continue;
+        }
+        let t = rt as u32;
+        if t < pc.saturating_add(0x10) {
+            out.push(WarpsyncTargetFinding {
+                at: i,
+                pc,
+                target: Some(rt),
+                endcollective_pc,
+                reason: "warpsync_collective_target_before_next_pc",
+            });
+        } else if t % 16 != 0 || !valid_pcs.contains(&t) {
+            out.push(WarpsyncTargetFinding {
+                at: i,
+                pc,
+                target: Some(rt),
+                endcollective_pc,
+                reason: "warpsync_collective_target_invalid_pc",
+            });
+        } else if let Some(ec_pc) = endcollective_pc {
+            if t <= ec_pc {
+                out.push(WarpsyncTargetFinding {
+                    at: i,
+                    pc,
+                    target: Some(rt),
+                    endcollective_pc: Some(ec_pc),
+                    reason: "warpsync_collective_target_before_endcollective",
+                });
+            }
+        }
+    }
+    out
+}
+
 /// RD13 `USETMAXREG` ungated spin-wait (`+21..44 W` leak) & `3-WG CTAPOOL = 504` cap verifier.
 pub fn rd13_usetmaxreg_lint(
     insns: &[Instruction],
@@ -3522,6 +3657,7 @@ pub fn compare(seed: &Value, candidate: &Value) -> Difference {
         "utccp_to_ldtm_raw",
         "tcgen05_2cta_hazards",
         "arch_illegal_trap715",
+        "warpsync_collective_targets",
         "bar0_partial_count",
         "expect_tx_20bit",
         "bar_defer_blocking_slip_past",
@@ -3581,4 +3717,93 @@ pub fn difference_json(kernel: &str, d: &Difference) -> Value {
         "new": list(&d.new),
         "closer": list(&d.closer),
     })
+}
+
+#[cfg(test)]
+mod warpsync_target_tests {
+    use super::*;
+    use crate::dep_stall::DepLatTable;
+    use crate::sass_file::parse_sass_file_str_strict;
+    use std::path::Path;
+
+    fn parse_k(src: &str) -> Vec<Instruction> {
+        parse_sass_file_str_strict(src)
+            .expect("parse")
+            .kernels
+            .into_iter()
+            .next()
+            .unwrap()
+            .instructions
+    }
+
+    #[test]
+    fn warpsync_collective_target_check_and_compare() {
+        let dt = DepLatTable::from_json(
+            &std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tables/dep_latency_sm120.json"))
+                .unwrap(),
+        )
+        .unwrap();
+
+        // Clean symbolic target strictly after ENDCOLLECTIVE (pc=0x20, ec=0x40, target=0x50)
+        let clean = parse_k(
+            ".entry k\n\
+             [B------:R-:W-:Y:S01] UMOV UR24, URZ ;\n\
+             [B------:R-:W-:-:S13] UMOV UR25, 0x12f00000 ;\n\
+             [B------:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, L_50 ;\n\
+             [B------:R-:W0:Y:S02] SHFL.IDX P5, R53, R66, R67, R80 ;\n\
+             [B0-----:R-:W-:-:S05] ENDCOLLECTIVE ;\n\
+             L_50:  [B------:R-:W-:Y:S01] MOV R66, R57 ;\n\
+             [B------:R-:W-:-:S05] EXIT ;\n\
+             .endentry\n",
+        );
+        assert!(warpsync_collective_target_hazards(&clean).is_empty());
+
+        // Swarm-6A P0 trap: stale numeric target 0x30 after +0x20 prologue (points to SHFL before ENDCOLLECTIVE@0x40)
+        let stale_before_ec = parse_k(
+            ".entry k\n\
+             [B------:R-:W-:Y:S01] UMOV UR24, URZ ;\n\
+             [B------:R-:W-:-:S13] UMOV UR25, 0x12f00000 ;\n\
+             [B------:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, 0x30 ;\n\
+             [B------:R-:W0:Y:S02] SHFL.IDX P5, R53, R66, R67, R80 ;\n\
+             [B0-----:R-:W-:-:S05] ENDCOLLECTIVE ;\n\
+             [B------:R-:W-:Y:S01] MOV R66, R57 ;\n\
+             [B------:R-:W-:-:S05] EXIT ;\n\
+             .endentry\n",
+        );
+        let h_ec = warpsync_collective_target_hazards(&stale_before_ec);
+        assert_eq!(h_ec.len(), 1);
+        assert_eq!(h_ec[0].reason, "warpsync_collective_target_before_endcollective");
+
+        // Compare must fail closed when candidate introduces a corrupted WARPSYNC.COLLECTIVE target
+        let rep_clean = report("k", &clean, None, &dt);
+        let rep_bad = report("k", &stale_before_ec, None, &dt);
+        assert!(rep_clean.get("warpsync_collective_targets").is_none());
+        assert_eq!(rep_bad["warpsync_collective_targets"].as_array().unwrap().len(), 1);
+        let diff = compare(&rep_clean, &rep_bad);
+        assert!(!diff.is_clean(), "legality::compare must fail closed on stale WARPSYNC.COLLECTIVE target");
+        assert!(diff.new.iter().any(|f| f.list == "warpsync_collective_targets"));
+
+        // Target < pc + 0x10 (self or backward) -> error
+        let backward = parse_k(
+            ".entry k\n\
+             [B------:R-:W-:Y:S01] MOV R1, 0x1 ;\n\
+             [B------:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, 0x10 ;\n\
+             [B------:R-:W-:-:S05] EXIT ;\n\
+             .endentry\n",
+        );
+        let h_bw = warpsync_collective_target_hazards(&backward);
+        assert_eq!(h_bw.len(), 1);
+        assert_eq!(h_bw[0].reason, "warpsync_collective_target_before_next_pc");
+
+        // Misaligned / out-of-section PC -> error
+        let oob = parse_k(
+            ".entry k\n\
+             [B------:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, 0x900 ;\n\
+             [B------:R-:W-:-:S05] EXIT ;\n\
+             .endentry\n",
+        );
+        let h_oob = warpsync_collective_target_hazards(&oob);
+        assert_eq!(h_oob.len(), 1);
+        assert_eq!(h_oob[0].reason, "warpsync_collective_target_invalid_pc");
+    }
 }
