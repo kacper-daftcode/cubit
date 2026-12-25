@@ -4,6 +4,16 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## Unreleased — 2026-12-25 (RT3A P0/P1/WARN remediation: `isa13` `LDG_R_dARI` `SM,STRONG` `LTC*` vendor, `TRAP_715` encoder enforcement, `legality::compare` & RD12/RD13/LDS-WAR soundness fixes)
+
+- **Re-vendor `blackwell-isa` `b570f79efa94` & fix RT3A-01/02/03/07/08/09/14 defects** (`tables/sm*.json.gz`, `tables/SOURCE.json`, `tables/cost_sm103a.json`, `src/table.rs`, `src/encoder.rs`, `src/legality.rs`, `tests/cr25_rd10_rd13_silicon_laws.rs`, `tests/bug234_ffma2_parity.rs`, `tests/encoding.rs`, re-pinned `tests/bug*.rs`):
+  - **RT3A-01 & RT3A-14:** Vendors `blackwell-isa@b570f79efa94` (`sm120`: `39,052`, `sm103a`: `38,987`, `sm100a`: `38,807`) closing symmetric `LDG_R_dARI` (`0x0981`) `{128,64,32},E,LTC{64B,128B,256B},SM,STRONG` (`glm54_loop_boundary_sm120.cubin` `roundtrip-strict` `0 __raw__`, `100% PASS`) and fixes stale `credux_max_ops_per_cy_sm` (`1.55 -> 0.4906`) in `tables/cost_sm103a.json`.
+  - **RT3A-02 (P0):** Adds `bar_defer_blocking_slip_past` and `usetmaxreg_ungated_inc` (`severity == "error"`) to `legality::compare()` fail-closed regression gates.
+  - **RT3A-03 (P0):** Parses `"silicon_status"` on key & mod-group entries (`src/table.rs`) and enforces fail-closed refusal in `encode_instruction_inner` whenever `silicon_status` starts with `"TRAP_715"` (refusing `FFMA2` on `sm120` in `cubit encode` and `cubit asm` while preserving `DecodeIndex::decode` / `cubit disassemble` for forensic auditing).
+  - **RT3A-07 (P1):** Fixes `rd12_tma_smem_partition_check` so `resolve_addr` returns `None` on dynamic/unknown `base_reg` or `ur_reg` (never falling through to `Some(offset)`/`Some(0)`) and only flags when `dyn_smem_bytes >= split_bytes` or resolved addresses explicitly prove `>= split_bytes` SMEM.
+  - **RT3A-08 (P1):** Fixes `rd13_usetmaxreg_lint` to classify only strictly backward branches (`target <= i`) as ungated spin-wait loops (removing the `|| j <= i + 2` forward-branch false positive).
+  - **RT3A-09 (P1):** Fixes `unwaited_lds_addr_overwrites` to account for in-order MIO batch coalescing when a later unguarded `LDS` in the same basic block arms `read_bar`/`write_bar` that is waited on before the address GPR overwrite.
+
 ## Unreleased — 2026-12-25 (RD10–RD13 silicon laws `cr22..cr25`, vendored `isa13`, cost/dep-latency bug fixes, & P0 soundness guards, A133)
 
 - **Vendor `blackwell-isa` `isa13` (`31d7864221f0`), close RD10–RD13 cost/dep-latency bugs, and add RD10–RD13 P0 legality/soundness guards** (`tables/sm*.json.gz`, `tables/SOURCE.json`, `tables/cost_{sm120,sm103a}.json`, `tables/dep_latency_{sm120,sm103a}.json`, `src/legality.rs`, `src/sched.rs`, `src/dep_stall.rs`, `src/sync_class.rs`, `src/reg_liveness.rs`, `src/scheduling_pass.rs`, `src/parser.rs`, `src/printer.rs`, `tests/cr25_rd10_rd13_silicon_laws.rs`, A133):

@@ -2087,10 +2087,14 @@ pub fn unwaited_lds_addr_overwrites(insns: &[Instruction]) -> Vec<LdsAddrWarFind
                 }
             });
             if let Some(r) = addr_reg {
-                let wb = ins.ctrl.write_bar;
-                let rb = ins.ctrl.read_bar;
-                let mut waited_wb = false;
-                let mut waited_rb = false;
+                let mut armed_bars: u8 = 0;
+                if ins.ctrl.write_bar < 6 {
+                    armed_bars |= 1u8 << ins.ctrl.write_bar;
+                }
+                if ins.ctrl.read_bar < 6 {
+                    armed_bars |= 1u8 << ins.ctrl.read_bar;
+                }
+                let mut drained = false;
                 for (j, succ) in insns.iter().enumerate().skip(i + 1) {
                     if targets.contains(&succ.addr) {
                         break;
@@ -2100,14 +2104,18 @@ pub fn unwaited_lds_addr_overwrites(insns: &[Instruction]) -> Vec<LdsAddrWarFind
                     }
                     // Only an unguarded wait guarantees draining the barrier on all active lanes;
                     // ignore guarded `@P0 [Bx]` / `@UP0 [Bx]` waits that may not execute.
-                    if succ.guard.as_ref().is_none_or(|g| g.pred >= 7) {
-                        if wb < 6 && (((succ.ctrl.wait_mask >> wb) & 1 != 0) || depbar_waits_sb(succ, wb)) {
-                            waited_wb = true;
+                    let unguarded = succ.guard.as_ref().is_none_or(|g| g.pred >= 7);
+                    if unguarded && armed_bars != 0 {
+                        for sb in 0..6u8 {
+                            if (armed_bars & (1u8 << sb)) != 0
+                                && (((succ.ctrl.wait_mask >> sb) & 1 != 0)
+                                    || depbar_waits_sb(succ, sb))
+                            {
+                                drained = true;
+                                break;
+                            }
                         }
-                        if rb < 6 && (((succ.ctrl.wait_mask >> rb) & 1 != 0) || depbar_waits_sb(succ, rb)) {
-                            waited_rb = true;
-                        }
-                        if waited_wb || waited_rb {
+                        if drained {
                             break;
                         }
                     }
@@ -2124,6 +2132,18 @@ pub fn unwaited_lds_addr_overwrites(insns: &[Instruction]) -> Vec<LdsAddrWarFind
                         || matches!(succ.opcode.as_str(), "MEMBAR" | "FENCE")
                     {
                         break;
+                    }
+                    // RT3A-09 (P1): in-order MIO batch coalescing — an unguarded later `LDS` in
+                    // the same basic block (before any overwrite, branch, or barrier) enters the
+                    // MIO/LSU FIFO strictly after `ins`; waiting on its `read_bar` or `write_bar`
+                    // before the address overwrite drains `ins` as well.
+                    if unguarded && succ.opcode == "LDS" {
+                        if succ.ctrl.write_bar < 6 {
+                            armed_bars |= 1u8 << succ.ctrl.write_bar;
+                        }
+                        if succ.ctrl.read_bar < 6 {
+                            armed_bars |= 1u8 << succ.ctrl.read_bar;
+                        }
                     }
                 }
             }
@@ -2554,12 +2574,14 @@ pub fn rd13_usetmaxreg_lint(
         }
 
         // Check if followed within 4 instructions by a tight retry `BRA.U !UPx` / `@!UPx BRA` loop.
+        // RT3A-08 (P1): strictly require a backward loop branch (`target <= i`); never classify
+        // forward branches as spin-wait loops.
         let has_retry_bra = insns
             .iter()
             .enumerate()
             .skip(i + 1)
             .take(4)
-            .any(|(j, succ)| {
+            .any(|(_, succ)| {
                 if succ.opcode != "BRA" {
                     return false;
                 }
@@ -2574,7 +2596,7 @@ pub fn rd13_usetmaxreg_lint(
                 let jumps_back = succ.operands.iter().any(|o| match *o {
                     Operand::BranchTarget(a) => addr_to_idx.get(&a).is_some_and(|&t| t <= i),
                     _ => false,
-                }) || j <= i + 2;
+                });
                 matches_up && jumps_back
             });
 
@@ -2816,23 +2838,19 @@ pub fn rd12_tma_smem_partition_check(
             continue;
         }
 
+        // RT3A-07 (P1): strictly return `None` whenever `base_reg` or `ur_reg` is dynamic/unknown
+        // (never fall through to `Some(offset)` / `Some(0)`).
         let resolve_addr = |op: &Operand, rc: &std::collections::HashMap<(bool, u8), i64>| -> Option<u64> {
             if let Operand::Addr { base_reg, ur_reg, offset, .. } = *op {
-                let b = base_reg
-                    .map(|r| if r == 255 { Some(0) } else { rc.get(&(false, r)).copied() })
-                    .unwrap_or(Some(0));
-                let u = ur_reg
-                    .map(|r| if r == 255 { Some(0) } else { rc.get(&(true, r)).copied() })
-                    .unwrap_or(Some(0));
-                // Even if base register is dynamic (e.g. thread lane offset inside a tile),
-                // an explicit large immediate offset (`>= 0` with `offset` known) still identifies
-                // the partition when base is known or zero/tile-relative.
-                let sum = match (b, u) {
-                    (Some(bv), Some(uv)) => bv + uv + offset,
-                    (_, Some(uv)) if offset != 0 || uv != 0 => uv + offset,
-                    (Some(bv), _) if offset != 0 || bv != 0 => bv + offset,
-                    _ => offset,
+                let b = match base_reg {
+                    None | Some(255) => 0i64,
+                    Some(r) => *rc.get(&(false, r))?,
                 };
+                let u = match ur_reg {
+                    None | Some(255) => 0i64,
+                    Some(r) => *rc.get(&(true, r))?,
+                };
+                let sum = b.checked_add(u)?.checked_add(offset)?;
                 if sum >= 0 {
                     return Some(sum as u64);
                 }
@@ -2879,6 +2897,11 @@ pub fn rd12_tma_smem_partition_check(
                         warp_ops.push((i, false, addr));
                     }
                 }
+                for (is_u, r) in sp::dest_regs_plain(ins) {
+                    if r < 255 {
+                        reg_consts.remove(&(is_u, r as u8));
+                    }
+                }
             }
             _ => {
                 for (is_u, r) in sp::dest_regs_plain(ins) {
@@ -2888,6 +2911,19 @@ pub fn rd12_tma_smem_partition_check(
                 }
             }
         }
+    }
+
+    // RT3A-07 (P1): only flag when `dyn_smem_bytes` is known `>= split_bytes` OR resolved SMEM
+    // addresses explicitly prove `>= split_bytes` SMEM residency.
+    let proven_ge_split = match dyn_smem_bytes {
+        Some(sz) => (sz as u64) >= split_mask,
+        None => async_ops
+            .iter()
+            .chain(warp_ops.iter())
+            .any(|&(_, _, addr)| addr >= split_mask),
+    };
+    if !proven_ge_split {
+        return Vec::new();
     }
 
     let mut out = Vec::new();
@@ -3488,6 +3524,8 @@ pub fn compare(seed: &Value, candidate: &Value) -> Difference {
         "arch_illegal_trap715",
         "bar0_partial_count",
         "expect_tx_20bit",
+        "bar_defer_blocking_slip_past",
+        "usetmaxreg_ungated_inc",
     ] {
         let count_errors = |v: &Value| -> u64 {
             v[p0_list]
@@ -3509,8 +3547,19 @@ pub fn compare(seed: &Value, candidate: &Value) -> Difference {
                 candidate: Some(cc),
                 text: candidate[p0_list]
                     .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|f| f["text"].as_str().or_else(|| f["umemsets_text"].as_str()).or_else(|| f["utccp_text"].as_str()).or_else(|| f["partial_text"].as_str()))
+                    .and_then(|a| {
+                        a.iter()
+                            .find(|f| f["severity"].as_str().unwrap_or("error") == "error")
+                            .or_else(|| a.first())
+                    })
+                    .and_then(|f| {
+                        f["text"]
+                            .as_str()
+                            .or_else(|| f["bar_text"].as_str())
+                            .or_else(|| f["umemsets_text"].as_str())
+                            .or_else(|| f["utccp_text"].as_str())
+                            .or_else(|| f["partial_text"].as_str())
+                    })
                     .unwrap_or("")
                     .to_string(),
             });

@@ -33,7 +33,7 @@ fn cr20_urf_128b_quad_port_supersedes_64b_pair_on_sm120_and_sm103a() {
     let raw_src: Value = serde_json::from_str(&std::fs::read_to_string(SOURCE_PATH).unwrap()).unwrap();
     assert_eq!(
         raw_src["base_revision"].as_str(),
-        Some("31d7864221f06ceef1eb2b9abf53abad384cb7cb"),
+        Some("b570f79efa9424686bda309b8c22ef171a7c459c"),
         "SOURCE.json must pin canonical blackwell-isa@ecdfa298 (supersedes isa11 r4 C1)"
     );
 

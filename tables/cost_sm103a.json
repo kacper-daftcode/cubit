@@ -66,7 +66,7 @@
  },
  "ceilings_smsp_ipc": {
   "b300_upper_192k_penalty_cy": 0.0,
-  "credux_max_ops_per_cy_sm": 1.55,
+  "credux_max_ops_per_cy_sm": 0.4906,
   "ffma2_hfma2_overlap": 0.0,
   "ffma2_imad_overlap": 0.0,
   "ffma2_mufu_ex2_overlap": 1.85,

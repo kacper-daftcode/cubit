@@ -3515,8 +3515,45 @@ fn encode_instruction_inner(
                  immediates (value<<6 / value<<2), e.g. \
                  `UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x80, 0x8`");
         }
+        // RT3A-03 (P0): if any candidate key carries a `"TRAP_715*"` silicon_status quarantine,
+        // surface the Trap-715 refusal prominently even when operand suffixes also mismatched.
+        for (k, mg) in &candidates {
+            if let Some(status) = table.silicon_status_for(k, mg) {
+                if status.starts_with("TRAP_715") {
+                    return format!(
+                        "encode error at {}: instruction `{}` (key `{}`, mod_group `{}`) is quarantined on sm_{} \
+                         with silicon_status `{}` (throws unconditional CUDA_ERROR_ILLEGAL_INSTRUCTION / Trap 715 \
+                         on physical silicon; retained for decode-only forensic auditing)",
+                        insn.raw_text.trim(),
+                        insn.opcode_full,
+                        k,
+                        mg,
+                        table.target_sm(),
+                        status,
+                    );
+                }
+            }
+        }
         msg
     })?;
+    // RT3A-03 (P0): fail-closed enforcement of `"silicon_status": "TRAP_715*"` quarantines on byte
+    // production (covers `cubit encode`, `cubit asm`, `cubit asm-text`, `cubit::assemble`, etc.;
+    // `DecodeIndex::decode` / `cubit disassemble` remain available for forensic auditing).
+    if let Some(status) = table.silicon_status_for(selected_key, selected_mg) {
+        if status.starts_with("TRAP_715") {
+            anyhow::bail!(
+                "encode error at {}: instruction `{}` (key `{}`, mod_group `{}`) is quarantined on sm_{} \
+                 with silicon_status `{}` (throws unconditional CUDA_ERROR_ILLEGAL_INSTRUCTION / Trap 715 \
+                 on physical silicon; retained for decode-only forensic auditing)",
+                insn.raw_text.trim(),
+                insn.opcode_full,
+                selected_key,
+                selected_mg,
+                table.target_sm(),
+                status,
+            );
+        }
+    }
     if let Some(k64) = &aruri64_key_present {
         if !selected_key.contains("ARURI64") {
             anyhow::bail!(

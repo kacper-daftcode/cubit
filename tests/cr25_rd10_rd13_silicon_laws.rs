@@ -239,6 +239,8 @@ fn rd10_rd13_cost_table_bug_fixes_and_constants() {
     assert_eq!(raw103["smem_broadcast_and_banks"]["lds64_bcast32_b_per_cy"].as_f64(), Some(254.51));
     assert_eq!(raw103["tma_engines"]["g2s_b_per_cy_sm"].as_f64(), Some(125.9));
     assert_eq!(raw103["usetmaxreg"]["three_wg_ctapool_cap"].as_u64(), Some(504));
+    // RT3A-14: stale credux_max_ops_per_cy_sm fixed 1.55 -> 0.4906
+    assert_eq!(raw103["ceilings_smsp_ipc"]["credux_max_ops_per_cy_sm"].as_f64(), Some(0.4906));
 
     // UFHADD & UFHFMA obey 128b-quad URF law on SM120, UF2FP on SM103a:
     assert!(is_udp_alu_or_mov("UFHADD"));
@@ -386,19 +388,19 @@ fn rd10_rd13_p0_legality_guards_unit_verification() {
     assert!(legality::rd13_mbar_expect_tx_20bit(&tx_ok).is_empty());
 
     // 10. Dual-half SMEM checker: bit 16 (64 KiB) SM120 vs bit 17 (128 KiB) B300
-    let smem120_same = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR4, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] STS.128 [R10+0x4000], R4 ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    let smem120_same = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR4, 0x0 ;\n [B------:R-:W-:-:S01] MOV R10, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] STS.128 [R10+0x4000], R4 ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
     assert_eq!(legality::rd12_tma_smem_partition_check(&smem120_same, "sm_120", Some(98_304)).len(), 1);
-    let smem120_split = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR4, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] STS.128 [R10+0x10000], R4 ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    let smem120_split = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR4, 0x0 ;\n [B------:R-:W-:-:S01] MOV R10, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] STS.128 [R10+0x10000], R4 ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
     assert!(legality::rd12_tma_smem_partition_check(&smem120_split, "sm_120", Some(98_304)).is_empty());
 
     // On B300, 0x10000 (64 KiB SM120 cure!) STILL shares bit 17 == 0 -> MUST flag! 0x20000 clears!
-    let smem103_64k = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR6, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.G.S [UR4], [UR6] ;\n [B------:R-:W-:-:S01] LDS.128 R4, [R10+0x10000] ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    let smem103_64k = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR6, 0x0 ;\n [B------:R-:W-:-:S01] MOV R10, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.G.S [UR4], [UR6] ;\n [B------:R-:W-:-:S01] LDS.128 R4, [R10+0x10000] ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
     assert_eq!(legality::rd12_tma_smem_partition_check(&smem103_64k, "sm_103a", Some(229_376)).len(), 1);
-    let smem103_128k = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR6, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.G.S [UR4], [UR6] ;\n [B------:R-:W-:-:S01] LDS.128 R4, [R10+0x20000] ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    let smem103_128k = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR6, 0x0 ;\n [B------:R-:W-:-:S01] MOV R10, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.G.S [UR4], [UR6] ;\n [B------:R-:W-:-:S01] LDS.128 R4, [R10+0x20000] ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
     assert!(legality::rd12_tma_smem_partition_check(&smem103_128k, "sm_103a", Some(229_376)).is_empty());
 
     // Opposite-direction (W+R) inside single half is exempt on BOTH chips!
-    let smem_opp = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR4, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] LDSM.16.M88.4 R4, [R10+0x4000] ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    let smem_opp = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR4, 0x0 ;\n [B------:R-:W-:-:S01] MOV R10, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] LDSM.16.M88.4 R4, [R10+0x4000] ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
     assert!(legality::rd12_tma_smem_partition_check(&smem_opp, "sm_120", Some(98_304)).is_empty());
     assert!(legality::rd12_tma_smem_partition_check(&smem_opp, "sm_103a", Some(229_376)).is_empty());
 
@@ -421,4 +423,137 @@ fn rd10_rd13_p0_legality_guards_unit_verification() {
     assert_eq!(sb_hits.len(), 1);
     assert_eq!(sb_hits[0].bar, 5);
     assert_eq!(sb_hits[0].count, 55);
+}
+
+#[test]
+fn rt3a_remediation_guards_and_encodings() {
+    let (sm120, idx120) = load_arch("sm120");
+    let (sm103, idx103) = load_arch("sm103a");
+    let (sm100, idx100) = load_arch("sm100a");
+    let dt103 = load_dep(DEP103_PATH);
+    let parse_k = |src: &str| parse_sass_file_str_strict(src).unwrap().kernels[0].instructions.clone();
+
+    // RT3A-01: LDG_R_dARI {128,64,32},E,LTC{64B,128B,256B},SM,STRONG across sm120/sm103a/sm100a
+    // + exact witness 0x000ee2000c1ebd30_00000006100c7981 from glm54_loop_boundary_sm120.cubin.
+    for (tbl, idx) in [(&sm120, &idx120), (&sm103, &idx103), (&sm100, &idx100)] {
+        for spec in [
+            "LDG.E.LTC64B.128.STRONG.SM R12, desc[UR6][R16.64]",
+            "LDG.E.LTC128B.128.STRONG.SM R12, desc[UR6][R16.64]",
+            "LDG.E.LTC256B.128.STRONG.SM R12, desc[UR6][R16.64]",
+            "LDG.E.LTC64B.64.STRONG.SM R12, desc[UR6][R16.64+0x10]",
+            "LDG.E.LTC128B.64.STRONG.SM R12, desc[UR6][R16.64+0x10]",
+            "LDG.E.LTC256B.64.STRONG.SM R12, desc[UR6][R16.64+0x10]",
+            "LDG.E.LTC64B.STRONG.SM R12, desc[UR6][R16.64+0x20]",
+            "LDG.E.LTC128B.STRONG.SM R12, desc[UR6][R16.64+0x20]",
+            "LDG.E.LTC256B.STRONG.SM R12, desc[UR6][R16.64+0x20]",
+        ] {
+            let w = roundtrip(tbl, idx, spec);
+            assert_eq!(w & 0xfff, 0x981, "{spec}: opcode 0x981");
+        }
+    }
+    let witness: u128 = 0x000ee200_0c1ebd30_00000006_100c7981;
+    let d_wit = idx120.decode(witness, 0, &sm120).expect("witness must decode on sm120");
+    assert_eq!(d_wit.key, "LDG_R_dARI");
+    assert_eq!(d_wit.mod_group, "128,E,LTC256B,SM,STRONG");
+    let wit_text = to_sass_lossless(&d_wit);
+    assert!(wit_text.starts_with("LDG.E.LTC256B.128.STRONG.SM "), "got: {wit_text}");
+    let re_ins = parse_sass(&wit_text, 0).unwrap();
+    let re_w = encode_instruction(&re_ins, &sm120).unwrap();
+    assert_eq!(re_w & INSN_MASK, witness & INSN_MASK, "witness bit-exact roundtrip");
+
+    // RT3A-02: legality::compare fails closed when lowering B300 BAR.SYNC.DEFER_BLOCKING S08 -> S07
+    // and when introducing a usetmaxreg_ungated_inc severity=="error" finding.
+    let bar_s08 = parse_k(".entry b300_bar\n .reg R0-R7\n [B------:R-:W-:Y:S08] BAR.SYNC.DEFER_BLOCKING 0x0 ;\n [B------:R-:W-:Y:S06] MEMBAR.SC.CTA ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    let bar_s07 = parse_k(".entry b300_bar\n .reg R0-R7\n [B------:R-:W-:Y:S07] BAR.SYNC.DEFER_BLOCKING 0x0 ;\n [B------:R-:W-:Y:S06] MEMBAR.SC.CTA ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    let rep_seed = legality::report("b300_bar", &bar_s08, None, &dt103);
+    let rep_cand = legality::report("b300_bar", &bar_s07, None, &dt103);
+    let diff = legality::compare(&rep_seed, &rep_cand);
+    assert!(!diff.is_clean(), "lowering B300 BAR.SYNC.DEFER_BLOCKING S08 -> S07 MUST fail legality::compare: {diff:?}");
+    assert!(
+        diff.new.iter().any(|f| f.list == "bar_defer_blocking_slip_past"),
+        "expected bar_defer_blocking_slip_past finding in diff.new: {diff:?}"
+    );
+    // Also verify usetmaxreg_ungated_inc severity=="error" gate in compare():
+    let mut rep_uset_cand = rep_seed.clone();
+    rep_uset_cand["usetmaxreg_ungated_inc"] = serde_json::json!([{
+        "kind": "usetmaxreg_3wg_cap_504",
+        "severity": "error",
+        "at": 0,
+        "text": "USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0xb0 ;",
+    }]);
+    let diff_uset = legality::compare(&rep_seed, &rep_uset_cand);
+    assert!(!diff_uset.is_clean() && diff_uset.new.iter().any(|f| f.list == "usetmaxreg_ungated_inc"));
+
+    // RT3A-03: silicon_status="TRAP_715*" enforced fail-closed in encoder/assembler while decode stays alive.
+    let ffma2_ins = parse_sass("FFMA2 R4, R6, R8, R10", 0).unwrap();
+    let enc_err = encode_instruction(&ffma2_ins, &sm120)
+        .expect_err("FFMA2 encode MUST fail closed on sm120")
+        .to_string();
+    assert!(
+        enc_err.contains("TRAP_715"),
+        "FFMA2 sm120 refusal must cite TRAP_715: {enc_err}"
+    );
+    let asm_err = cubit::assemble("FFMA2 R4, R6, R8, R10 ;\nEXIT ;\n", 0, &sm120)
+        .expect_err("FFMA2 assemble MUST fail closed on sm120")
+        .to_string();
+    assert!(
+        asm_err.contains("TRAP_715"),
+        "FFMA2 sm120 assemble refusal must cite TRAP_715: {asm_err}"
+    );
+    // Forensic decode still succeeds on sm120!
+    let ffma2_word: u128 = 0x000fc200_0000000a_00000008_06047249;
+    let d_ffma2 = idx120.decode(ffma2_word, 0, &sm120).expect("forensic decode of FFMA2 must stay alive on sm120");
+    assert_eq!(d_ffma2.key, "FFMA2_R_R_R_R");
+    // And FFMA2 still encodes normally on sm103a!
+    let ffma2_b300 = parse_sass("FFMA2 R4, R6.F32x2.HI_LO, R8.F32, R10.F32", 0).unwrap();
+    assert!(encode_instruction(&ffma2_b300, &sm103).is_ok(), "FFMA2 must still encode on sm103a");
+
+    // RT3A-07: rd12_tma_smem_partition_check never resolves unknown base_reg/ur_reg to Some(offset)/Some(0)
+    // and only flags when dyn_smem_bytes >= split_bytes OR resolved addrs explicitly prove >= split_bytes.
+    let dyn_base = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR4, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] STS.128 [R10], R4 ;\n [B------:R-:W-:-:S01] STS.128 [R10+0x4000], R4 ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    assert!(
+        legality::rd12_tma_smem_partition_check(&dyn_base, "sm_120", Some(98_304)).is_empty(),
+        "unknown dynamic base_reg R10 must return None and never false-positive"
+    );
+    let dyn_ur = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] MOV R10, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] STS.128 [R10+0x4000], R4 ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    assert!(
+        legality::rd12_tma_smem_partition_check(&dyn_ur, "sm_120", Some(98_304)).is_empty(),
+        "unknown dynamic ur_reg UR4 must return None and never false-positive"
+    );
+    let low_unknown_sz = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR4, 0x0 ;\n [B------:R-:W-:-:S01] MOV R10, 0x0 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] STS.128 [R10+0x4000], R4 ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    assert!(
+        legality::rd12_tma_smem_partition_check(&low_unknown_sz, "sm_120", None).is_empty(),
+        "dyn_smem_bytes=None with all resolved addrs < 64 KiB must NOT false-positive"
+    );
+    let high_unknown_sz = parse_k(".entry t\n .reg R0-R15\n [B------:R-:W-:-:S01] UMOV UR4, 0x10000 ;\n [B------:R-:W-:-:S01] MOV R10, 0x10000 ;\n [B------:R-:W-:-:S01] UBLKCP.S.G [UR4], [UR6] ;\n [B------:R-:W-:-:S01] STS.128 [R10+0x4000], R4 ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    assert_eq!(
+        legality::rd12_tma_smem_partition_check(&high_unknown_sz, "sm_120", None).len(),
+        1,
+        "dyn_smem_bytes=None with resolved addrs explicitly >= split_bytes sharing upper half MUST flag"
+    );
+
+    // RT3A-08: rd13_usetmaxreg_lint must NOT flag forward branches after USETMAXREG.TRY_ALLOC.
+    let uset_fwd = parse_k(".entry t\n .reg R0-R7\n [B------:R-:W0:Y:S02] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0xa8 ;\n [B0-----:R-:W-:Y:S05] @!UP0 BRA L_FALLBACK ;\n [B------:R-:W-:-:S01] NOP ;\nL_FALLBACK:\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    assert!(
+        legality::rd13_usetmaxreg_lint(&uset_fwd, "sm_120", Some(384)).is_empty(),
+        "forward branch after TRY_ALLOC must NOT be classified as ungated spin-wait loop"
+    );
+
+    // RT3A-09: unwaited_lds_addr_overwrites respects in-order MIO batch coalescing.
+    let lds_coalesced_rb = parse_k(".entry t\n .reg R0-R23\n [B------:R-:W-:-:S01] STG.E [R2.64], R4 ;\n [B------:R-:W-:-:S01] LDS.128 R8, [R20] ;\n [B------:R0:W-:-:S01] LDS.128 R12, [R20+0x10] ;\n [B0-----:R-:W-:-:S01] IADD3 R20, R20, 0x20, RZ ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    assert!(
+        legality::unwaited_lds_addr_overwrites(&lds_coalesced_rb).is_empty(),
+        "later unguarded LDS arming R0 + waited [B0] before overwrite drains earlier in-order LDS"
+    );
+    let lds_coalesced_wb = parse_k(".entry t\n .reg R0-R23\n [B------:R-:W-:-:S01] STG.E [R2.64], R4 ;\n [B------:R-:W-:-:S01] LDS.128 R8, [R20] ;\n [B------:R-:W1:-:S01] LDS.128 R12, [R20+0x10] ;\n [B-1----:R-:W-:-:S01] IADD3 R20, R20, 0x20, RZ ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    assert!(
+        legality::unwaited_lds_addr_overwrites(&lds_coalesced_wb).is_empty(),
+        "later unguarded LDS arming W1 + waited [B1] before overwrite drains earlier in-order LDS"
+    );
+    let lds_guarded_later = parse_k(".entry t\n .reg R0-R23\n [B------:R-:W-:-:S01] STG.E [R2.64], R4 ;\n [B------:R-:W-:-:S01] LDS.128 R8, [R20] ;\n [B------:R0:W-:-:S01] @P0 LDS.128 R12, [R20+0x10] ;\n [B0-----:R-:W-:-:S01] IADD3 R20, R20, 0x20, RZ ;\n [B------:R-:W-:-:S05] EXIT ;\n.endentry\n");
+    assert_eq!(
+        legality::unwaited_lds_addr_overwrites(&lds_guarded_later).len(),
+        1,
+        "guarded later @P0 LDS may not execute and MUST NOT clear earlier unguarded LDS"
+    );
 }

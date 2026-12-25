@@ -234,7 +234,12 @@ fn t234_3_fail_closed_and_stability_sm120() {
 
 #[test]
 fn t234_4_encode_roundtrip_low96_sm120() {
+    // RT3A-03 (RD11 silicon law, 2026-12-25): FFMA2 (0x249) is quarantined on SM120 with
+    // `silicon_status: "TRAP_715_ON_SM120"` (unconditional CUDA_ERROR_ILLEGAL_INSTRUCTION on
+    // physical SM120 silicon). Encoding on sm120 MUST fail closed with TRAP_715, while forensic
+    // decoding on sm120 stays intact and sm103a retains full bit-exact encode+decode roundtrip.
     let t = tab(T120);
+    let t103 = tab(T103);
     for (text, lo96) in [
         (
             "FFMA2 R66, R64.F32x2.HI_LO, R36.reuse.F32, R56.F32x2.HI_LO ;",
@@ -271,19 +276,28 @@ fn t234_4_encode_roundtrip_low96_sm120() {
         ),
     ] {
         let insn = parse_sass(text, 0).expect("parse");
-        let w = encode_instruction(&insn, &t).unwrap_or_else(|_| panic!("encode HOLE: {text}"));
-        assert_eq!(w & M96, lo96 & M96, "encode drift: {text}");
+        let err = encode_instruction(&insn, &t)
+            .expect_err(&format!("sm120 must fail-closed on TRAP_715 FFMA2: {text}"))
+            .to_string();
+        assert!(err.contains("TRAP_715"), "expected TRAP_715 refusal on sm120: {err}");
+        // Forensic decode on sm120 remains alive for donor-word auditing:
+        let decoded120 = decode(&t, lo96).unwrap_or_else(|e| panic!("sm120 forensic decode failed: {e}"));
+        assert!(decoded120.starts_with("FFMA2 "), "sm120 forensic decode: {decoded120}");
+        // Live sm103a retains exact low96 encode:
+        let w103 = encode_instruction(&insn, &t103).unwrap_or_else(|e| panic!("sm103a encode HOLE: {text}: {e}"));
+        assert_eq!(w103 & M96, lo96 & M96, "sm103a encode drift: {text}");
     }
-    // decode(encode(text)) must reproduce the printed form (arm law closed)
+    // decode(encode(text)) reproduces printed form on sm103a, and sm120 refuses encode while decoding the word.
     for text in [
         "FFMA2 R66, R64.F32x2.HI_LO, R36.F32, R56.F32x2.HI_LO",
         "FFMA2 R70, -R64.F32x2.LO_HI.NP, R39.F32, R58.F32x2.HI_LO",
         "FFMA2 R84, R20.F32, R24.F32x2.HI_LO, R64.F32x2.HI_LO",
     ] {
         let insn = parse_sass(&format!("{text} ;"), 0).expect("parse");
-        let w = encode_instruction(&insn, &t).expect("encode");
-        let got = decode(&t, w).expect("decode");
-        assert_eq!(got, text, "roundtrip drift");
+        assert!(encode_instruction(&insn, &t).is_err(), "sm120 must refuse FFMA2: {text}");
+        let w = encode_instruction(&insn, &t103).expect("sm103a encode");
+        assert_eq!(decode(&t103, w).expect("sm103a decode"), text, "sm103a roundtrip drift");
+        assert_eq!(decode(&t, w).expect("sm120 forensic decode"), text, "sm120 forensic decode drift");
     }
 }
 

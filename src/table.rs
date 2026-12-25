@@ -178,6 +178,11 @@ struct JsonInsKey {
     /// carries the same `_src`; a row without its own `_src` inherits it.
     #[serde(default, rename = "_src")]
     pub src: Option<String>,
+    /// RT3A-03: optional silicon quarantine marker (e.g. `"TRAP_715_ON_SM120"`).
+    /// Keys/rows whose status starts with `"TRAP_715"` are refused fail-closed by the encoder/assembler
+    /// while remaining decodeable for forensic auditing.
+    #[serde(default)]
+    pub silicon_status: Option<String>,
 }
 
 /// BUG-452: claim-forbid value exclusions on a mod group (donor-first claim
@@ -237,6 +242,9 @@ struct JsonModGroup {
     /// field on every live slot and fails closed on the rest, so the decoder keeps it off the broad match.
     #[serde(default, rename = "_src")]
     pub src: Option<String>,
+    /// RT3A-03: optional per-mod-group silicon quarantine marker (e.g. `"TRAP_715_*"`).
+    #[serde(default)]
+    pub silicon_status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -570,6 +578,8 @@ pub struct ModGroupEntry {
     /// `rows-<family>-2026-11-07`): the decoder's broad match (standard register slots freed for memory keys) is
     /// off for the row -- its mask is exactly its fields, fail closed on the text-inert slots.
     pub row_probe: bool,
+    /// RT3A-03: optional per-mod-group silicon quarantine marker (e.g. `"TRAP_715_*"`).
+    pub silicon_status: Option<String>,
 }
 
 /// The modifier groups of one instruction key, shared between the key and its
@@ -645,6 +655,8 @@ pub struct InsKeyEntry {
     /// BUG-090: encoder-visible, decoder-invisible row (frozen-era text
     /// compatibility). DecodeIndex::build skips these keys.
     pub encode_only: bool,
+    /// RT3A-03: optional key-level silicon quarantine marker (e.g. `"TRAP_715_ON_SM120"`).
+    pub silicon_status: Option<String>,
 }
 
 /// The complete ISA table.
@@ -857,6 +869,10 @@ impl IsaTable {
 
             let ctrl_class_str = val.get("ctrl_class").and_then(|v| v.as_str());
             let encode_only = val.get("encode_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let silicon_status = val
+                .get("silicon_status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let ctrl_class = ctrl_class_str.map(CtrlClass::parse);
             let epoch_upper32 = ctrl_class_str.and_then(|cc| epoch_map.get(cc).copied());
 
@@ -874,6 +890,7 @@ impl IsaTable {
                 ike.ctrl_class = ctrl_class;
                 ike.epoch_upper32 = epoch_upper32;
                 ike.encode_only = encode_only;
+                ike.silicon_status = silicon_status;
                 entries.insert(key.clone(), ike);
             }
         }
@@ -1058,6 +1075,7 @@ impl IsaTable {
                                         encode_only: false,
                                         addr_width: ldg_e.addr_width.clone(),
                                         row_probe: true,
+                                        silicon_status: None,
                                     },
                                 );
                             }
@@ -1072,6 +1090,7 @@ impl IsaTable {
                             ctrl_class: ldg_ref.ctrl_class.clone(),
                             epoch_upper32: ldg_ref.epoch_upper32,
                             encode_only: false,
+                            silicon_status: None,
                         },
                     );
                 }
@@ -1104,6 +1123,7 @@ impl IsaTable {
                             encode_only: false,
                             addr_width: ui2fp_base.addr_width.clone(),
                             row_probe: true,
+                            silicon_status: None,
                         },
                     );
                 }
@@ -1115,6 +1135,7 @@ impl IsaTable {
                             ctrl_class: ui2fp_ref.ctrl_class.clone(),
                             epoch_upper32: ui2fp_ref.epoch_upper32,
                             encode_only: false,
+                            silicon_status: None,
                         },
                     );
                 }
@@ -1176,6 +1197,7 @@ impl IsaTable {
                                         encode_only: false,
                                         addr_width: uf2i_base.addr_width.clone(),
                                         row_probe: true,
+                                        silicon_status: None,
                                     },
                                 );
                             }
@@ -1190,6 +1212,7 @@ impl IsaTable {
                             ctrl_class: uf2i_ref.ctrl_class.clone(),
                             epoch_upper32: uf2i_ref.epoch_upper32,
                             encode_only: false,
+                            silicon_status: None,
                         },
                     );
                 }
@@ -1285,10 +1308,10 @@ impl IsaTable {
                 };
 
                 let row_probe = jmg.src.as_deref().or(jik.src.as_deref()).is_some_and(|s| s.starts_with("rows-"));
-                mod_groups.insert(mods, ModGroupEntry { and_base, claim_forbid: jmg.claim_forbid.iter().map(|cf| ClaimForbid { shift: cf.shift, bits: cf.bits, values: cf.values.clone() }).collect(), variable_mask, fields, encode_only: jmg.encode_only, addr_width: jmg.addr_width.clone(), row_probe });
+                mod_groups.insert(mods, ModGroupEntry { and_base, claim_forbid: jmg.claim_forbid.iter().map(|cf| ClaimForbid { shift: cf.shift, bits: cf.bits, values: cf.values.clone() }).collect(), variable_mask, fields, encode_only: jmg.encode_only, addr_width: jmg.addr_width.clone(), row_probe, silicon_status: jmg.silicon_status.clone() });
             }
 
-            entries.insert(key, InsKeyEntry { mod_groups: mod_groups.into(), ctrl_class: None, epoch_upper32: None, encode_only: jik.encode_only });
+            entries.insert(key, InsKeyEntry { mod_groups: mod_groups.into(), ctrl_class: None, epoch_upper32: None, encode_only: jik.encode_only, silicon_status: jik.silicon_status });
         }
 
         Ok(IsaTable { entries, supplemental_entries: HashMap::new(), ef_flags: crate::elf_builder::EF_CUDA_SM120, aux: HashMap::new(),
@@ -1312,6 +1335,16 @@ impl IsaTable {
         self.entries
             .get(key)
             .or_else(|| self.supplemental_entries.get(key))
+    }
+
+    /// Resolve effective `"silicon_status"` for `(key, mod_group)` (mod-group status takes
+    /// precedence over key-level status; RT3A-03).
+    pub fn silicon_status_for(&self, key: &str, mod_group: &str) -> Option<&str> {
+        let ike = self.get_key(key)?;
+        ike.mod_groups
+            .get(mod_group)
+            .and_then(|mg| mg.silicon_status.as_deref())
+            .or(ike.silicon_status.as_deref())
     }
 
     /// Top-level aux section shipped inside the canonical table
