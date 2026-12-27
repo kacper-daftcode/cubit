@@ -53,6 +53,43 @@ pub(crate) fn fp32x2_shape_suffix(opcode: &str, token: i32, raw: u128) -> Option
 /// a generated, git-ignored convenience written by `tools/sync_table.py --unpack`).
 const BUNDLED_SM120_GZ: &[u8] = include_bytes!("../tables/sm120.json.gz");
 
+/// Seeded when an SM120 canonical `IsaTable` is loaded first, so `bundled_aux`
+/// avoids re-decompressing `BUNDLED_SM120_GZ` altogether.
+static BUNDLED_SM120_AUX_SEED: std::sync::OnceLock<HashMap<String, serde_json::Value>> =
+    std::sync::OnceLock::new();
+
+/// Stream-parse only non-`instructions` top-level keys from `BUNDLED_SM120_GZ`,
+/// skipping the 31 MB `instructions` payload via `serde::de::IgnoredAny` so no
+/// permanent 31 MB JSON text or ~150 MB DOM tree is allocated.
+fn parse_bundled_sm120_aux_streaming() -> Result<HashMap<String, serde_json::Value>> {
+    struct AuxOnlyVisitor;
+    impl<'de> serde::de::Visitor<'de> for AuxOnlyVisitor {
+        type Value = HashMap<String, serde_json::Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a top-level canonical ISA JSON object")
+        }
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = HashMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "instructions" {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                } else {
+                    let val = map.next_value::<serde_json::Value>()?;
+                    out.insert(key, val);
+                }
+            }
+            Ok(out)
+        }
+    }
+    let reader = std::io::BufReader::new(flate2::read::MultiGzDecoder::new(BUNDLED_SM120_GZ));
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    serde::Deserializer::deserialize_map(&mut de, AuxOnlyVisitor)
+        .context("failed to stream-parse bundled SM120 aux sections")
+}
+
 /// The bundled SM120 table as JSON text, decompressed once per process.
 fn bundled_sm120_json() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -948,10 +985,21 @@ impl IsaTable {
             .and_then(|v| v.as_str())
             .and_then(arch_ef_flags)
             .unwrap_or(crate::elf_builder::EF_CUDA_SM120);
-        let aux = ["cost_model", "stallfix", "operand_roles"]
+        let aux: HashMap<String, serde_json::Value> = ["cost_model", "stallfix", "operand_roles"]
             .iter()
             .filter_map(|k| raw.get(*k).map(|v| (k.to_string(), v.clone())))
             .collect();
+        if ef_flags == crate::elf_builder::EF_CUDA_SM120 && aux.contains_key("operand_roles") {
+            let mut full_aux = HashMap::new();
+            if let Some(obj) = raw.as_object() {
+                for (k, v) in obj {
+                    if k != "instructions" {
+                        full_aux.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let _ = BUNDLED_SM120_AUX_SEED.set(full_aux);
+        }
         Ok(IsaTable {
             entries,
             ef_flags,
@@ -1085,16 +1133,23 @@ impl IsaTable {
         self.aux.get(name)
     }
 
-    /// Aux section of the BUNDLED sm120 table, parsed once. Backs data tables
-    /// that historically lived as separate files under tables/ and are
-    /// compile-time assets (operand roles for the liveness/RA passes).
-    /// The canonical tables carry identical operand_roles per arch, so the
-    /// bundled copy is authoritative regardless of the active arch.
+    /// Aux section of the BUNDLED sm120 table, parsed once without retaining the
+    /// 31 MB `instructions` DOM tree in memory. Backs data tables that historically
+    /// lived as separate files under `tables/` and are compile-time assets
+    /// (`operand_roles` for liveness/RA passes).
     pub fn bundled_aux(name: &str) -> Option<serde_json::Value> {
         use std::sync::OnceLock;
-        static RAW: OnceLock<Option<serde_json::Value>> = OnceLock::new();
-        let raw = RAW.get_or_init(|| serde_json::from_str(bundled_sm120_json()).ok());
-        raw.as_ref()?.get(name).cloned()
+        static AUX: OnceLock<HashMap<String, serde_json::Value>> = OnceLock::new();
+        let map = AUX.get_or_init(|| {
+            if let Some(seeded) = BUNDLED_SM120_AUX_SEED.get() {
+                return seeded.clone();
+            }
+            parse_bundled_sm120_aux_streaming().unwrap_or_default()
+        });
+        if name == "instructions" {
+            return None;
+        }
+        map.get(name).cloned()
     }
 
     /// If `text` is a full canonical ISA table carrying the aux section
@@ -1507,5 +1562,19 @@ mod tests {
         assert_ne!(super::table_file_identity(&plain).unwrap(), id_plain);
         assert_eq!(IsaTable::load(&plain).unwrap().num_keys(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_aux_streams_without_retaining_instructions() {
+        let roles = IsaTable::bundled_aux("operand_roles")
+            .expect("bundled SM120 table must expose operand_roles via streaming aux parser");
+        assert!(
+            roles.get("base_ops").and_then(|v| v.as_object()).is_some_and(|m| !m.is_empty()),
+            "operand_roles.base_ops must be non-empty"
+        );
+        assert!(
+            IsaTable::bundled_aux("instructions").is_none(),
+            "streaming aux cache must never retain the 31 MB instructions DOM"
+        );
     }
 }
