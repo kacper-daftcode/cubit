@@ -33,8 +33,8 @@ fn cr20_urf_128b_quad_port_supersedes_64b_pair_on_sm120_and_sm103a() {
     let raw_src: Value = serde_json::from_str(&std::fs::read_to_string(SOURCE_PATH).unwrap()).unwrap();
     assert_eq!(
         raw_src["base_revision"].as_str(),
-        Some("b570f79efa9424686bda309b8c22ef171a7c459c"),
-        "SOURCE.json must pin canonical blackwell-isa@ecdfa298 (supersedes isa11 r4 C1)"
+        Some("4a0ef6c91d618f9249bc22fb4370240b36f1c3a1"),
+        "SOURCE.json must pin canonical blackwell-isa@4a0ef6c9 (isa14)"
     );
 
     let raw120: Value = serde_json::from_str(&std::fs::read_to_string(COST120_PATH).unwrap()).unwrap();
@@ -94,7 +94,7 @@ fn cr20_urf_128b_quad_port_supersedes_64b_pair_on_sm120_and_sm103a() {
 fn cr20_mov_pipe_flip_cells_sorted_and_sm120_w32_sound() {
     for (label, path, want_len, want_silicon) in [
         ("sm103a", DEP103_PATH, 993usize, Some(885usize)),
-        ("sm120", DEP120_PATH, 674usize, None),
+        ("sm120", DEP120_PATH, 705usize, None),
     ] {
         let j: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let cells = j["cells"].as_array().unwrap();

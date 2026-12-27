@@ -31,13 +31,27 @@ Guards are active by default; the ones that shape how you write SASS:
   `Rd:Rd+1 = Ra * Rb + Rc:Rc+1`; an odd `Rd`, an odd register `Rc` or an odd uniform `URc` (the uniform addend is a
   pair too) faults the launch (CUDA 715, measured in every form: 4-operand and `PT` spelling, with a real carry-out
   predicate, with a carry-in, with a uniform addend) and is a hard error. The even idiom is silent.
-- **Every other multi-register operand starts on its grid (SM120)** — a 64-bit pair on an even register, a 128-bit quad
-  on a multiple of four: the destination of `LDG.E.64` / `.128`, `LDS.64` / `.128`, `LDC.64`, `CS2R` (pair form),
-  `LDSM.….2` / `.4`, `LDCU.64`; the data of `STS.64` / `.128`; the address pair `desc[UR][R.64]` of `LDG` / `STG`; the
-  pairs of `IADD.64`. Off the grid the launch faults (CUDA 715: 23 of 23 probe kernels; a trap on the card for
-  `IADD.64`) and `cubit asm` refuses to write the kernel (BUG-488). This guard sits in the kernel assembler, not in the
-  word-level encoder: `cubit encode` / `asm-text` assemble such a word (table work). `RZ` is exempt.
-  `CUBIT_ALLOW_OFF_GRID=1` lifts this one guard.
+- **Universal multi-register operand grid, `LDCU.256`, and `.ADD.S64` trap guard (SM120, `BUG-488`)** —
+  measured across 310+ isolated SM120 silicon kernels (23/23 initial probes + 15 Probe-B families on RTX PRO 6000
+  Blackwell): every 64-bit pair (`R` or `UR`) must start on an even register (`%2`), and every 128-bit quad (`R` or
+  `UR`) must start on a multiple of four (`%4`). Covered families include:
+  - wide memory data/destinations (`LDG`/`STG`/`LD`/`ST`/`LDL`/`STL`/`LDS`/`STS`/`LDC`/`LDCU` `.64`/`.128`, and
+    both 128-bit quad operands of `LDG.E.256`/`STG.E.256` at `%4`),
+  - global/generic 64-bit address pairs (`desc[URn][Rm.64]`, `[Rn.64]`, `[Rn.U32+URm]` `URm`, `[Rn.64+URm]` both,
+    and suffix-less `.E` `[Rn]` / `[Rn+URm]` across `LDG`/`STG`/`LD`/`ST`/`ATOMG`/`REDG`/`ATOM`/`LDGMC`),
+  - `LDSM` / `STSM` using exact matrix-shape width (`ldsm_stsm_width`: width 2 -> `%2`, width >= 4 -> `%4`,
+    including `LDSM.8.MT1616.2` = 4 regs requiring `%4`; width 1 unconstrained),
+  - 64-bit / 128-bit atomics, reductions, and `LDGMC` (`ATOMG`/`ATOM`/`ATOMS`/`REDG`/`LDGMC`),
+  - 64-bit ALU/conversion/move/system ops (`CS2R`/`CS2UR`, `MOV64IUR`, `LEPC`, `SYNCS.EXCH.64`, `BMOV.64`, `IADD.64`,
+    `UIADD3.64`, `UIMAD.WIDE` `URd`/`URc`, `IMNMX`/`UIMNMX` 64-bit, `DADD`/`DMUL`/`DFMA`/`DSETP`, `FRND.F64`,
+    `MOV`/`UMOV`/`SEL`/`USEL` `.64`, `ISETP`/`UISETP` `.S64`/`.U64`, and the 64-bit side(s) of `F2F`/`F2I`/`I2F`).
+  - Fail-closed trap guards inside `check_register_grid_sm120`: `LDCU.256` (`0xdac`, `A111`, Trap 715 / Xid 13 —
+    also refused in `encode_instruction`; use `LDCU.128`) and `ATOMG`/`ATOM`/`REDG` `.ADD.S64` (Trap 715 even on
+    aligned registers — use `.ADD.64`; `.S64` is legal on `.MAX.S64`/`.MIN.S64`).
+  Off-grid operands fault at launch (CUDA 715) and `cubit asm` / `assemble_and_legalize` refuse to write the kernel.
+  `RZ`/`URZ` and 32-bit operands/offsets are exempt. This guard sits in the kernel assembler (not the word-level
+  `cubit encode` / `asm-text` encoder, except `LDCU.256` and `IMAD.WIDE` which remain refused there too).
+  `CUBIT_ALLOW_OFF_GRID=1` lifts `check_register_grid_sm120`.
 - **Frozen `DEPBAR`/`MEMBAR` keep their control word** — fully-static barrier
   classes retain the `[B:R:W:Y:S]` prefix on re-encode.
 - **REGCOUNT follows driver legality** — clamped to the 255 hardware maximum;

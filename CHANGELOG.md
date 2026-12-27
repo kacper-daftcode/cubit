@@ -4,6 +4,21 @@ User-visible changes, newest first. Table syncs name the blackwell-isa revision 
 (`tables/SOURCE.json` pins it byte for byte). Numbered `BUG-NNN` entries are the encoder /
 decoder findings whose executable specification is `tests/bugNNN_*.rs` (index: `docs/TESTS.md`).
 
+## [Unreleased] — 2026-12-27
+
+- **Vendor `blackwell-isa` `isa14` (`4a0ef6c9`) and retire all Rust ISA row synthesis** (`tables/sm*.json.gz`, `tables/SOURCE.json`, `src/table.rs`, `src/decoder.rs`, `src/printer.rs`):
+  - Syncs all four canonical ISA tables to `blackwell-isa@4a0ef6c9` (`sm120`: `1,030` forms / `39,568` variants, `sm103a`: `1,053` / `39,399`, `sm100a`: `1,051` / `39,219`, `sm121a`: `1,658` / `50,479`; `168,665` total variants).
+  - Completely retires `IsaTable::supplemental_entries` and `build_supplemental_entries` so zero ISA instruction rows are synthesized in Rust.
+  - Adds `DecodedInst::base_opcode()` and fixes dotted-key SASS printing across `src/decoder.rs` and `src/printer.rs`.
+- **Exhaustive `reg_liveness`, `pred_liveness`, and `vgpu_pipeline` closure across `sm120`, `sm103a`, and `sm121a`** (`src/reg_liveness.rs`, `src/pred_liveness.rs`, `src/vgpu_pipeline.rs`, `tests/sm120_liveness_and_vgpu_parity.rs`):
+  - Closes register/predicate liveness transfer functions across all three architectures, including 64-bit `URm+1` pair tracking on ARURI/ARURI64 addressing and `LDCU.256`.
+  - Adds `PipelineConfig::sm120_default()` and `PipelineConfig::for_arch()`, enforces the SM120 uniform-register cap (`<= 62`), and wires `check_register_grid_sm120` (BUG-488) directly into `assemble_and_legalize`.
+- **Probe-B live SM120 silicon universal BUG-488 register-grid law & `.ADD.S64` trap guard** (`src/encoder.rs`, `tests/sm120_bug488_register_grid.rs`, `docs/ENCODER_GUARDS.md`):
+  - Enforces the universal SM120 alignment law measured across 310+ isolated kernels on RTX PRO 6000 Blackwell: all 64-bit `R`/`UR` pairs `%2` and all 128-bit quads `%4` (including both quad operands of `LDG.E.256`/`STG.E.256`, exact matrix-shape `LDSM`/`STSM` widths via `ldsm_stsm_width` such as `LDSM.8.MT1616.2` `%4`, `FRND.F64`, `LDGMC`, and suffix-less `.E` `[Rn]`/`[Rn+URm]` global/generic addresses).
+  - Adds fail-closed refusal in `check_register_grid_sm120` for `ATOMG`/`ATOM`/`REDG` `.ADD.S64` (Trap 715 even on aligned registers; use `.ADD.64`) and `LDCU.256` (`A111`, Trap 715 / Xid 13).
+- **Probe-C live SM120 silicon `dep_latency_sm120.json` closure** (`tables/dep_latency_sm120.json`, `src/dep_stall.rs`, `tests/sm120_dep_latency_silicon_closure.rs`):
+  - Expands `tables/dep_latency_sm120.json` from `674` to `705` cells, promotes `-> VOTE`/`VOTEU` unconditionally to the `13c` guard-stage floor, and enforces the SM120 out-of-order URF writeback WAW clobber guard across `dep_stall::check` and `dep_stall::apply`.
+
 ## Unreleased — 2026-12-25 (RT3A P0/P1/WARN remediation: `isa13` `LDG_R_dARI` `SM,STRONG` `LTC*` vendor, `TRAP_715` encoder enforcement, `legality::compare` & RD12/RD13/LDS-WAR soundness fixes)
 
 - **Re-vendor `blackwell-isa` `b570f79efa94` & fix RT3A-01/02/03/07/08/09/14 defects** (`tables/sm*.json.gz`, `tables/SOURCE.json`, `tables/cost_sm103a.json`, `src/table.rs`, `src/encoder.rs`, `src/legality.rs`, `tests/cr25_rd10_rd13_silicon_laws.rs`, `tests/bug234_ffma2_parity.rs`, `tests/encoding.rs`, re-pinned `tests/bug*.rs`):

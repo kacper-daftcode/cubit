@@ -278,7 +278,7 @@ fn is_warpsync_collective_text(t: &str) -> bool {
     } else {
         t
     };
-    let full_op = rest.trim().split_whitespace().next().unwrap_or("");
+    let full_op = rest.split_whitespace().next().unwrap_or("");
     let mut parts = full_op.split('.');
     matches!(parts.next(), Some("WARPSYNC")) && parts.any(|m| m == "COLLECTIVE")
 }

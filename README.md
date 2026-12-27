@@ -138,10 +138,10 @@ Multiple `.entry` blocks in one `.sass` file assemble into a single multi-kernel
 
 | Table | Target Silicon | Forms | Variants | Provenance (`_src`) | Verification Gate |
 |---|---|---:|---:|---:|---|
-| `tables/sm120.json.gz` | RTX 5090 / RTX PRO 6000 (GB202) | 1,017 | 38,970 | **100.00%** (0 unmeasured) | **1,811,600 / 1,811,600** strict words, 157 / 157 cubins byte-exact |
-| `tables/sm103a.json.gz` | Blackwell Ultra (B300 SXM6) | 1,035 | 38,695 | **99.28%** | 85,721 / 85,792 strict words across 328 B300/B200 cubins (328/328 frozen exact) |
-| `tables/sm100a.json.gz` | Blackwell Datacenter (B200) | 1,034 | 38,547 | **99.18%** | 99.924% exact-minus-schedule on 20.0M-instruction corpus (1,134 cubins) |
-| `tables/sm121a.json.gz` | Grace-Blackwell (DGX Spark / GB10) | 1,656 | 49,941 | **98.49%** | 91,927 / 91,927 decode, 91,926 / 91,927 strict re-encode |
+| `tables/sm120.json.gz` | RTX 5090 / RTX PRO 6000 (GB202) | 1,030 | 39,568 | **100.00%** (0 unmeasured) | **1,811,600 / 1,811,600** strict words, 157 / 157 cubins byte-exact |
+| `tables/sm103a.json.gz` | Blackwell Ultra (B300 SXM6) | 1,053 | 39,399 | **99.32%** | 85,721 / 85,792 strict words across 328 B300/B200 cubins (328/328 frozen exact) |
+| `tables/sm100a.json.gz` | Blackwell Datacenter (B200) | 1,051 | 39,219 | **99.22%** | 99.924% exact-minus-schedule on 20.0M-instruction corpus (1,134 cubins) |
+| `tables/sm121a.json.gz` | Grace-Blackwell (DGX Spark / GB10) | 1,658 | 50,479 | **98.52%** | 91,927 / 91,927 decode, 91,926 / 91,927 strict re-encode |
 
 Table management commands:
 ```bash
@@ -157,7 +157,7 @@ python3 tools/sync_table.py --unpack          # optionally unpack plain .json co
 Key hardware behaviors measured directly on RTX 5090, RTX PRO 6000 (SM120), and HGX B300 (SM103a) silicon and enforced natively by `cubit`:
 
 - **Register granule shadow (`BUG-040`/`075`):** Declaring `.regcount N` exposes only `R0..R(N-3)`; touching `R(N-2)` or `R(N-1)` raises `CUDA_ERROR_ILLEGAL_INSTRUCTION` (except kernels using `USETMAXREG`).
-- **Strict multi-register operand alignment (`BUG-037`/`488`):** 64-bit pairs must start on even registers and 128-bit quads on multiples of 4 (including `IMAD.WIDE` 64-bit accumulator `c:c+1`, wide `LDG`/`STG`/`LDS`/`STS`/`LDSM`, `IADD.64`, and MMA fragments). `cubit asm` refuses off-grid operands on SM120.
+- **Universal multi-register operand alignment & `.ADD.S64` trap guard (`BUG-037`/`488`):** Measured across 310+ isolated SM120 Probe-B silicon kernels (15 instruction families): every 64-bit register pair (`R`/`UR`) must start on an even register (`%2`), every 128-bit quad (including both quad operands of `LDG.E.256`/`STG.E.256`, `LDCU.128`, `LDSM`/`STSM` quad widths, and 128-bit atomics/`LDGMC`) on a multiple of 4 (`%4`), and `ATOMG`/`ATOM`/`REDG` `.ADD.S64` (Trap 715 even when aligned; use `.ADD.64`) plus `LDCU.256` (`A111`) are refused fail-closed on SM120 (`RZ`/`URZ` and 32-bit operands exempt).
 - **RD8 / RD9 Universal Yield & Latency Guardrails (`flag_rule` / `dep_stall`):**
   - **`R2UR -> Stage-0` (`Y=0` + `12c` floor, RD8 Front U C11):** `R2UR` ignores hardware scoreboards; any non-frozen `R2UR` feeding a Tier-3 Stage-0 consumer (`LDCU`, `LDS`, `STS`, `LDG`, `STG`, `LDGSTS`, `ARRIVES`, `SYNCS`, `UTMA*`, `UTC*MMA`) automatically enforces `Y=0` (`0` extra cycles) and Stage-0 latency floors.
   - **`[Y=1, S12..S15]` prohibition (RD9 Front V / SM120 OPEX):** Non-frozen instructions with `stall >= 12` unconditionally enforce `yield_flag = false` (`S12..S15` with `Y=1` collapses to `<= 1..7c` on B300 and is illegal OPEX on SM120).
@@ -174,7 +174,7 @@ Key hardware behaviors measured directly on RTX 5090, RTX PRO 6000 (SM120), and 
 ## Testing & CI
 
 ```bash
-# Fast parallel release test suite (~2 min on 16 cores across 777 integration test binaries)
+# Fast parallel release test suite (~2 min on 16 cores across 781 integration test binaries)
 python3 tools/test_suite.py --release -j "$(nproc)" -t 2
 
 # Doc tests, clippy, and table gates (exact CI checks)
@@ -192,7 +192,7 @@ cargo clippy --release -- -D warnings
 src/               Rust crate (library, CLI binary, optional PyO3 Python extension)
 tables/            Vendored gzipped ISA tables (SM120/SM103a/SM100a/SM121a), dep_latency_*.json, SOURCE.json
 examples/          Runnable SM120 SASS kernels + Cargo audit/analysis utilities (see examples/README.md)
-tests/             777 integration tests + tests/fixtures/ nvdisasm verification fixtures
+tests/             781 integration tests + tests/fixtures/ nvdisasm verification fixtures
 tools/             sync_table.py, tablefmt.py, test_suite.py, audit_*.py, probes/, stallfloor/
 docs/              Detailed engineering documentation (indexed below)
 ```
@@ -212,7 +212,7 @@ docs/              Detailed engineering documentation (indexed below)
 
 ## Related Projects & Blackwell Stack
 
-- **[blackwell-isa](https://github.com/kacper-daftcode/blackwell-isa)** — Machine-readable Blackwell ISA databases (`166,153` variants across SM120 / SM103a / SM100a / SM121a) and online HTML references vendored by `cubit`.
+- **[blackwell-isa](https://github.com/kacper-daftcode/blackwell-isa)** — Machine-readable Blackwell ISA databases (`168,665` variants across SM120 / SM103a / SM100a / SM121a) and online HTML references vendored by `cubit`.
 - **[sasskit](https://github.com/kacper-daftcode/sasskit)** — Post-compilation Blackwell SASS auditor (38 RD1–RD9 rules), 14-pass deterministic rewriter, pure-stdlib TDP/DVFS physics engine (`sasskit.physics`), 4-gate certified tuner, and `.nvlop` factory built on `cubit`'s PyO3 v2 API.
 - **[vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet)** — Production Blackwell LLM inference stacks combining hand-scheduled `cubit` SASS kernels and `sasskit`-certified binary patches.
 - **[blackwellsmatter.com](https://blackwellsmatter.com)** — Blackwell bare-metal engineering deep-dives (#001–#032) and benchmarks powered by `cubit`.

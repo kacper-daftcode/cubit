@@ -44,6 +44,9 @@ pub(crate) const KEY_RES: u16 = 600; // one pseudo-register per resource
 pub(crate) const KEY_BAR: u16 = 700; // the six scoreboards: set by a write / read barrier, used by a wait
 /// Pseudo-key for sm_103a structural drain / control-transfer stall floors (`NOP -> USETMAXREG`, `BRX`).
 pub(crate) const KEY_DRAIN: u16 = 750;
+/// Pseudo-key range (`800..=1054`) for SM120 out-of-order URF WAW tracking when `CUBIT_SYNC_CLASSES=0`
+/// (covers `.64` high halves and pred-dest `ULOP3`/`UIMNMX` without altering `sync_classes=0` RAW edges).
+pub(crate) const KEY_URF_WAW: u16 = 800;
 /// Distances are saturated here: no latency of the table is larger.
 pub(crate) const CAP: u8 = 63;
 const MAX_STALL: u8 = 15;
@@ -252,6 +255,86 @@ fn is_uniform_alu_class(c: &str) -> bool {
 
 fn is_uniform_consumer(cc: &str) -> bool {
     is_uniform_alu_class(cc) || matches!(cc, "UPLOP3")
+}
+
+/// SM120 UDP-ALU uniform register writers (~6c URF writeback): retire after `UMOV`
+/// (6c WAW clobber into `UMOV`) and ahead of `R2UR` (~10c URF writeback; 4c WAW clobber
+/// from `R2UR` into UDP-ALU). Covers `UIMAD.WIDE` (whose `dep_class` is `"UIMAD"`).
+fn is_sm120_udp_alu_writer(c: &str) -> bool {
+    is_uniform_alu_class(c)
+        || matches!(
+            c,
+            "USGXT"
+                | "UBMSK"
+                | "UI2FP"
+                | "UF2I"
+                | "UI2F"
+                | "CS2UR"
+                | "UCLEA"
+                | "UIABS"
+                | "UFMNMX"
+        )
+}
+
+/// SM120 out-of-order URF writeback WAW clobber skew between producer class `pc` and consumer class `cc`.
+#[inline]
+fn sm120_urf_waw_base(pc: &str, cc: &str) -> u8 {
+    if pc == "R2UR" && cc == "UMOV" {
+        10
+    } else if pc == "R2UR" && is_sm120_udp_alu_writer(cc) {
+        4
+    } else if is_sm120_udp_alu_writer(pc) && cc == "UMOV" {
+        6
+    } else {
+        0
+    }
+}
+
+/// Uniform registers (`0..=254`) written by `ins` that `scheduling_pass::dest_regs_plain`
+/// omits when `CUBIT_SYNC_CLASSES=0`, needed for SM120 URF WAW completeness:
+/// - High half `URd+1` of `.64`/`.S64`/`.U64` uniform writers (`UMOV.64`, `UIADD3.64`, `USEL.64`, etc.)
+/// - Slot-1 `URd` of pred-dest `ULOP3.LUT UPd, URd, ...`
+/// - `URd` (and `URd+1` for `.S64`/`.U64`) of `UIMNMX UP0, UP1, URd, ...`
+fn sm120_extra_urf_waw_defs(ins: &Instruction) -> Vec<u8> {
+    let mut extra = Vec::new();
+    let op = ins.opcode.as_str();
+    if sp::is_store(op)
+        || sp::is_control_flow(op)
+        || matches!(op, "RED" | "REDG" | "BAR" | "DEPBAR" | "MEMBAR" | "WARPSYNC")
+    {
+        return extra;
+    }
+    let has_64 = ins
+        .modifiers
+        .iter()
+        .any(|m| matches!(m.as_str(), ".64" | ".S64" | ".U64"));
+    if op == "ULOP3" {
+        if let (Some(Operand::UPred { .. }), Some(Operand::UReg { num, is_zero, .. })) =
+            (ins.operands.first(), ins.operands.get(1))
+        {
+            if !*is_zero && *num < 255 {
+                extra.push(*num);
+            }
+        }
+    } else if op == "UIMNMX" {
+        if let Some(Operand::UReg { num, is_zero, .. }) =
+            ins.operands.iter().find(|o| matches!(o, Operand::UReg { .. }))
+        {
+            if !*is_zero && *num < 255 {
+                extra.push(*num);
+                if has_64 && *num < 254 {
+                    extra.push(*num + 1);
+                }
+            }
+        }
+    } else if has_64 {
+        if let Some(Operand::UReg { num, is_zero, .. }) = ins.operands.first() {
+            if !*is_zero && *num < 254 {
+                extra.push(*num + 1);
+            }
+        }
+    }
+    extra
 }
 
 fn is_stage0_uniform_consumer(cc: &str, role: &str) -> bool {
@@ -956,7 +1039,7 @@ impl DepLatTable {
 
     /// Today's number of a class as `latency` reads it for one role: the cell | for `<r>h` the cell
     /// of `<r>` | for `*` the largest cell of the pair | the default by the role's kind.
-    pub(crate) fn class_number(&self, producer: &str, consumer: &str, role: &str) -> u8 {
+    pub fn class_number(&self, producer: &str, consumer: &str, role: &str) -> u8 {
         let key = |r: &str| (producer.to_string(), consumer.to_string(), r.to_string());
         let is_tcgen05_cons = matches!(
             consumer,
@@ -976,7 +1059,7 @@ impl DepLatTable {
             // Evaluate @UP guard BEFORE cons_mma so @UPx on any MMA never drops to mma_input=7.
             self.defaults.uguard.unwrap_or(self.defaults.guard)
         } else if role == "g" || role == "gc"
-            || (role == "p" && (consumer == "LDGSTS" || (crate::sync_class::enabled() && matches!(consumer, "VOTE" | "VOTEU"))))
+            || (role == "p" && matches!(consumer, "LDGSTS" | "VOTE" | "VOTEU"))
         {
             self.defaults.guard
         } else if role == "p" && is_tcgen05_cons && is_upred_prod {
@@ -1120,6 +1203,9 @@ impl DepLatTable {
             .max(self.max_cell_high_l)
             .max(self.max_prod_form_l)
             .max(7);
+        if self.arch == "sm_120" && self.defaults.uniform > 0 {
+            reg_max = reg_max.max(10);
+        }
         if has_mma {
             reg_max = reg_max
                 .max(self.defaults.mma_input)
@@ -1208,9 +1294,7 @@ impl DepLatTable {
             self.defaults.uguard.unwrap_or(self.defaults.guard)
         } else if role == ROLE_G
             || role == ROLE_GC
-            || (role == ROLE_P
-                && (cc == "LDGSTS"
-                    || (crate::sync_class::enabled() && matches!(cc, "VOTE" | "VOTEU"))))
+            || (role == ROLE_P && matches!(cc, "LDGSTS" | "VOTE" | "VOTEU"))
         {
             self.defaults.guard
         } else if role == ROLE_P && is_tcgen05_cons && key >= KEY_UPRED {
@@ -1512,7 +1596,7 @@ impl DepLatTable {
                 if (role == "g" || role == "gc") && key >= KEY_UPRED {
                     self.defaults.uguard.unwrap_or(self.defaults.guard)
                 } else if role == "g" || role == "gc"
-                    || (role == "p" && (cc == "LDGSTS" || (crate::sync_class::enabled() && matches!(cc.as_str(), "VOTE" | "VOTEU"))))
+                    || (role == "p" && matches!(cc.as_str(), "LDGSTS" | "VOTE" | "VOTEU"))
                 {
                     self.defaults.guard
                 } else if role == "p" && is_tcgen05_cons && key >= KEY_UPRED {
@@ -1778,6 +1862,7 @@ pub(crate) fn dep_class_str(insn: &Instruction) -> &str {
             }
         }
         "IADD3" if has(".X") => "IADD3.X",
+        "IADD" if has(".X") => "IADD.X",
         "UIADD3" if has(".X") => "UIADD3.X",
         "IMAD" => {
             if has(".WIDE") {
@@ -2337,6 +2422,9 @@ pub(crate) struct Sem {
     /// scoreboards the instruction waits on / sets (write or read barrier)
     pub(crate) bar_uses: Vec<u8>,
     pub(crate) bar_defs: Vec<u8>,
+    /// SM120 `sync_classes=0` complete URF def set (`0..=254`) for out-of-order WAW tracking
+    /// (empty when `sync_classes=1` or non-SM120, avoiding any RAW changes on default baselines).
+    pub(crate) urf_waw_defs: Vec<u8>,
     // ── Precomputed zero-allocation metadata for latency_fast / needs_of ──
     class_id: u16,
     is_mma_class: bool,
@@ -2369,6 +2457,24 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
             let (raw_dests, raw_srcs, rx_opt) = sp::dest_and_src_regs_with_rx(ins);
             let mut uses: Vec<u16> = raw_srcs.iter().map(|&(u, k)| key_of(u, k)).collect();
             let mut defs: Vec<u16> = raw_dests.iter().map(|&(u, k)| key_of(u, k)).collect();
+            // `ULOP3.LUT UPd, URd, URa, URb, URc, lut, UPin`: operand 1 is the uniform destination
+            // `URd`, not a source (`scheduling_pass::src_regs_plain` starts scanning at operand 1).
+            // Drop the phantom `URd` use unless `URd` is genuinely read in `operands[2..]`.
+            if ins.opcode == "ULOP3" {
+                if let (
+                    Some(Operand::UPred { .. }),
+                    Some(Operand::UReg { num: dst_u, is_zero: false, .. }),
+                ) = (ins.operands.first(), ins.operands.get(1))
+                {
+                    let read_in_srcs = ins.operands.iter().skip(2).any(|o| {
+                        matches!(o, Operand::UReg { num, is_zero, .. } if !*is_zero && *num == *dst_u)
+                    });
+                    if !read_in_srcs {
+                        let phantom = KEY_UNI + *dst_u as u16;
+                        uses.retain(|&k| k != phantom);
+                    }
+                }
+            }
             // RD9 (`A129`): without `CUBIT_SYNC_CLASSES=1`, `scheduling_pass::{src,dest}_regs_plain`
             // skips operand 0 (`gdesc[UR]` / `[UR]`) on `tcgen05` ops and skips `UP0..UP6` defs on
             // `UISETP`/`UPLOP3`/`UIADD3`/`ULEA`/`ULOP3`/`VOTEU`. Surface both in `dep_stall` for
@@ -2537,6 +2643,18 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
                 }
             }
 
+            let mut urf_waw_defs: Vec<u8> = Vec::new();
+            if !sync_on && t.arch == "sm_120" && !t.only_barriers && t.defaults.uniform > 0 {
+                for &k in &defs {
+                    if (KEY_UNI..KEY_UPRED).contains(&k) {
+                        urf_waw_defs.push((k - KEY_UNI) as u8);
+                    }
+                }
+                urf_waw_defs.extend(sm120_extra_urf_waw_defs(ins));
+                urf_waw_defs.sort_unstable();
+                urf_waw_defs.dedup();
+            }
+
             Sem {
                 uses,
                 defs,
@@ -2545,6 +2663,7 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
                 res_defs,
                 bar_uses,
                 bar_defs,
+                urf_waw_defs,
                 class_id,
                 is_mma_class,
                 is_warp_mma,
@@ -2564,7 +2683,10 @@ pub(crate) fn semantics(insns: &[Instruction], t: &DepLatTable) -> Vec<Sem> {
 
 /// Does the instruction end the reaching definitions of key `k` that enter it (`transfer`)?
 pub(crate) fn ends_key(sem: &Sem, k: u16) -> bool {
-    if k >= KEY_BAR {
+    if k >= KEY_URF_WAW {
+        let u = (k - KEY_URF_WAW) as u8;
+        sem.urf_waw_defs.contains(&u) && !sem.guarded
+    } else if k >= KEY_BAR {
         // the barrier is re-set, or waited (its setter is then complete: nothing left to arm)
         let b = (k - KEY_BAR) as u8;
         sem.bar_defs.contains(&b) || sem.bar_uses.contains(&b)
@@ -2577,7 +2699,9 @@ pub(crate) fn ends_key(sem: &Sem, k: u16) -> bool {
 
 #[inline]
 fn defines_key(sem: &Sem, k: u16) -> bool {
-    if k >= KEY_BAR {
+    if k >= KEY_URF_WAW {
+        sem.urf_waw_defs.contains(&((k - KEY_URF_WAW) as u8))
+    } else if k >= KEY_BAR {
         sem.bar_defs.contains(&((k - KEY_BAR) as u8))
     } else if k >= KEY_RES {
         sem.res_defs.contains(&((k - KEY_RES) as usize))
@@ -2589,7 +2713,9 @@ fn defines_key(sem: &Sem, k: u16) -> bool {
 /// OUT state of instruction `i` from its IN state, optionally pruning entries whose elapsed
 /// distance reaches `prune_at` (sound whenever no table requirement can exceed `prune_at`).
 pub(crate) fn transfer_pruned(i: usize, st: &[Entry], sem: &Sem, stall: u8, prune_at: Option<u8>) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec::with_capacity(st.len() + sem.defs.len() + sem.res_defs.len() + sem.bar_defs.len());
+    let mut out: Vec<Entry> = Vec::with_capacity(
+        st.len() + sem.defs.len() + sem.res_defs.len() + sem.bar_defs.len() + sem.urf_waw_defs.len(),
+    );
     let i_u32 = i as u32;
     let new_elapsed = stall.min(CAP);
     match prune_at {
@@ -2617,6 +2743,9 @@ pub(crate) fn transfer_pruned(i: usize, st: &[Entry], sem: &Sem, stall: u8, prun
                 for &b in &sem.bar_defs {
                     out.push((KEY_BAR + b as u16, i_u32, new_elapsed));
                 }
+                for &u in &sem.urf_waw_defs {
+                    out.push((KEY_URF_WAW + u as u16, i_u32, new_elapsed));
+                }
             }
         }
         None => {
@@ -2637,6 +2766,9 @@ pub(crate) fn transfer_pruned(i: usize, st: &[Entry], sem: &Sem, stall: u8, prun
             }
             for &b in &sem.bar_defs {
                 out.push((KEY_BAR + b as u16, i_u32, new_elapsed));
+            }
+            for &u in &sem.urf_waw_defs {
+                out.push((KEY_URF_WAW + u as u16, i_u32, new_elapsed));
             }
         }
     }
@@ -2798,6 +2930,21 @@ pub(crate) fn needs_of_into(
         let (key, d, have) = (e.0, e.1 as usize, e.2);
         let prod = &insns[d];
         let psem = &sem[d];
+        if key >= KEY_URF_WAW {
+            if !psem.skip_raw_prod && d != c {
+                let u = (key - KEY_URF_WAW) as u8;
+                if csem.urf_waw_defs.contains(&u) {
+                    let waw_base = sm120_urf_waw_base(dep_class_str(prod), dep_class_str(cons));
+                    if waw_base > 0 {
+                        let l = waw_base.saturating_add(t.margin).min(CAP);
+                        if !out.iter().any(|n| n.key == key && n.def == d && n.need >= l) {
+                            out.push(Need { key, def: d, have, need: l, kind: "waw", res: None, defaulted: false });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if key >= KEY_BAR {
             if csem.bar_uses.contains(&((key - KEY_BAR) as u8)) && d != c {
                 // USETMAXREG.DEALLOC.CTAPOOL is a hardware-interlock S00 barrier setter;
@@ -2914,6 +3061,30 @@ pub(crate) fn needs_of_into(
                 out.push(Need { key, def: d, have, need: l, kind: "waw", res: None, defaulted: false });
             }
         }
+        // sm_120 silicon law (Probe-C GPU 6 RTX PRO 6000 Blackwell, 2026-12-27, w1/w32/g32,
+        // 100% stale-control & frozen-disasm verified): slower URF writers (`R2UR` ~10c writeback,
+        // UDP-ALU incl. `UIMAD.WIDE`/`UIADD3` ~6c writeback) retire out of order relative to
+        // faster uniform writers (`UMOV`, UDP-ALU). Overwriting the same `URx` closer than the
+        // writeback skew lets the older writer's delayed writeback clobber the younger writer:
+        //   - `R2UR -> UMOV` WAW: fails S=1..9, passes >= 10c
+        //   - `R2UR -> UDP-ALU` WAW: fails S=1..3, passes >= 4c
+        //   - `UDP-ALU (incl. UIMAD.WIDE/UIADD3) -> UMOV` WAW: fails S=1..5, passes >= 6c
+        if t.arch == "sm_120"
+            && !t.only_barriers
+            && t.defaults.uniform > 0
+            && d != c
+            && csem.urf_waw_defs.is_empty()
+            && (KEY_UNI..KEY_UPRED).contains(&key)
+            && csem.defs.contains(&key)
+        {
+            let waw_base = sm120_urf_waw_base(dep_class_str(prod), dep_class_str(cons));
+            if waw_base > 0 {
+                let l = waw_base.saturating_add(t.margin).min(CAP);
+                if !out.iter().any(|n| n.key == key && n.def == d && n.need >= l) {
+                    out.push(Need { key, def: d, have, need: l, kind: "waw", res: None, defaulted: false });
+                }
+            }
+        }
     }
     // CUBIT_SYNC_CLASSES: what has to have landed before a word that changes the warp's thread
     // set (`BSYNC`, `CALL`, `WARPSYNC.COLLECTIVE`, `NANOSLEEP.SYNCS`, `EXIT`), dispatches through a
@@ -3016,10 +3187,15 @@ pub fn check(insns: &[Instruction], t: &DepLatTable) -> Vec<Violation> {
         needs_of_into(insns, &sem, t, c, st, &mut None, &mut needs_buf);
         for nd in &needs_buf {
             if nd.have < nd.need {
+                let pub_key = if nd.key >= KEY_URF_WAW {
+                    KEY_UNI + (nd.key - KEY_URF_WAW)
+                } else {
+                    nd.key
+                };
                 out.push(Violation {
                     producer: nd.def,
                     consumer: c,
-                    key: nd.key,
+                    key: pub_key,
                     have: nd.have,
                     need: nd.need,
                     kind: match nd.res {
@@ -3129,10 +3305,15 @@ pub fn usage(insns: &[Instruction], t: &DepLatTable) -> Vec<EdgeUse> {
         let Some(st) = &an.ins[c] else { continue };
         for nd in needs_of(insns, &sem, t, c, st, &mut None) {
             let have = elapsed_in(st, nd.key, nd.def).unwrap_or(CAP);
+            let role_key = if nd.key >= KEY_URF_WAW {
+                KEY_UNI + (nd.key - KEY_URF_WAW)
+            } else {
+                nd.key
+            };
             let (kind, role) = match nd.res {
                 Some(ri) => ("resource".to_string(), t.resources[ri].name.clone()),
                 None if nd.kind == "barrier-arm" => (nd.kind.to_string(), "arm".to_string()),
-                None => (nd.kind.to_string(), roles_of(&insns[c], nd.key).join("+")),
+                None => (nd.kind.to_string(), roles_of(&insns[c], role_key).join("+")),
             };
             out.push(EdgeUse {
                 producer: nd.def,
@@ -3154,10 +3335,15 @@ pub fn usage(insns: &[Instruction], t: &DepLatTable) -> Vec<EdgeUse> {
 /// edge (the largest, where the word asks more than once) — `CUBIT_DUMP_STALL`: what holds a stall field.
 pub(crate) fn edge_of(insns: &[Instruction], sem: &[Sem], t: &DepLatTable, c: usize, st: &[Entry], key: u16, def: usize) -> Option<EdgeUse> {
     let nd = needs_of(insns, sem, t, c, st, &mut None).into_iter().filter(|nd| nd.key == key && nd.def == def).max_by_key(|nd| nd.need)?;
+    let role_key = if nd.key >= KEY_URF_WAW {
+        KEY_UNI + (nd.key - KEY_URF_WAW)
+    } else {
+        nd.key
+    };
     let (kind, role) = match nd.res {
         Some(ri) => ("resource".to_string(), t.resources[ri].name.clone()),
         None if nd.kind == "barrier-arm" => (nd.kind.to_string(), "arm".to_string()),
-        None => (nd.kind.to_string(), roles_of(&insns[c], nd.key).join("+")),
+        None => (nd.kind.to_string(), roles_of(&insns[c], role_key).join("+")),
     };
     Some(EdgeUse {
         producer: nd.def,
@@ -3825,10 +4011,15 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
                     }
                 }
                 if !placed_all && !touched {
+                    let pub_key = if nd.key >= KEY_URF_WAW {
+                        KEY_UNI + (nd.key - KEY_URF_WAW)
+                    } else {
+                        nd.key
+                    };
                     pending.push(Violation {
                         producer: nd.def,
                         consumer: c,
-                        key: nd.key,
+                        key: pub_key,
                         have: nd.have,
                         need: nd.need,
                         kind: match nd.res {
@@ -3992,7 +4183,9 @@ pub fn apply(insns: &mut [Instruction], t: &DepLatTable) -> Report {
 
 /// Human-readable form of a violation.
 pub fn describe(insns: &[Instruction], v: &Violation) -> String {
-    let key = if v.key == KEY_DRAIN {
+    let key = if v.key >= KEY_URF_WAW {
+        format!("UR{}", v.key - KEY_URF_WAW)
+    } else if v.key == KEY_DRAIN {
         v.kind.clone()
     } else if v.key >= KEY_BAR {
         format!("scoreboard {}", v.key - KEY_BAR)
@@ -4477,7 +4670,7 @@ mod tests {
         assert_eq!(section[0]["without"], serde_json::json!([".32"]));
         assert_eq!(section[0]["L"], 7);
         assert_eq!(section[0]["except"], serde_json::json!([{"consumer": "STS", "role": "r1"}, {"consumer": "STG", "role": "r1"}]));
-        assert_eq!(j["cells"].as_array().unwrap().len(), 674);
+        assert_eq!(j["cells"].as_array().unwrap().len(), 705);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let pair = ins("CS2R R6, SRZ");
         assert_eq!(old.latency(&pair, &ins("IMAD R8, R6, R5, R4"), 6), (6, false));
@@ -4495,7 +4688,7 @@ mod tests {
         assert_eq!(section["producers"], serde_json::json!(["IMAD.WIDE"]));
         assert_eq!(section["floor"], 5);
         assert_eq!(section["cells"].as_array().unwrap().len(), 8);
-        assert_eq!(j["cells"].as_array().unwrap().len(), 674);
+        assert_eq!(j["cells"].as_array().unwrap().len(), 705);
         let old = DepLatTable::from_json(&j.to_string()).unwrap();
         let wide = ins("IMAD.WIDE.U32 R6, R4, R5, RZ");
         let lop3 = ins("LOP3.LUT R8, R7, R5, RZ, 0x3c, !PT");

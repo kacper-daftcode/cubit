@@ -2649,7 +2649,7 @@ pub fn warpsync_collective_target_hazards(insns: &[Instruction]) -> Vec<Warpsync
                 endcollective_pc,
                 reason: "warpsync_collective_target_before_next_pc",
             });
-        } else if t % 16 != 0 || !valid_pcs.contains(&t) {
+        } else if !t.is_multiple_of(16) || !valid_pcs.contains(&t) {
             out.push(WarpsyncTargetFinding {
                 at: i,
                 pc,
@@ -2720,7 +2720,7 @@ pub fn rd13_usetmaxreg_lint(
                 if succ.opcode != "BRA" {
                     return false;
                 }
-                let matches_up = up_num.map_or(true, |u| {
+                let matches_up = up_num.is_none_or(|u| {
                     succ.guard
                         .as_ref()
                         .is_some_and(|g| g.uniform && g.pred == u && g.negated)
@@ -2754,7 +2754,7 @@ pub fn rd13_usetmaxreg_lint(
     }
 
     // P0 3-WG CTAPOOL = 504 cap (384 threads = 3 warpgroups; 3 * 168 = 504 max, stranding 8 regs/thd).
-    let round8 = |n: u32| ((n + 7) / 8) * 8;
+    let round8 = |n: u32| n.div_ceil(8) * 8;
     if reqntid_threads == Some(384) && !alloc_targets.is_empty() {
         let sum: u32 = if alloc_targets.len() >= 3 {
             alloc_targets.iter().map(|&(_, n)| round8(n)).sum()
@@ -3178,7 +3178,7 @@ pub fn rd12_atoms_lint_checks(insns: &[Instruction], arch: &str) -> Vec<Value> {
 
 /// RD13 TMA 7-swizzle period alignment verifier (`% 128 != 0 -> rc=716`, `0x080` phase-shift trap).
 pub fn rd13_tma_swizzle_alignment_check(offset: u64, swizzle_mode: &str) -> Option<&'static str> {
-    if offset % 128 != 0 {
+    if !offset.is_multiple_of(128) {
         return Some("tma_smem_misaligned_128b_rc716");
     }
     let req = match swizzle_mode {
@@ -3188,7 +3188,7 @@ pub fn rd13_tma_swizzle_alignment_check(offset: u64, swizzle_mode: &str) -> Opti
         "SWZ_128B" => 1024,
         _ => 128,
     };
-    if offset % req != 0 {
+    if !offset.is_multiple_of(req) {
         Some("tma_swizzle_0x080_phase_shift_trap")
     } else {
         None
