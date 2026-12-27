@@ -1155,18 +1155,44 @@ pub fn is_settle_word(word: &Instruction) -> bool {
         || (word.opcode == "NANOSLEEP" && has(word, "SYNCS"))
 }
 
+/// True for global/generic memory instructions whose `[R+URm+imm]` / `[R.64+URm+imm]`
+/// (`ARURI` / `ARURI64`) uniform address component is a 64-bit pair `URm:URm+1`
+/// (distinct from 32-bit shared/local memory ops `LDS`/`STS`/`LDL`/`STL`/`ATOMS`/`SYNCS`/`LDSM`/`STSM`).
+#[inline]
+pub(crate) fn is_global_64b_ur_addr_op(op: &str) -> bool {
+    matches!(
+        op,
+        "LDG" | "STG" | "LD" | "ST" | "ATOMG" | "REDG" | "ATOM" | "LDGMC"
+    )
+}
+
 /// The registers of a 64-bit address that neither the scheduler's convention nor `reg_xfer`
-/// lists: the HIGH half of a `.64` base (`desc[UR8][R4.64]` reads R4 and R5) and the second
-/// uniform register of the descriptor (`LDCU.64 UR8` fills UR8:UR9). nvcc builds the base as
-/// `LEA R4, P2, ... ; LEA.HI.X R5, ..., P2 ; LDG ... [R4.64]`: without the use the load was issued
-/// ONE cycle behind the `LEA.HI.X` (ptxas: never below 5 in 34 581 sites of the two censuses) and
-/// read a stale upper half of its address. Silicon: that one distance alone on ptxas's schedule
-/// of the served `fc1` is CUDA_ERROR_ILLEGAL_ADDRESS.
+/// lists: the HIGH half of a `.64` base (`desc[UR8][R4.64]` reads R4 and R5), the HIGH half of a
+/// 64-bit global/generic uniform address component (`[R6.U32+UR8]` / `[R6.64+UR8]` reads UR8:UR9),
+/// and the second uniform register of the descriptor (`LDCU.64 UR8` fills UR8:UR9). nvcc builds
+/// the base as `LEA R4, P2, ... ; LEA.HI.X R5, ..., P2 ; LDG ... [R4.64]`: without the use the
+/// load was issued ONE cycle behind the `LEA.HI.X` (ptxas: never below 5 in 34 581 sites of the
+/// two censuses) and read a stale upper half of its address. Silicon: that one distance alone on
+/// ptxas's schedule of the served `fc1` is CUDA_ERROR_ILLEGAL_ADDRESS.
 pub fn wide_address_uses(insn: &Instruction) -> Vec<(bool, u16)> {
+    let ur_addr_wide = is_global_64b_ur_addr_op(insn.opcode.as_str());
     let mut out: Vec<(bool, u16)> = Vec::new();
     for o in insn.operands.iter() {
         match o {
-            Operand::Addr { base_reg: Some(b), base_reg_suffix: Some(sfx), .. } if sfx.contains("64") && *b < 254 => out.push((false, *b as u16 + 1)),
+            Operand::Addr { base_reg, base_reg_suffix, ur_reg, .. } => {
+                if let (Some(b), Some(sfx)) = (base_reg, base_reg_suffix) {
+                    if sfx.contains("64") && *b < 254 {
+                        out.push((false, *b as u16 + 1));
+                    }
+                }
+                if ur_addr_wide {
+                    if let Some(u) = ur_reg {
+                        if *u < 254 {
+                            out.push((true, *u as u16 + 1));
+                        }
+                    }
+                }
+            }
             Operand::Desc { ur_idx, base_reg, base_reg_suffix, .. } => {
                 if let (Some(b), Some(sfx)) = (base_reg, base_reg_suffix) {
                     if sfx.contains("64") && *b < 254 {

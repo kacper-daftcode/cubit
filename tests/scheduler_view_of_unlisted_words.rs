@@ -88,9 +88,15 @@ fn what_the_view_does_not_list() {
     assert_eq!(u, [r(&[60, 61, 77, P + 1]), ur(&[8, 9])].concat());
     let (_, u) = view("LDGSTS.E.BYPASS.128 [R72], desc[UR12][R22.64]");
     assert_eq!(u, [r(&[22, 23, 72]), ur(&[12, 13])].concat());
-    // a 4-bit tensor instruction: one destination register, single-register sources (the 8-bit one above: fragments)
+    // Repaired: `OMMA.SF` now has full MMA fragment spans in `reg_liveness` (D=4, A=4, B=2, C=4, SFA/SFB=1).
     let (d, u) = view("OMMA.SF.16864.F32.E2M1.E2M1.E8 R20, R40, R118, R44, R97, R116, URZ");
-    assert_eq!((d, u), (r(&[20]), r(&[40, 44, 97, 116, 118])));
+    assert_eq!(
+        (d, u),
+        (
+            r(&[20, 21, 22, 23]),
+            r(&[40, 41, 42, 43, 44, 45, 46, 47, 97, 116, 118, 119])
+        )
+    );
     // Repaired: UPLOP3 writes its UP destination, ULEA writes its carry UP alongside high URs,
     // and UTMACCTL.PF reads its uniform address register.
     assert_eq!(

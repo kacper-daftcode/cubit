@@ -3253,7 +3253,7 @@ fn tier2_is_anchor(ins: &Instruction, table: &IsaTable) -> bool {
                 | "P2R" | "R2P" | "B2R" | "QSPC" | "BMOV" | "MOVM" | "MOV64IUR" | "GETLMEMBASE"
                 | "LDTM" | "STTM" | "STAS" | "UTCHMMA" | "UTCQMMA" | "UTCIMMA" | "UTCMMA"
                 | "UTCMXQMMA" | "UTCOMMA" | "UTCCP" | "OMMA" | "IMNMX"
-                | "DSETP" | "USEL" | "UVIMNMX"
+                | "DSETP" | "USEL" | "UVIMNMX" | "FCHK"
         )
     {
         return true;

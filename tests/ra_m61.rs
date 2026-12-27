@@ -137,14 +137,15 @@ fn t61_6_unknown_predicate_family_fails_closed() {
     // example; since 2026-11-04 the Strict transfer knows their selector read for the
     // SM120 stallfix R11 rule. FSETP was the example after that; since 2026-11-10 it is
     // modelled as ISETP's twin (the sm_120 attention kernel, tests/ra_sm120_attention.rs).
-    // HSETP2 and DSETP were added alongside FSETP in 0e2ffe2, so QSPC - whose register
-    // role is known (`cmp`) while its predicate destination is not modelled - is the
-    // unknown family here.)
-    let src = ksrc("    QSPC.E.S P3, RZ, [R4] ;\n");
+    // HSETP2 and DSETP were added alongside FSETP in 0e2ffe2, and QSPC's predicate
+    // destination is now modelled in Strict mode; use a genuinely synthetic predicate-
+    // carrying opcode (without register operands so it passes the register-role check
+    // and specifically exercises the unknown predicate-role fail-closed path).)
+    let src = ksrc("    FPSETP.GE.AND P3, PT, 0x1, 0x2, PT ;\n");
     let err = run_file(&src, RaMode::Identity).unwrap_err();
     assert!(
         format!("{err:#}").contains("unknown predicate-role"),
-        "QSPC-with-pred must fail closed: {err:#}"
+        "synthetic unknown pred op must fail closed: {err:#}"
     );
     // HSETP2 and DSETP follow ISETP's `P_P_..._P` shape (0e2ffe2): both go through
     let src = ksrc("    HSETP2.GT.AND P3, PT, R1, R2, PT ;\n");

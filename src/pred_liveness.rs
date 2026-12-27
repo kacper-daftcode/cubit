@@ -142,8 +142,8 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
                     }
                 }
                 true
-            } else if is_x && insn.modifiers.len() == 1 {
-                // IMAD.X: last predicate is the carry-in (read).
+            } else if is_x && (mode == XferMode::Strict || insn.modifiers.len() == 1) {
+                // IMAD.X (and IMAD.U32.X in Strict): last predicate is the carry-in (read).
                 if let Some(&last) = p.last() {
                     use_at(&mut x, last);
                 }
@@ -190,6 +190,9 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
                 if let Some(n) = pred_num_at(insn, idx, true) {
                     x.uuses.insert(n);
                 }
+            }
+            for &idx in p {
+                use_at(&mut x, idx);
             }
             true
         }
@@ -296,6 +299,82 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             if matches!(insn.operands.first(), Some(Operand::Pred { .. })) {
                 def_at(&mut x, 0);
             }
+            if mode == XferMode::Strict {
+                for &idx in p.iter().filter(|&&i| i != 0) {
+                    use_at(&mut x, idx);
+                }
+            }
+            true
+        }
+        // Strict-only ATOM / ATOMS / LDG / LD predicate forms: leading op 0 Pred is a DEF
+        // (`LDG_P_R_dARI`, `ATOM_P_R_*`, `ATOMS_P_*`), trailing Pred is a USE (`LDG_P_R_dARI_P`,
+        // `LDG_R_dARI_P`, `LD_R_dARI_P`).
+        "ATOM" | "ATOMS" | "LDG" | "LD" if mode == XferMode::Strict => {
+            if matches!(insn.operands.first(), Some(Operand::Pred { .. })) {
+                def_at(&mut x, 0);
+            }
+            for &idx in p.iter().filter(|&&i| i != 0) {
+                use_at(&mut x, idx);
+            }
+            true
+        }
+        // Strict-only leading-predicate-dest forms:
+        //   - `FCHK Pd, Ra, Rb/URb/FI`
+        //   - `MATCH.ALL Pd, Rd, Rs`
+        //   - `R2UR Pd, URd, Rs`
+        //   - `QSPC.* Pd, Rd, [addr]`
+        "FCHK" | "MATCH" | "R2UR" | "QSPC" if mode == XferMode::Strict => {
+            if matches!(insn.operands.first(), Some(Operand::Pred { .. })) {
+                def_at(&mut x, 0);
+            }
+            for &idx in p.iter().filter(|&&i| i != 0) {
+                use_at(&mut x, idx);
+            }
+            true
+        }
+        // Strict-only `B2R.RESULT Rd, Pd` (`B2R_R_P`): trailing Pred at bits [83:81] is the
+        // barrier-reduction predicate destination (`bar.red.{and,or}.pred`).
+        "B2R" if mode == XferMode::Strict => {
+            if let Some(&last) = p.last() {
+                def_at(&mut x, last);
+            }
+            true
+        }
+        // Strict-only `BAR.RED.* ..., Ps` and `HFMA2.*.RELU ..., P`: trailing Pred is a USE.
+        "BAR" | "HFMA2" if mode == XferMode::Strict => {
+            for &idx in p {
+                use_at(&mut x, idx);
+            }
+            true
+        }
+        // Strict-only warp-cooperative MMA explicit predicate / accumulate-gate UP operands
+        // (`HMMA.*_P_R_R_R_R`, `DMMA.*_P_R_R_R_*`, `IMMA.*_R_R_R_R_UP`, `QMMA.*_UP`, `OMMA.*_UP`).
+        "HMMA" | "DMMA" | "IMMA" | "QMMA" | "OMMA" if mode == XferMode::Strict => {
+            for &idx in p {
+                use_at(&mut x, idx);
+            }
+            for &idx in &has_up {
+                if let Some(n) = pred_num_at(insn, idx, true) {
+                    x.uuses.insert(n);
+                }
+            }
+            true
+        }
+        // Strict-only control / sync instructions carrying an explicit Pred/UPred operand
+        // (`BRX_P_R_II`, `BRXU_P_UR_II`, `RET_P_*`, `EXIT_P`, `BREAK_P_B`, `WARPSYNC_P_*`,
+        // `NANOSLEEP_P_*`, `ENDCOLLECTIVE_P`, `PMTRIG_P_II`, `PREEXIT_P`, `CCTL.IVALL_P`).
+        "BRX" | "BRXU" | "RET" | "EXIT" | "BREAK" | "WARPSYNC" | "NANOSLEEP"
+        | "ENDCOLLECTIVE" | "PMTRIG" | "PREEXIT" | "CCTL"
+            if mode == XferMode::Strict =>
+        {
+            for &idx in p {
+                use_at(&mut x, idx);
+            }
+            for &idx in &has_up {
+                if let Some(n) = pred_num_at(insn, idx, true) {
+                    x.uuses.insert(n);
+                }
+            }
             true
         }
         // Strict-only delta (2026-11-04, SM120 stallfix R11): the select family reads its
@@ -307,8 +386,9 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             }
             true
         }
-        "LEA" if mode == XferMode::Strict => {
+        "LEA" | "FLO" if mode == XferMode::Strict => {
             // LEA Rd, Pout, Ra, Rb, imm (carry-out at slot 1); LEA.HI.X Rd, ..., Pin (carry-in at last slot).
+            // FLO.U32 Rd, Pout, Ra (sm121a pred-dest form): pred at slot 1 is DEF.
             if matches!(insn.operands.get(1), Some(Operand::Pred { .. })) {
                 def_at(&mut x, 1);
             }
@@ -321,7 +401,7 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
             }
             true
         }
-        "ULEA" if mode == XferMode::Strict => {
+        "ULEA" | "UCLEA" | "UFLO" if mode == XferMode::Strict => {
             if matches!(insn.operands.get(1), Some(Operand::UPred { .. })) {
                 if let Some(n) = pred_num_at(insn, 1, true) {
                     x.udefs.insert(n);
@@ -345,7 +425,7 @@ pub fn pred_xfer(insn: &Instruction, mode: XferMode) -> PredXfer {
         // Any other shape (sm_103a's `VIMNMX R, P, P, R, R, P` with two predicates behind the
         // destination) stays outside the family: no evidence for the roles of those slots.
         // Compat stays blind (predcheck.py parity), exactly as for SEL.
-        "FMNMX" | "VIMNMX" | "HMNMX2" | "FMNMX3" | "VIADDMNMX"
+        "FMNMX" | "VIMNMX" | "HMNMX2" | "FMNMX3" | "VIADDMNMX" | "VHMNMX" | "VIMNMX3"
             if mode == XferMode::Strict
                 && p.len() == 1
                 && p[0] == insn.operands.len() - 1
@@ -603,8 +683,9 @@ pub fn cfg_successors(insns: &[Instruction], i: usize) -> Vec<usize> {
 
     match insn.opcode.as_str() {
         "EXIT" => {
-            // Conditional `@P0 EXIT` / `@!P0 EXIT` / `@UP0 EXIT` falls through when guard is false!
-            if has_cond_guard {
+            // Conditional `@P0 EXIT` / `@!P0 EXIT` / `@UP0 EXIT` or pred-operand `EXIT P0` / `EXIT !PT`
+            // falls through when the condition is false!
+            if has_cond_guard || has_cond_pred_op {
                 nxt
             } else {
                 vec![]
@@ -677,7 +758,7 @@ pub fn cfg_successors(insns: &[Instruction], i: usize) -> Vec<usize> {
             e
         }
         "RET" => {
-            if has_cond_guard {
+            if has_cond_guard || has_cond_pred_op {
                 nxt
             } else {
                 vec![]

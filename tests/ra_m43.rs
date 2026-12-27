@@ -154,9 +154,9 @@ fn t_full_zero_change_when_pool_matches_order() {
 #[test]
 fn t_full_unknown_op_fail_closed() {
     // An op outside the operand_roles section must stop the pass (M3 doctrine).
-    // (FSEL originally; BUG-118 roles landing added it; DSETP was added as `f64cmp`
-    // in 0e2ffe2 -- use BMSK, still unroled, encoder row `BMSK_R_R_R` present.)
-    let src = ksrc("    BMSK R4, R5, R6 ;\n");
+    // (FSEL, DSETP, and BMSK have since gained register-role models; use a genuinely
+    // synthetic unknown opcode so this fail-closed pin never silently goes stale.)
+    let src = ksrc("    UNLISTEDOP R4, R5, R6 ;\n");
     let e = run_file(&src, RaMode::Full).expect_err("unknown role op must fail closed");
     let msg = format!("{e:#}");
     assert!(msg.contains("unknown register-role"), "msg: {msg}");

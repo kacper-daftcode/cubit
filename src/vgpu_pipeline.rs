@@ -170,6 +170,32 @@ impl PipelineConfig {
             run_scheduler: true,
         }
     }
+
+    /// Default `sm_120` / `sm_121a` (RTX 5090 / RTX PRO 6000 / GB10) pipeline configuration
+    /// loading `dep_stall::SM120_TABLE`.
+    pub fn sm120_default() -> Self {
+        let dep_table = DepLatTable::from_json(SM120_TABLE)
+            .expect("bundled dep_latency_sm120.json must parse");
+        Self {
+            dep_latency_sm103a: Some(dep_table),
+            enable_sched2: true,
+            enable_sync_classes: true,
+            fail_closed_on_raw: true,
+            check_regcount_shadow: true,
+            declared_regcount: None,
+            run_scheduler: true,
+        }
+    }
+
+    /// Default pipeline configuration selected by numeric SM architecture
+    /// (`103` / `100` -> `sm103a_default()`, `120` / `121` -> `sm120_default()`, fallback `sm120_default()`).
+    pub fn for_arch(target_sm: u32) -> Self {
+        match target_sm {
+            100 | 103 => Self::sm103a_default(),
+            120 | 121 => Self::sm120_default(),
+            _ => Self::sm120_default(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,10 +1188,13 @@ impl Default for TableRoles {
     }
 }
 
-/// Complete `sm_103a` register & predicate liveness analysis built from `table`'s own
-/// `operand_roles` aux section (NOT bundled SM120) over `cfg_flow::Cfg`.
+/// Complete Blackwell (`sm_103a` / `sm_120` / `sm_121a`) register & predicate liveness
+/// analysis built from `table`'s own `operand_roles` aux section (falling back to bundled
+/// `operand_roles` for loaded tables like `sm121a.json.gz` that omit the section) over `cfg_flow::Cfg`.
 #[derive(Debug, Clone)]
 pub struct Sm103aLiveness {
+    /// Target SM architecture (`table.target_sm()`, e.g. `103`, `120`, `121`).
+    pub target_sm: u32,
     pub rdefs: Vec<BTreeSet<u8>>,
     pub ruses: Vec<BTreeSet<u8>>,
     pub udefs: Vec<BTreeSet<u8>>,
@@ -1207,23 +1236,36 @@ impl Sm103aLiveness {
         (0..usable_excl).filter(|r| !live.contains(r)).collect()
     }
 
-    /// Free uniform registers immediately BEFORE instruction `point` over the full `sm_103a`
-    /// uniform register file `UR0..=UR254` (`UR63` is real; `URZ = 0xFF` is never returned).
+    /// Free uniform registers immediately BEFORE instruction `point` over the target's
+    /// architectural uniform register file (`UR0..=UR62` on `sm_120`/`sm_121a`,
+    /// `UR0..=UR254` on `sm_100a`/`sm_103a` where `UR63` is real; `URZ` is never returned).
     pub fn free_uniform_regs(&self, point: usize) -> Vec<u8> {
         if point >= self.ulive_in.len() {
             return Vec::new();
         }
+        let max_ur = if self.target_sm == 120 || self.target_sm == 121 {
+            62u8
+        } else {
+            254u8
+        };
         let live = &self.ulive_in[point];
-        (0u8..=254u8).filter(|u| !live.contains(u)).collect()
+        (0u8..=max_ur).filter(|u| !live.contains(u)).collect()
     }
 
-    /// Free uniform registers immediately AFTER instruction `point` over `UR0..=UR254`.
+    /// Free uniform registers immediately AFTER instruction `point` over the target's
+    /// architectural uniform register file (`UR0..=UR62` on `sm_120`/`sm_121a`,
+    /// `UR0..=UR254` on `sm_100a`/`sm_103a`).
     pub fn free_uniform_regs_after(&self, point: usize) -> Vec<u8> {
         if point >= self.ulive_out.len() {
             return Vec::new();
         }
+        let max_ur = if self.target_sm == 120 || self.target_sm == 121 {
+            62u8
+        } else {
+            254u8
+        };
         let live = &self.ulive_out[point];
-        (0u8..=254u8).filter(|u| !live.contains(u)).collect()
+        (0u8..=max_ur).filter(|u| !live.contains(u)).collect()
     }
 
     /// Free vector predicates (`P0..=P6`, never `PT=7`) immediately BEFORE instruction `point`.
@@ -1274,7 +1316,7 @@ fn ldtm_sttm_width(insn: &Instruction) -> usize {
         .unwrap_or(1)
 }
 
-/// Atomic / reduction access width in 32-bit registers from opcode modifiers.
+/// Atomic / reduction / typed-load access width in 32-bit registers from opcode modifiers.
 fn atom_width_sm103a(insn: &Instruction) -> usize {
     let full = insn.opcode_full.as_str();
     let has = |m: &str| full.split('.').any(|seg| seg == m);
@@ -1289,11 +1331,81 @@ fn atom_width_sm103a(insn: &Instruction) -> usize {
         || has("F32x2")
         || has("F16x4")
         || has("BF16x4")
+        || has("WIDE")
     {
         2
     } else {
         1
     }
+}
+
+/// Exact `(dest_width, src_width)` in 32-bit registers for `F2F` / `I2F` / `F2I`,
+/// scanning type modifiers in order so `.FTZ` / rounding modifiers never misalign widths.
+fn fcvt_widths_sm103a(insn: &Instruction) -> (usize, usize) {
+    let types: Vec<&str> = insn
+        .modifiers
+        .iter()
+        .map(String::as_str)
+        .filter(|m| {
+            matches!(
+                *m,
+                ".F64"
+                    | ".F32"
+                    | ".F16"
+                    | ".BF16"
+                    | ".TF32"
+                    | ".E4M3"
+                    | ".E5M2"
+                    | ".E2M1"
+                    | ".E2M3"
+                    | ".E3M2"
+                    | ".E3M4"
+                    | ".S64"
+                    | ".U64"
+                    | ".S32"
+                    | ".U32"
+                    | ".S16"
+                    | ".U16"
+                    | ".S8"
+                    | ".U8"
+            )
+        })
+        .collect();
+    match insn.opcode.as_str() {
+        "F2I" => (
+            if types.iter().any(|m| matches!(*m, ".S64" | ".U64")) { 2 } else { 1 },
+            if types.contains(&".F64") { 2 } else { 1 },
+        ),
+        "I2F" => (
+            if types.contains(&".F64") { 2 } else { 1 },
+            if types.iter().any(|m| matches!(*m, ".S64" | ".U64")) { 2 } else { 1 },
+        ),
+        _ => {
+            if types.len() >= 2 {
+                (
+                    if types[0] == ".F64" { 2 } else { 1 },
+                    if types[1] == ".F64" { 2 } else { 1 },
+                )
+            } else if types.first().is_some_and(|m| *m == ".F64") {
+                (2, 2)
+            } else {
+                (1, 1)
+            }
+        }
+    }
+}
+
+/// Coordinate rank for TMA instructions (`UTMALDG`/`UTMASTG`/`UTMAREDG`/`UTMAPF`).
+fn tma_rank_sm103a(insn: &Instruction) -> usize {
+    if insn.opcode_full.contains(".GATHER4") || insn.opcode_full.contains(".SCATTER4") {
+        return 5;
+    }
+    for (m, r) in [(".5D", 5), (".4D", 4), (".3D", 3), (".2D", 2), (".1D", 1)] {
+        if insn.opcode_full.contains(m) {
+            return r;
+        }
+    }
+    0
 }
 
 fn insert_span(set: &mut BTreeSet<u8>, base: u8, width: usize) {
@@ -1311,6 +1423,7 @@ fn use_op_sm103a(
     uuses: &mut BTreeSet<u8>,
     width: usize,
     aw: &TableAddrWidths,
+    ur_addr_wide: bool,
 ) {
     match o {
         Operand::Reg { num, .. } => {
@@ -1341,7 +1454,8 @@ fn use_op_sm103a(
             }
             if let Some(u) = ur_reg {
                 if *u < 255 {
-                    insert_span(uuses, *u, 1);
+                    let uw = if ur_addr_wide && *u < 254 { 2 } else { 1 };
+                    insert_span(uuses, *u, uw);
                 }
             }
         }
@@ -1430,23 +1544,35 @@ fn dest_slot_before_mem(insn: &Instruction, uniform_too: bool) -> Option<usize> 
         })
 }
 
-/// Fallback role class for well-known `sm_103a` instructions that are absent from the
-/// R0b-derived `operand_roles` table (only consulted when `table.aux_section("operand_roles")`
-/// has no entry for `op`).
+/// Fallback role class for well-known Blackwell (`sm_103a` / `sm_120` / `sm_121a`)
+/// instructions that are absent from the R0b-derived `operand_roles` table (only consulted
+/// when `table.aux_section("operand_roles")` has no entry for `op`).
 fn sm103a_extended_role(op: &str) -> Option<&'static str> {
     match op {
-        "LDL" | "LDG" | "LDTM" | "SULD" | "TEX" | "TLD" | "TLD4" | "TXQ" => Some("load"),
-        "STL" | "STTM" | "SUST" | "RED" => Some("store"),
-        "IADD" | "ULEA" | "USHF" | "UPRMT" | "USEL" | "UBREV" | "UFLO" | "UPOPC" | "USGXT"
-        | "UIABS" | "UIMNMX" | "UVIMNMX" | "UFADD" | "UFMUL" | "UFFMA" | "UFSEL" | "UFMNMX"
+        "LDL" | "LDG" | "LDGMC" | "LDTM" | "SULD" | "TEX" | "TLD" | "TLD4" | "TXQ" => {
+            Some("load")
+        }
+        "STL" | "STAS" | "STTM" | "SUST" | "RED" => Some("store"),
+        "IADD" | "ULEA" | "UCLEA" | "USHF" | "UPRMT" | "USEL" | "UBMSK" | "UBREV" | "UFLO"
+        | "UPOPC" | "USGXT" | "UIABS" | "UIMNMX" | "UVIMNMX" | "UFADD" | "UFMUL" | "UFFMA"
+        | "UFSEL" | "UFMNMX" | "UFHADD" | "UFHFMA" | "UF2I" | "UI2F" | "UI2FP" | "UP2UR"
         | "DSEL" | "FSET" | "DSET" | "ISET" | "HSET2" | "HMNMX2" | "VIADD" | "VIADDMNMX"
-        | "VSHL" | "BMOV" | "LEPC" => Some("alu"),
-        "FADD2" | "FMUL2" | "FFMA2" => Some("f64alu"),
+        | "VSHL" | "BMSK" | "F2IP" | "FHFMA" | "FMNMX3" | "I2I" | "I2IP" | "IDP" | "MOVM"
+        | "P2R" | "QADD4" | "QFMA4" | "QMUL4" | "VHMNMX" | "VIMNMX3" => Some("alu"),
+        "FRND" => Some("frnd"),
+        "LEPC" => Some("lepc"),
+        "MOV64IUR" => Some("mov64iur"),
+        "BMOV" => Some("bmov"),
+        "RPCMOV" => Some("rpcmov"),
+        "FADD2" | "FMUL2" | "FFMA2" => Some("fp32x2"),
         "CS2UR" => Some("cs2r"),
-        "DSETP" | "UFSETP" | "UPLOP3" | "UTMALDG" | "UTMASTG" | "UTMAPF" | "UTMACCTL"
-        | "UTMACMDFLUSH" | "UTMASWS" | "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA"
-        | "UTCATOMSWS" | "UTCCP" | "UTCBAR" | "USETMAXREG" | "FENCE" | "YIELD" | "JMX"
-        | "JMXU" | "PRET" | "UVIRTCOUNT" => Some("cmp"),
+        "DSETP" => Some("f64cmp"),
+        "ARRIVES" | "FCHK" | "R2P" | "UR2UP" | "UFSETP" | "UPLOP3" | "UTMALDG" | "UTMASTG"
+        | "UTMAREDG" | "UTMAPF" | "UTMACCTL" | "UTMACMDFLUSH" | "UTMASWS" | "UTCQMMA"
+        | "UTCHMMA" | "UTCIMMA" | "UTCMMA" | "UTCOMMA" | "UTCATOMSWS" | "UTCCP" | "UTCBAR"
+        | "UTCSHIFT" | "UBLKPF" | "UBLKRED" | "USETMAXREG" | "UGETNEXTWORKID" | "UMEMSETS"
+        | "FENCE" | "YIELD" | "JMX" | "JMXU" | "PRET" | "UVIRTCOUNT" | "ACQSHMINIT"
+        | "UCGABAR" | "BREAK" | "PMTRIG" => Some("cmp"),
         "QMMA" | "DMMA" | "OMMA" => Some("mma"),
         "ATOMS" => Some("atom"),
         _ => None,
@@ -1470,6 +1596,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
     let w = dest_width_sm103a(insn);
     let op = insn.opcode.as_str();
     let wide = insn.modifiers.iter().any(|m| m == ".WIDE");
+    let ur_addr_wide = crate::sync_class::is_global_64b_ur_addr_op(op);
 
     let merge_wide_uses = |insn: &Instruction, ruses: &mut BTreeSet<u8>, uuses: &mut BTreeSet<u8>| {
         for (is_u, reg) in crate::sync_class::wide_operand_uses(insn)
@@ -1486,12 +1613,29 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
         }
     };
 
-    // tcgen05 LDTM.xN Rd, tmem[URn]: writes N consecutive GPRs Rd..Rd+N; reads tmem[URn].
+    // tcgen05 LDTM.xN:
+    // - 1-dest `LDTM.xN Rd, tmem[URn]`: writes N consecutive GPRs Rd..Rd+N-1; reads tmem[URn].
+    // - 2-dest `LDTM.F32.*.STAT.xN Rd_stat, Rd_vec, tmem[URn]`: writes Rd_stat (width 1) and
+    //   Rd_vec..Rd_vec+N-1 (width N); reads tmem[URn].
     if op == "LDTM" {
         let lw = ldtm_sttm_width(insn);
-        def_op0_sm103a(insn, &mut rdefs, &mut udefs, lw);
-        for o in insn.operands.iter().skip(1) {
-            use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+        let two_dest = matches!(insn.operands.first(), Some(Operand::Reg { .. }))
+            && matches!(insn.operands.get(1), Some(Operand::Reg { .. }));
+        if two_dest {
+            def_op0_sm103a(insn, &mut rdefs, &mut udefs, 1);
+            if let Some(Operand::Reg { num, .. }) = insn.operands.get(1) {
+                if *num < 255 {
+                    insert_span(&mut rdefs, *num, lw);
+                }
+            }
+            for o in insn.operands.iter().skip(2) {
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
+            }
+        } else {
+            def_op0_sm103a(insn, &mut rdefs, &mut udefs, lw);
+            for o in insn.operands.iter().skip(1) {
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
+            }
         }
         return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
     }
@@ -1501,8 +1645,84 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
         let sw = ldtm_sttm_width(insn);
         for o in &insn.operands {
             match o {
-                Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, sw, aw),
-                _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
+                Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, sw, aw, ur_addr_wide),
+                _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+            }
+        }
+        return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+    }
+
+    // VOTEU: 3-op `VOTEU.ANY URd, UPd, Ps` writes uniform destination URd (slot 0);
+    // 2-op `VOTEU.ALL UPd, Ps` carries no UReg and produces empty reg xfer.
+    if op == "VOTEU" {
+        let mut ureg_dst_seen = false;
+        for o in &insn.operands {
+            match o {
+                Operand::UReg { num, is_zero, .. } if !ureg_dst_seen => {
+                    if !*is_zero && *num < 255 {
+                        udefs.insert(*num);
+                    }
+                    ureg_dst_seen = true;
+                }
+                _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+            }
+        }
+        return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+    }
+
+    // IMNMX[.64|.S64|.U64] / UIMNMX[.64|.S64|.U64]:
+    // Leading predicate outputs (P0, P1 / UP0, UP1) precede destination at slot 2;
+    // `.64`/`.S64`/`.U64` operate on 64-bit register/UR pairs for dest AND sources.
+    if op == "IMNMX" {
+        let ew = if insn
+            .modifiers
+            .iter()
+            .any(|m| matches!(m.as_str(), ".64" | ".S64" | ".U64"))
+        {
+            2
+        } else {
+            1
+        };
+        let mut dst_done = false;
+        for o in &insn.operands {
+            match o {
+                Operand::Reg { num, .. } if !dst_done => {
+                    if *num < 255 {
+                        insert_span(&mut rdefs, *num, ew);
+                    }
+                    dst_done = true;
+                }
+                Operand::Reg { .. } | Operand::UReg { .. } => {
+                    use_op_sm103a(o, &mut ruses, &mut uuses, ew, aw, ur_addr_wide);
+                }
+                _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+            }
+        }
+        return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+    }
+    if op == "UIMNMX" {
+        let ew = if insn
+            .modifiers
+            .iter()
+            .any(|m| matches!(m.as_str(), ".64" | ".S64" | ".U64"))
+        {
+            2
+        } else {
+            1
+        };
+        let mut dst_done = false;
+        for o in &insn.operands {
+            match o {
+                Operand::UReg { num, is_zero, .. } if !dst_done => {
+                    if !*is_zero && *num < 255 {
+                        insert_span(&mut udefs, *num, ew);
+                    }
+                    dst_done = true;
+                }
+                Operand::UReg { .. } | Operand::Reg { .. } => {
+                    use_op_sm103a(o, &mut ruses, &mut uuses, ew, aw, ur_addr_wide);
+                }
+                _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
             }
         }
         return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
@@ -1518,7 +1738,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                     udefs.insert(*num);
                 }
                 for o in insn.operands.iter().skip(2) {
-                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
                 }
             }
             (Some(Operand::UReg { num, is_zero, .. }), _) => {
@@ -1526,29 +1746,60 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                     udefs.insert(*num);
                 }
                 for o in insn.operands.iter().skip(1) {
-                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
                 }
             }
             _ => {
                 for o in &insn.operands {
-                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
                 }
             }
         }
         return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
     }
 
-    // tcgen05 / TMA async ops with implicit descriptor / coordinate / tensor-map UR tuples.
+    // TMA async reductions (`UTMAREDG`): addr 0 reads smem + rank coords, addr 1 reads 64-bit tmap pair.
+    if op == "UTMAREDG" {
+        let rank = tma_rank_sm103a(insn);
+        let mut addr_ord = 0usize;
+        for o in &insn.operands {
+            match o {
+                Operand::Addr { ur_reg: Some(u), .. } if *u < 255 => {
+                    let uw = if addr_ord == 0 {
+                        1 + rank
+                    } else if addr_ord == 1 {
+                        2
+                    } else {
+                        1
+                    };
+                    insert_span(&mut uuses, *u, uw);
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
+                    addr_ord += 1;
+                }
+                Operand::Addr { .. } => {
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
+                    addr_ord += 1;
+                }
+                _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+            }
+        }
+        return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
+    }
+
+    // tcgen05 / TMA / bulk async ops with implicit descriptor / coordinate / tensor-map UR tuples.
     if matches!(
         op,
         "UTCQMMA"
             | "UTCHMMA"
             | "UTCIMMA"
             | "UTCMMA"
+            | "UTCOMMA"
             | "UTMALDG"
             | "UTMASTG"
             | "UTMAPF"
             | "UBLKCP"
+            | "UBLKPF"
+            | "UBLKRED"
             | "UTMACCTL"
             | "UTMACMDFLUSH"
             | "UTCCP"
@@ -1564,16 +1815,17 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
             }
         }
         for o in &insn.operands {
-            use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+            use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
         }
         return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
     }
 
     // Pred-dest forms where operand 1 is the register destination (NOT a source):
     //   - `LOP3.LUT Pd, Rd, Ra, Rb, Rc, lut, Pin`
+    //   - `MATCH.ALL Pd, Rd, Rs`
     //   - `ULOP3.LUT UPd, URd, URa, URb, URc, lut, UPin`
     //   - `R2UR Pd, URd, Rs`
-    if op == "LOP3" {
+    if matches!(op, "LOP3" | "MATCH") {
         if let (Some(Operand::Pred { .. }), Some(Operand::Reg { num, .. })) =
             (insn.operands.first(), insn.operands.get(1))
         {
@@ -1581,7 +1833,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                 rdefs.insert(*num);
             }
             for o in insn.operands.iter().skip(2) {
-                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
             }
             return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
         }
@@ -1594,7 +1846,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                 udefs.insert(*num);
             }
             for o in insn.operands.iter().skip(2) {
-                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
             }
             return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
         }
@@ -1607,7 +1859,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                 udefs.insert(*num);
             }
             for o in insn.operands.iter().skip(2) {
-                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
             }
             return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
         }
@@ -1624,7 +1876,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
             // Conservatively treat all touched registers as uses so free_*_regs never clobbers them,
             // while marking known = false so callers can fail-closed.
             for o in &insn.operands {
-                use_op_sm103a(o, &mut ruses, &mut uuses, w.max(1), aw);
+                use_op_sm103a(o, &mut ruses, &mut uuses, w.max(1), aw, ur_addr_wide);
             }
             merge_wide_uses(insn, &mut ruses, &mut uuses);
             return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: false };
@@ -1634,16 +1886,27 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
 
     if op == "PLOP3" {
         for o in &insn.operands {
-            use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+            use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
         }
         return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: true };
     }
 
     match cls {
         "alu" => {
+            let src_pair = matches!(op, "IADD" | "MOV" | "UMOV" | "SEL" | "USEL" | "UIADD3")
+                && insn
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), ".64" | ".S64" | ".U64"));
+            let sw = if src_pair { 2 } else { 1 };
             def_op0_sm103a(insn, &mut rdefs, &mut udefs, w);
             for o in insn.operands.iter().skip(1) {
-                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => {
+                        use_op_sm103a(o, &mut ruses, &mut uuses, sw, aw, ur_addr_wide);
+                    }
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+                }
             }
             if wide {
                 let c = insn
@@ -1653,39 +1916,130 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                     .rev()
                     .find(|o| !matches!(o, Operand::Pred { .. } | Operand::UPred { .. }));
                 if let Some(op_c) = c {
-                    use_op_sm103a(op_c, &mut ruses, &mut uuses, 2, aw);
+                    use_op_sm103a(op_c, &mut ruses, &mut uuses, 2, aw, ur_addr_wide);
+                }
+            }
+        }
+        "frnd" => {
+            let ew = if insn.modifiers.iter().any(|m| m == ".F64") { 2 } else { 1 };
+            def_op0_sm103a(insn, &mut rdefs, &mut udefs, ew);
+            for o in insn.operands.iter().skip(1) {
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => {
+                        use_op_sm103a(o, &mut ruses, &mut uuses, ew, aw, ur_addr_wide);
+                    }
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+                }
+            }
+        }
+        "lepc" | "mov64iur" => {
+            def_op0_sm103a(insn, &mut rdefs, &mut udefs, 2);
+        }
+        "bmov" => {
+            let bw = if insn.modifiers.iter().any(|m| m == ".64") { 2 } else { 1 };
+            if matches!(
+                insn.operands.first(),
+                Some(Operand::Reg { .. } | Operand::UReg { .. })
+            ) {
+                def_op0_sm103a(insn, &mut rdefs, &mut udefs, bw);
+                for o in insn.operands.iter().skip(1) {
+                    match o {
+                        Operand::Reg { .. } | Operand::UReg { .. } => {
+                            use_op_sm103a(o, &mut ruses, &mut uuses, bw, aw, ur_addr_wide);
+                        }
+                        _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+                    }
+                }
+            } else {
+                for o in &insn.operands {
+                    match o {
+                        Operand::Reg { .. } | Operand::UReg { .. } => {
+                            use_op_sm103a(o, &mut ruses, &mut uuses, bw, aw, ur_addr_wide);
+                        }
+                        _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+                    }
+                }
+            }
+        }
+        "rpcmov" => {
+            if matches!(insn.operands.first(), Some(Operand::Reg { .. })) {
+                def_op0_sm103a(insn, &mut rdefs, &mut udefs, 1);
+                for o in insn.operands.iter().skip(1) {
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
+                }
+            } else {
+                for o in &insn.operands {
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
+                }
+            }
+        }
+        "fp32x2" => {
+            def_op0_sm103a(insn, &mut rdefs, &mut udefs, 2);
+            for (idx, o) in insn.operands.iter().enumerate().skip(1) {
+                let sw = if crate::sync_class::fp32x2_operand_is_pair(insn, idx) {
+                    2
+                } else {
+                    1
+                };
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => {
+                        use_op_sm103a(o, &mut ruses, &mut uuses, sw, aw, ur_addr_wide);
+                    }
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+                }
+            }
+        }
+        "f64cmp" => {
+            for o in &insn.operands {
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => {
+                        use_op_sm103a(o, &mut ruses, &mut uuses, 2, aw, ur_addr_wide);
+                    }
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
                 }
             }
         }
         "load" => {
+            let lw = atom_width_sm103a(insn).max(w);
             let nlead = insn
                 .operands
                 .iter()
-                .take_while(|o| matches!(o, Operand::Reg { .. }))
+                .take_while(|o| matches!(o, Operand::Reg { .. } | Operand::UReg { .. }))
                 .count();
-            if w == 8 && nlead == 2 {
-                def_op0_sm103a(insn, &mut rdefs, &mut udefs, 4);
+            if matches!(insn.operands.first(), Some(Operand::Pred { .. }))
+                && matches!(insn.operands.get(1), Some(Operand::Reg { .. }))
+            {
                 if let Some(Operand::Reg { num, .. }) = insn.operands.get(1) {
                     if *num < 255 {
-                        insert_span(&mut rdefs, *num, 4);
+                        insert_span(&mut rdefs, *num, lw);
                     }
                 }
                 for o in insn.operands.iter().skip(2) {
-                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
+                }
+            } else if lw == 8 && nlead >= 2 {
+                def_op0_sm103a(insn, &mut rdefs, &mut udefs, 4);
+                match insn.operands.get(1) {
+                    Some(Operand::Reg { num, .. }) if *num < 255 => {
+                        insert_span(&mut rdefs, *num, 4);
+                    }
+                    Some(Operand::UReg { num, is_zero, .. }) if !*is_zero && *num < 255 => {
+                        insert_span(&mut udefs, *num, 4);
+                    }
+                    _ => {}
+                }
+                for o in insn.operands.iter().skip(2) {
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
                 }
             } else {
-                def_op0_sm103a(insn, &mut rdefs, &mut udefs, w);
+                def_op0_sm103a(insn, &mut rdefs, &mut udefs, lw);
                 for o in insn.operands.iter().skip(1) {
-                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
                 }
             }
         }
         "store" => {
-            let sw = if matches!(op, "RED" | "REDG") {
-                atom_width_sm103a(insn)
-            } else {
-                w
-            };
+            let sw = atom_width_sm103a(insn).max(w);
             let ndata = insn
                 .operands
                 .iter()
@@ -1694,8 +2048,8 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
             let dw = if sw == 8 && ndata == 2 { 4 } else { sw };
             for o in &insn.operands {
                 match o {
-                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, dw, aw),
-                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
+                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, dw, aw, ur_addr_wide),
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
                 }
             }
         }
@@ -1709,8 +2063,8 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                             insert_span(&mut rdefs, *num, atw);
                         }
                     }
-                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, atw, aw),
-                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
+                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, atw, aw, ur_addr_wide),
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
                 }
             }
         }
@@ -1724,14 +2078,29 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                             insert_span(&mut rdefs, *num, atw);
                         }
                     }
-                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, atw, aw),
-                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
+                    Operand::Reg { .. } => use_op_sm103a(o, &mut ruses, &mut uuses, atw, aw, ur_addr_wide),
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
                 }
             }
         }
         "cmp" | "branch" => {
+            let cw = if matches!(op, "ISETP" | "UISETP")
+                && insn
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), ".S64" | ".U64" | ".64"))
+            {
+                2
+            } else {
+                1
+            };
             for o in &insn.operands {
-                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => {
+                        use_op_sm103a(o, &mut ruses, &mut uuses, cw, aw, ur_addr_wide);
+                    }
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+                }
             }
         }
         "shfl" => {
@@ -1746,7 +2115,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                     }
                     _ => {
                         if first_reg_seen || matches!(o, Operand::Addr { .. } | Operand::Desc { .. }) {
-                            use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                            use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
                         }
                     }
                 }
@@ -1760,22 +2129,20 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                     Operand::UReg { num, is_zero: false, .. } if *num < 255 => {
                         insert_span(&mut uuses, *num, 2)
                     }
-                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 2, aw),
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
                 }
             }
         }
         "fcvt" => {
-            let (wd, ws) = match op {
-                "F2I" => (1, if insn.modifiers.iter().any(|m| m == ".F64") { 2 } else { 1 }),
-                "I2F" => (if insn.modifiers.first().is_some_and(|m| m == ".F64") { 2 } else { 1 }, 1),
-                _ => (
-                    if insn.modifiers.first().is_some_and(|m| m == ".F64") { 2 } else { 1 },
-                    if insn.modifiers.get(1).is_some_and(|m| m == ".F64") { 2 } else { 1 },
-                ),
-            };
+            let (wd, ws) = fcvt_widths_sm103a(insn);
             def_op0_sm103a(insn, &mut rdefs, &mut udefs, wd);
             for o in insn.operands.iter().skip(1) {
-                use_op_sm103a(o, &mut ruses, &mut uuses, ws, aw);
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => {
+                        use_op_sm103a(o, &mut ruses, &mut uuses, ws, aw, ur_addr_wide);
+                    }
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
+                }
             }
         }
         "urdef_first" => {
@@ -1788,56 +2155,93 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                         }
                         ureg_dst_seen = true;
                     }
-                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
                 }
             }
         }
         "syncs" => {
+            let sw = if insn.modifiers.iter().any(|m| m == ".64") { 2 } else { 1 };
             let slot = dest_slot_before_mem(insn, true);
             for (i, o) in insn.operands.iter().enumerate() {
                 match o {
                     Operand::Reg { num, .. } if Some(i) == slot => {
                         if *num < 255 {
-                            insert_span(&mut rdefs, *num, 1);
+                            insert_span(&mut rdefs, *num, sw);
                         }
                     }
                     Operand::UReg { num, is_zero, .. } if Some(i) == slot => {
                         if !*is_zero && *num < 255 {
-                            insert_span(&mut udefs, *num, 1);
+                            insert_span(&mut udefs, *num, sw);
                         }
                     }
-                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
+                    Operand::Reg { .. } | Operand::UReg { .. } => {
+                        use_op_sm103a(o, &mut ruses, &mut uuses, sw, aw, ur_addr_wide);
+                    }
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
                 }
             }
         }
         "ldsm" => {
-            let w4 = insn.modifiers.iter().any(|m| m == ".4");
-            def_op0_sm103a(insn, &mut rdefs, &mut udefs, if w4 { 4 } else { 1 });
+            let lw = crate::scheduling_pass::ldsm_stsm_width(insn) as usize;
+            def_op0_sm103a(insn, &mut rdefs, &mut udefs, lw);
             for o in insn.operands.iter().skip(1) {
-                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
             }
         }
         "stsm" => {
-            let w4 = insn.modifiers.iter().any(|m| m == ".4");
+            let sw = crate::scheduling_pass::ldsm_stsm_width(insn) as usize;
             for o in &insn.operands {
                 match o {
                     Operand::Reg { .. } => {
-                        use_op_sm103a(o, &mut ruses, &mut uuses, if w4 { 4 } else { 1 }, aw)
+                        use_op_sm103a(o, &mut ruses, &mut uuses, sw, aw, ur_addr_wide)
                     }
-                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
                 }
             }
         }
         "mma" => {
-            for (idx, o) in insn.operands.iter().enumerate() {
-                let is_dest = idx == 0;
+            let has_mod = |m: &str| insn.modifiers.iter().any(|x| x == m);
+            let is_hmma_1688 = op == "HMMA" && has_mod(".1688");
+            let is_tf32 = has_mod(".TF32");
+            let is_sp = has_mod(".SP");
+            let is_f16_acc = matches!(op, "QMMA" | "OMMA") && has_mod(".F16") && !has_mod(".F32");
+            let mut reg_ord = 0usize;
+            for o in &insn.operands {
                 match o {
-                    Operand::Reg { num, .. } if *num < 255 => {
-                        let bw = if op == "HMMA"
-                            && insn.modifiers.iter().any(|m| m == ".16816")
-                            && idx == 2
+                    Operand::Reg { num, .. } => {
+                        let ord = reg_ord;
+                        reg_ord += 1;
+                        if *num == 255 {
+                            continue;
+                        }
+                        let is_dest = ord == 0;
+                        let bw = if ord >= 4 {
+                            1
+                        } else if op == "DMMA" {
+                            match ord {
+                                1 | 2 => 2,
+                                _ => 4,
+                            }
+                        } else if matches!(op, "QMMA" | "OMMA") {
+                            let dc_w = if is_f16_acc { 2 } else { 4 };
+                            match ord {
+                                0 | 3 => dc_w,
+                                1 => 4,
+                                2 => {
+                                    if is_sp || has_mod(".168128") {
+                                        4
+                                    } else {
+                                        2
+                                    }
+                                }
+                                _ => 1,
+                            }
+                        } else if (op == "HMMA" && has_mod(".16816") && !is_sp && ord == 2)
+                            || (is_hmma_1688 && ((is_tf32 && ord == 2) || (!is_tf32 && ord == 1)))
                         {
                             2
+                        } else if is_hmma_1688 && !is_tf32 && ord == 2 {
+                            1
                         } else {
                             4
                         };
@@ -1848,13 +2252,10 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
                         }
                     }
                     Operand::UReg { num, is_zero, .. } if !*is_zero && *num < 255 => {
-                        if is_dest {
-                            insert_span(&mut udefs, *num, 4);
-                        } else {
-                            insert_span(&mut uuses, *num, 4);
-                        }
+                        // Scalar metadata / scale-factor selector UR on QMMA.SF / OMMA.SF is width 1.
+                        insert_span(&mut uuses, *num, 1);
                     }
-                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw),
+                    _ => use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide),
                 }
             }
         }
@@ -1863,7 +2264,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
             // R2UR is tagged dest_only in R0b operand_roles, yet reads its source R operand!
             // S2R/S2UR have SysReg at operand 1 which use_op_sm103a ignores.
             for o in insn.operands.iter().skip(1) {
-                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
             }
         }
         "cs2r" => {
@@ -1874,7 +2275,7 @@ fn reg_xfer_sm103a(insn: &Instruction, roles: &TableRoles) -> Sm103aRegXfer {
         _ => {
             if has_any_reg_operand(insn) {
                 for o in &insn.operands {
-                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw);
+                    use_op_sm103a(o, &mut ruses, &mut uuses, 1, aw, ur_addr_wide);
                 }
                 merge_wide_uses(insn, &mut ruses, &mut uuses);
                 return Sm103aRegXfer { rdefs, ruses, udefs, uuses, known: false };
@@ -1959,13 +2360,22 @@ fn backward_liveness_bitset(
     )
 }
 
-/// Compute complete `sm_103a` liveness over `insns` using `table`'s own `operand_roles`
-/// aux section (never bundled SM120) and `cfg_flow::Cfg` control-flow edges.
+/// Compute complete Blackwell liveness over `insns` using `table`'s own `operand_roles`
+/// aux section (falling back to bundled `operand_roles` for loaded tables like `sm121a.json.gz`
+/// that omit the section) and `cfg_flow::Cfg` control-flow edges.
 pub fn liveness_sm103a(insns: &[Instruction], table: &IsaTable) -> Sm103aLiveness {
     let n = insns.len();
     let roles: TableRoles = table
         .aux_section("operand_roles")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .or_else(|| {
+            if table.num_keys() > 0 {
+                IsaTable::bundled_aux("operand_roles")
+                    .and_then(|v| serde_json::from_value(v).ok())
+            } else {
+                None
+            }
+        })
         .unwrap_or_default();
 
     let cfg = build_cfg_with_reachable_self_loops(insns);
@@ -1983,40 +2393,7 @@ pub fn liveness_sm103a(insns: &[Instruction], table: &IsaTable) -> Sm103aLivenes
 
     for (i, ins) in insns.iter().enumerate() {
         let rx = reg_xfer_sm103a(ins, &roles);
-        let mut px = pred_xfer(ins, XferMode::Strict);
-        // Handle predicate outputs of sm_103a forms outside pred_liveness's sm_120 family list:
-        //   - `UTCATOMSWS.* UPk, URd, ...` writes uniform predicate UPk
-        //   - `R2UR Pd, URd, Rs` writes vector predicate Pd
-        //   - `UTCQMMA`/`UTCHMMA`/`UTCIMMA`/`UTCMMA` trailing UPT/UPk is a predicate use
-        match ins.opcode.as_str() {
-            "UTCATOMSWS" => {
-                if let Some(Operand::UPred { num, .. }) = ins.operands.first() {
-                    if *num < 7 {
-                        px.udefs.insert(*num);
-                    }
-                    px.known = true;
-                }
-            }
-            "R2UR" => {
-                if let Some(Operand::Pred { num, .. }) = ins.operands.first() {
-                    if *num < 7 {
-                        px.defs.insert(*num);
-                    }
-                    px.known = true;
-                }
-            }
-            "UTCQMMA" | "UTCHMMA" | "UTCIMMA" | "UTCMMA" => {
-                for o in &ins.operands {
-                    if let Operand::UPred { num, .. } = o {
-                        if *num < 7 {
-                            px.uuses.insert(*num);
-                        }
-                    }
-                }
-                px.known = true;
-            }
-            _ => {}
-        }
+        let px = pred_xfer(ins, XferMode::Strict);
         let ok = rx.known && px.known;
         if !ok {
             unknown_ops.push((i, ins.opcode_full.clone()));
@@ -2041,6 +2418,7 @@ pub fn liveness_sm103a(insns: &[Instruction], table: &IsaTable) -> Sm103aLivenes
     let uplive = uplive_in.into_iter().zip(uplive_out).collect();
 
     Sm103aLiveness {
+        target_sm: table.target_sm(),
         rdefs,
         ruses,
         udefs,
@@ -2191,13 +2569,17 @@ pub fn assemble_and_legalize(
         }
     }
 
-    // Validate arch lock on dependency table if supplied.
+    // Validate arch lock on dependency table if supplied (allowing consumer-Blackwell sm_121a
+    // to share sm_120's dep table and datacenter sm_100a to share sm_103a's dep table).
     if let Some(dt) = &cfg.dep_latency_sm103a {
-        if !dt.arch_matches(table.target_sm()) {
+        let tsm = table.target_sm();
+        let family_ok = dt.arch_matches(tsm)
+            || (tsm == 121 && dt.arch_matches(120))
+            || (tsm == 100 && dt.arch_matches(103));
+        if !family_ok {
             return Err(SfiError::ConfigError(format!(
-                "dep_latency table is for {} but ISA table targets SM{}",
+                "dep_latency table is for {} but ISA table targets SM{tsm}",
                 dt.arch,
-                table.target_sm()
             )));
         }
     }
@@ -2287,6 +2669,7 @@ pub fn assemble_and_legalize(
         }
 
         let mut code128 = scheduling_pass::with_env_free(|| {
+            crate::encoder::check_register_grid_sm120(insn, table)?;
             crate::encoder::encode_instruction(insn, table)
         })
         .map_err(|e| SfiError::EncodeFailed {
@@ -2322,7 +2705,11 @@ pub fn assemble_and_legalize(
     let report_table: &DepLatTable = if let Some(dt) = cfg.dep_latency_sm103a.as_ref() {
         dt
     } else {
-        let src = if table.target_sm() == 103 { SM103A_TABLE } else { SM120_TABLE };
+        let src = if matches!(table.target_sm(), 100 | 103) {
+            SM103A_TABLE
+        } else {
+            SM120_TABLE
+        };
         fallback_report_table = DepLatTable::from_json(src)
             .map_err(|e| SfiError::ConfigError(format!("failed to parse fallback dep table: {e}")))?;
         &fallback_report_table

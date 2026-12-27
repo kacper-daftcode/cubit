@@ -90,7 +90,7 @@ fn the_register_behind_the_memory_operand_of_a_syncs_word_is_read() {
     let x = xfer("SYNCS.EXCH.64 URZ, [UR6+0x16700], UR4 ;");
     assert!(x.known);
     assert!(x.udefs.is_empty(), "{:?}", x.udefs);
-    assert_eq!(x.uuses, v(&[6, 4]));
+    assert_eq!(x.uuses, v(&[4, 5, 6]));
     // 1 100 x: the count of an arrive
     let x = xfer("SYNCS.ARRIVE.TRANS64 RZ, [UR12+0xf200], R0 ;");
     assert!(x.rdefs.is_empty(), "{:?}", x.rdefs);

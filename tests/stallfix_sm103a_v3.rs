@@ -679,14 +679,17 @@ fn float_f2fp_and_umov_classes() {
         assert_eq!(stall, 4, "{producer}: d1 floor 3");
         assert!(has(&why, "R13-fma-d1"), "{producer}: {why:?}");
     }
-    // FMUL2 measures the same 4 / 3 / 0, but the operand-role table has no row for it (nor for FADD2 / FFMA2): the pass
-    // tracks nothing behind it and names no rule. The stall it ends with is the window's global floor, which is the
-    // measured floor; a role row for the packed-FP32 words is a table change of its own.
-    for between in [0, 1] {
+    // FMUL2 measures the same 4 / 3 / 0; reg_liveness natively models FMUL2 (fp32x2 pair), so the pass tracks its
+    // output and names R13-fma-d0 / R13-fma-d1 alongside the window's global floor R1.
+    for (between, rule) in [(0, "R13-fma-d0"), (1, "R13-fma-d1")] {
         let mut insns = vec!["[B------:R-:W-:-:S02] FMUL2 R6, R4.F32x2.HI_LO, R4.F32"];
         insns.extend(std::iter::repeat_n(FILL, between));
         insns.extend(["[B------:R-:W-:-:S01] FADD R8, R7, R6", "EXIT"]);
-        assert_eq!(raised(&run(&insns), 0), (4, vec!["R1".to_string()]), "FMUL2, {between} between");
+        assert_eq!(
+            raised(&run(&insns), 0),
+            (4, vec!["R1".to_string(), rule.to_string()]),
+            "FMUL2, {between} between"
+        );
     }
     for producer in ["F2FP.BF16.F32.PACK_AB R6, R4, R5", "F2FP.BF16.E2M1.UNPACK_B R6, R4, R5.B0"] {
         let cons = "[B------:R-:W-:-:S01] IADD3 R8, PT, PT, R6, R5, RZ";

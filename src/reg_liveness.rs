@@ -127,6 +127,104 @@ fn dest_width(insn: &Instruction) -> usize {
     1
 }
 
+/// Typed memory/atomic access width in 32-bit registers from opcode modifiers:
+/// - `.256` -> 8 (two-reg `.256` LDG/STG shapes split into two 4-reg quads)
+/// - `.128`, `.F32x4`, `.F16x8`, `.BF16x8` -> 4
+/// - `.64`, `.S64`, `.U64`, `.F64`, `.F32x2`, `.F16x4`, `.BF16x4`, `.WIDE` -> 2
+/// - else -> 1
+fn mem_typed_width(insn: &Instruction) -> usize {
+    let mut best = 1usize;
+    for m in &insn.modifiers {
+        let w = match m.as_str() {
+            ".256" => 8,
+            ".128" | ".F32x4" | ".F16x8" | ".BF16x8" => 4,
+            ".64" | ".S64" | ".U64" | ".F64" | ".F32x2" | ".F16x4" | ".BF16x4" | ".WIDE" => 2,
+            _ => 1,
+        };
+        best = best.max(w);
+    }
+    best
+}
+
+/// Exact `(dest_width, src_width)` in 32-bit registers for `F2F` / `I2F` / `F2I`,
+/// scanning `insn.modifiers` for data-type tokens in order so leading `.FTZ` / rounding
+/// modifiers (e.g. `F2F.FTZ.F32.F64`, `I2F.RM.F64.S32`, `F2I.TRUNC.S64.F32`) and 1-type
+/// implicit forms (`F2I.F64`, `F2I.S64`, `I2F.F64`, `I2F.S64`) all resolve accurately.
+fn fcvt_widths(insn: &Instruction) -> (usize, usize) {
+    let types: Vec<&str> = insn
+        .modifiers
+        .iter()
+        .map(String::as_str)
+        .filter(|m| {
+            matches!(
+                *m,
+                ".F64"
+                    | ".F32"
+                    | ".F16"
+                    | ".BF16"
+                    | ".TF32"
+                    | ".E4M3"
+                    | ".E5M2"
+                    | ".E2M1"
+                    | ".E2M3"
+                    | ".E3M2"
+                    | ".E3M4"
+                    | ".S64"
+                    | ".U64"
+                    | ".S32"
+                    | ".U32"
+                    | ".S16"
+                    | ".U16"
+                    | ".S8"
+                    | ".U8"
+            )
+        })
+        .collect();
+    match insn.opcode.as_str() {
+        // F2I: integer type is ALWAYS dest, float type is ALWAYS src (implicit S32 dst / F32 src).
+        "F2I" => {
+            let wd = if types.iter().any(|m| matches!(*m, ".S64" | ".U64")) {
+                2
+            } else {
+                1
+            };
+            let ws = if types.contains(&".F64") {
+                2
+            } else {
+                1
+            };
+            (wd, ws)
+        }
+        // I2F: float type is ALWAYS dest, integer type is ALWAYS src (implicit F32 dst / S32 src).
+        "I2F" => {
+            let wd = if types.contains(&".F64") {
+                2
+            } else {
+                1
+            };
+            let ws = if types.iter().any(|m| matches!(*m, ".S64" | ".U64")) {
+                2
+            } else {
+                1
+            };
+            (wd, ws)
+        }
+        // F2F.<dst>.<src>: ordered float types; 1-type `.F64` stays conservative `(2, 2)`.
+        _ => {
+            if types.len() >= 2 {
+                (
+                    if types[0] == ".F64" { 2 } else { 1 },
+                    if types[1] == ".F64" { 2 } else { 1 },
+                )
+            } else if types.first().is_some_and(|m| *m == ".F64") {
+                (2, 2)
+            } else {
+                (1, 1)
+            }
+        }
+    }
+}
+
 /// Address-base span from suffix (".64"/".X8" ...).
 fn suffix_width(suffix: &Option<String>) -> usize {
     // Plain (non-desc) bracket forms. ".64" is a register-PAIR span
@@ -200,7 +298,7 @@ fn put_ns(
 
 /// Record every register occurrence INSIDE one operand as a use
 /// (top-level Reg/UReg, Addr/Desc/ConstMem bases and descriptor URs).
-fn use_operand(o: &Operand, x: &mut RegXfer, width: usize) {
+fn use_operand(o: &Operand, x: &mut RegXfer, width: usize, ur_addr_wide: bool) {
     match o {
         Operand::Reg { num, .. } => {
             if *num != 255 {
@@ -225,7 +323,8 @@ fn use_operand(o: &Operand, x: &mut RegXfer, width: usize) {
             }
             if let Some(u) = ur_reg {
                 if *u < 255 {
-                    put(&mut x.uuses, &mut x.spans, *u, 1, RegDom::UR, 255, false);
+                    let uw = if ur_addr_wide && *u < 254 { 2 } else { 1 };
+                    put(&mut x.uuses, &mut x.spans, *u, uw, RegDom::UR, 255, false);
                 }
             }
         }
@@ -328,14 +427,15 @@ fn has_reg_operands(insn: &Instruction) -> bool {
     })
 }
 
-/// Count leading consecutive top-level Reg operands (dest quads of .256
+/// Count leading consecutive top-level Reg or UReg operands (dest quads of .256
 /// memory forms). .256 loads/stores print TWO 128-bit base registers
-/// (LDG.E.*.256 Rhi, Rlo, desc[..] / STG.E.*.256 desc[..], Ra, Rb): M3.5
-/// census edge-votes DEF on pos1; each leading reg spans half the width.
+/// (LDG.E.*.256 Rhi, Rlo, desc[..] / STG.E.*.256 desc[..], Ra, Rb /
+/// LDCU.256 URd0, URd1, c[..], imm): M3.5 census edge-votes DEF on pos1;
+/// each leading reg spans half the width.
 fn leading_reg_operands(insn: &Instruction) -> usize {
     insn.operands
         .iter()
-        .take_while(|o| matches!(o, Operand::Reg { .. }))
+        .take_while(|o| matches!(o, Operand::Reg { .. } | Operand::UReg { .. }))
         .count()
 }
 
@@ -349,15 +449,25 @@ pub fn role_class(base_op: &str) -> Option<&'static str> {
         .get(base_op)
         .map(|e| e.cls.as_str())
         .or(match base_op {
-            // Verified SM120/SM103a families absent from older operand_roles snapshots.
-            "FHFMA" | "UI2FP" | "UF2I" | "UI2F" | "USHF" | "ULEA" | "UVIMNMX" | "FSET"
-            | "UFMUL" | "UFFMA" | "UFADD" | "UFSEL" | "USEL" | "UPOPC" | "UFLO" | "P2R"
-            |             "UPRMT" | "VIADD" | "FMNMX3" | "USGXT" | "VIADDMNMX" => Some("alu"),
+            // Verified SM120/SM103a/SM121a families absent from older operand_roles snapshots.
+            "FHFMA" | "UI2FP" | "UF2I" | "UI2F" | "USHF" | "ULEA" | "UCLEA" | "UVIMNMX"
+            | "FSET" | "UFMUL" | "UFFMA" | "UFADD" | "UFSEL" | "USEL" | "UPOPC" | "UFLO"
+            | "P2R" | "UP2UR" | "UPRMT" | "VIADD" | "FMNMX3" | "USGXT" | "VIADDMNMX"
+            | "BMSK" | "UBMSK" | "UBREV" | "F2IP" | "I2I" | "I2IP" | "IDP" | "MOVM"
+            | "QADD4" | "QFMA4" | "QMUL4" | "HMNMX2" | "HSET2" | "VHMNMX" | "VIMNMX3" => {
+                Some("alu")
+            }
             "IADD" => Some("iadd"),
             "FRND" => Some("frnd"),
             "UIMNMX" => Some("uimnmx"),
             "LEPC" => Some("lepc"),
-            "LDL" => Some("load"),
+            "MOV64IUR" => Some("mov64iur"),
+            "CS2UR" => Some("cs2r"),
+            "FADD2" | "FMUL2" | "FFMA2" => Some("fp32x2"),
+            "QMMA" | "OMMA" | "DMMA" => Some("mma"),
+            "BMOV" => Some("bmov"),
+            "RPCMOV" => Some("rpcmov"),
+            "LDL" | "LDGMC" | "SULD" => Some("load"),
             "STL" | "STAS" => Some("store"),
             "LDTM" => Some("ldtm"),
             "STTM" => Some("sttm"),
@@ -367,8 +477,11 @@ pub fn role_class(base_op: &str) -> Option<&'static str> {
             "UTCHMMA" | "UTCQMMA" | "UTCIMMA" | "UTCMMA" | "UTCOMMA" => Some("utcmma"),
             "UTCATOMSWS" => Some("urdef_first"),
             "UFSETP" | "USETMAXREG" | "UGETNEXTWORKID" | "UTCBAR" | "UTCCP"
-            | "UTMACMDFLUSH" | "UMEMSETS" | "ARRIVES" => Some("cmp"),
+            | "UTMACMDFLUSH" | "UMEMSETS" | "ARRIVES" | "FCHK" | "R2P" | "UR2UP"
+            | "UTCSHIFT" | "UPLOP3" => Some("cmp"),
             "DSETP" => Some("f64cmp"),
+            "ACQSHMINIT" | "FENCE" | "YIELD" | "UCGABAR" | "BREAK" | "PMTRIG"
+            | "UVIRTCOUNT" => Some("none"),
             _ => None,
         })
 }
@@ -401,6 +514,63 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
     let w = dest_width(insn);
     let op = insn.opcode.as_str();
     let wide = insn.modifiers.iter().any(|m| m == ".WIDE");
+    let ur_addr_wide = crate::sync_class::is_global_64b_ur_addr_op(op);
+    let use_op = |op_arg: &Operand, x: &mut RegXfer, width: usize| {
+        use_operand(op_arg, x, width, ur_addr_wide)
+    };
+
+    // R2UR (overrides operand_roles "dest_only"):
+    // - 3-op `R2UR Pd, URd, Rs`: defs URd (slot 1), uses Rs (slot 2).
+    // - 2-op `R2UR URd, Rs`: defs URd (slot 0), uses Rs (slot 1).
+    if op == "R2UR" {
+        if matches!(insn.operands.first(), Some(Operand::Pred { .. })) {
+            if let Some(Operand::UReg { num, is_zero, .. }) = insn.operands.get(1) {
+                if !is_zero && *num < 255 {
+                    put(&mut x.udefs, &mut x.spans, *num, 1, RegDom::UR, 255, true);
+                }
+            }
+            for o in insn.operands.iter().skip(2) {
+                use_op(o, &mut x, 1);
+            }
+        } else {
+            def_operand0(insn, &mut x, 1);
+            for o in insn.operands.iter().skip(1) {
+                use_op(o, &mut x, 1);
+            }
+        }
+        return x;
+    }
+
+    // Pred-dest forms where operand 0 is Pred/UPred and operand 1 is the register destination:
+    // - `LOP3.LUT Pd, Rd, Ra, Rb, Rc, lut, Pin`
+    // - `ULOP3.LUT UPd, URd, URa, URb, URc, lut, UPin`
+    // - `MATCH.ALL Pd, Rd, Rs`
+    if matches!(op, "LOP3" | "MATCH") {
+        if let (Some(Operand::Pred { .. }), Some(Operand::Reg { num, .. })) =
+            (insn.operands.first(), insn.operands.get(1))
+        {
+            if *num != 255 {
+                put(&mut x.rdefs, &mut x.spans, *num, 1, RegDom::R, 255, true);
+            }
+            for o in insn.operands.iter().skip(2) {
+                use_op(o, &mut x, 1);
+            }
+            return x;
+        }
+    }
+    if op == "ULOP3" {
+        if let (Some(Operand::UPred { .. }), Some(Operand::UReg { num, is_zero, .. })) =
+            (insn.operands.first(), insn.operands.get(1))
+        {
+            if !is_zero && *num < 255 {
+                put(&mut x.udefs, &mut x.spans, *num, 1, RegDom::UR, 255, true);
+            }
+            for o in insn.operands.iter().skip(2) {
+                use_op(o, &mut x, 1);
+            }
+            return x;
+        }
+    }
 
     let Some(cls) = role_class(op) else {
         if has_reg_operands(insn) {
@@ -431,14 +601,14 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                     }
                     ureg_dst_seen = true;
                 }
-                _ => use_operand(o, &mut x, 1),
+                _ => use_op(o, &mut x, 1),
             }
         }
         return x;
     }
     if op == "PLOP3" {
         for o in &insn.operands {
-            use_operand(o, &mut x, 1);
+            use_op(o, &mut x, 1);
         }
         return x;
     }
@@ -463,18 +633,25 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                     }
                     dst_done = true;
                 }
-                Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, ew),
-                _ => use_operand(o, &mut x, 1),
+                Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, ew),
+                _ => use_op(o, &mut x, 1),
             }
         }
         return x;
     }
     match cls {
         // Plain ALU / moves (R and UR twins): dest-first, rest read.
+        // 64-bit MOV/UMOV/SEL/USEL/UIADD3 carry width-2 source pairs alongside dest width 2.
         "alu" => {
+            let src_pair = matches!(op, "MOV" | "UMOV" | "SEL" | "USEL" | "UIADD3")
+                && insn.modifiers.iter().any(|m| m == ".64");
+            let sw = if src_pair { 2 } else { 1 };
             def_operand0(insn, &mut x, w);
             for o in &insn.operands[1.min(insn.operands.len())..] {
-                use_operand(o, &mut x, 1);
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, sw),
+                    _ => use_op(o, &mut x, 1),
+                }
             }
             if wide {
                 // 64-bit addend c reads the (c, c+1) pair. Over all grounded
@@ -498,6 +675,71 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                 }
             }
         }
+        // MOV64IUR Rd, imm64: 64-bit immediate move into GPR pair Rd:Rd+1, no reg uses.
+        "mov64iur" => {
+            def_operand0(insn, &mut x, 2);
+        }
+        // Packed FP32x2 ALU (`FADD2`, `FMUL2`, `FFMA2`): dest is always a 64-bit pair Rd:Rd+1;
+        // each source Reg/UReg is width 2 unless carrying a scalar `.F32` broadcast selector.
+        "fp32x2" => {
+            def_operand0(insn, &mut x, 2);
+            for (idx, o) in insn.operands.iter().enumerate().skip(1) {
+                let sw = if crate::sync_class::fp32x2_operand_is_pair(insn, idx) {
+                    2
+                } else {
+                    1
+                };
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, sw),
+                    _ => use_op(o, &mut x, 1),
+                }
+            }
+        }
+        // BMOV:
+        // - `BMOV.64 <lbl/ATEXIT_PC>, URa`: reads 64-bit uniform pair URa:URa+1
+        // - `BMOV.32 B0, Rs` (`BMOV_B_R`): reads 32-bit GPR Rs
+        // - `BMOV.32 Rd, B0` / `BMOV.32 Rd, imm` (`BMOV_R_B`, `BMOV.32_R_II`): writes 32-bit GPR Rd
+        "bmov" => {
+            let bw = if insn.modifiers.iter().any(|m| m == ".64") {
+                2
+            } else {
+                1
+            };
+            if matches!(
+                insn.operands.first(),
+                Some(Operand::Reg { .. } | Operand::UReg { .. })
+            ) {
+                def_operand0(insn, &mut x, bw);
+                for o in insn.operands.iter().skip(1) {
+                    match o {
+                        Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, bw),
+                        _ => use_op(o, &mut x, 1),
+                    }
+                }
+            } else {
+                for o in &insn.operands {
+                    match o {
+                        Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, bw),
+                        _ => use_op(o, &mut x, 1),
+                    }
+                }
+            }
+        }
+        // RPCMOV:
+        // - `RPCMOV.32 Rd, Rpc.LO` (`RPCMOV_R_II`): writes GPR Rd
+        // - `RPCMOV.32 Rpc.LO, Rs` (`RPCMOV_II_R`): reads GPR Rs
+        "rpcmov" => {
+            if matches!(insn.operands.first(), Some(Operand::Reg { .. })) {
+                def_operand0(insn, &mut x, 1);
+                for o in insn.operands.iter().skip(1) {
+                    use_op(o, &mut x, 1);
+                }
+            } else {
+                for o in &insn.operands {
+                    use_op(o, &mut x, 1);
+                }
+            }
+        }
         // tcgen05 LDTM.xN:
         // - 1-dest `LDTM[.16dp256bit][.xN] Rd, tmem[UR]`: writes Rd..Rd+N-1, reads tmem[UR].
         // - 2-dest `LDTM.F32.*.STAT.xN Rd_stat, Rd_vec, tmem[UR]`: writes scalar Rd_stat (width 1)
@@ -514,12 +756,12 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                     }
                 }
                 for o in &insn.operands[2.min(insn.operands.len())..] {
-                    use_operand(o, &mut x, 1);
+                    use_op(o, &mut x, 1);
                 }
             } else {
                 def_operand0(insn, &mut x, lw);
                 for o in &insn.operands[1.min(insn.operands.len())..] {
-                    use_operand(o, &mut x, 1);
+                    use_op(o, &mut x, 1);
                 }
             }
         }
@@ -528,8 +770,8 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
             let sw = tmem_vec_width(insn);
             for o in &insn.operands {
                 match o {
-                    Operand::Reg { .. } => use_operand(o, &mut x, sw),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } => use_op(o, &mut x, sw),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -577,7 +819,7 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                         }
                         addr_ord += 1;
                     }
-                    _ => use_operand(o, &mut x, 1),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -610,7 +852,7 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                             }
                         }
                     }
-                    _ => use_operand(o, &mut x, 1),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -654,7 +896,7 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                         }
                         addr_ord += 1;
                     }
-                    _ => use_operand(o, &mut x, 1),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -672,7 +914,7 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                             put(&mut x.uuses, &mut x.spans, u, uw, RegDom::UR, 255, false);
                         }
                     }
-                    _ => use_operand(o, &mut x, 1),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -683,8 +925,8 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
             def_operand0(insn, &mut x, ew);
             for o in &insn.operands[1.min(insn.operands.len())..] {
                 match o {
-                    Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, ew),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, ew),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -694,8 +936,8 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
             def_operand0(insn, &mut x, ew);
             for o in &insn.operands[1.min(insn.operands.len())..] {
                 match o {
-                    Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, ew),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, ew),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -715,8 +957,8 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                         }
                         dst_done = true;
                     }
-                    Operand::UReg { .. } | Operand::Reg { .. } => use_operand(o, &mut x, ew),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::UReg { .. } | Operand::Reg { .. } => use_op(o, &mut x, ew),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -728,75 +970,109 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
         "f64cmp" => {
             for o in &insn.operands {
                 match o {
-                    Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, 2),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, 2),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
-        // Loads: dest width from modifier; address operands read.
-        // .256 two-reg shape: two half-width dest quads (see
-        // leading_reg_operands; census-verified, fixes the M3 hand rule).
+        // Loads: dest width from typed/size modifier; address operands read.
+        // - `LDG_P_R_*`: leading Pred at op 0, register destination at op 1.
+        // - `.256` two-reg shape: two half-width dest quads (see
+        //   leading_reg_operands; census-verified, fixes the M3 hand rule).
         "load" => {
+            let lw = mem_typed_width(insn);
             let nlead = leading_reg_operands(insn);
-            if w == 8 && nlead == 2 {
-                def_operand0(insn, &mut x, 4);
+            if matches!(insn.operands.first(), Some(Operand::Pred { .. }))
+                && matches!(insn.operands.get(1), Some(Operand::Reg { .. }))
+            {
                 if let Some(Operand::Reg { num, .. }) = insn.operands.get(1) {
                     if *num != 255 {
-                        put(&mut x.rdefs, &mut x.spans, *num, 4, RegDom::R, 255, true);
+                        put(&mut x.rdefs, &mut x.spans, *num, lw, RegDom::R, 255, true);
                     }
                 }
                 for o in &insn.operands[2.min(insn.operands.len())..] {
-                    use_operand(o, &mut x, 1);
+                    use_op(o, &mut x, 1);
+                }
+            } else if lw == 8 && nlead >= 2 {
+                def_operand0(insn, &mut x, 4);
+                match insn.operands.get(1) {
+                    Some(Operand::Reg { num, .. }) if *num != 255 => {
+                        put(&mut x.rdefs, &mut x.spans, *num, 4, RegDom::R, 255, true);
+                    }
+                    Some(Operand::UReg { num, is_zero, .. }) if !is_zero && *num < 255 => {
+                        put(&mut x.udefs, &mut x.spans, *num, 4, RegDom::UR, 255, true);
+                    }
+                    _ => {}
+                }
+                for o in &insn.operands[2.min(insn.operands.len())..] {
+                    use_op(o, &mut x, 1);
                 }
             } else {
-                def_operand0(insn, &mut x, w);
+                def_operand0(insn, &mut x, lw);
                 for o in &insn.operands[1.min(insn.operands.len())..] {
-                    use_operand(o, &mut x, 1);
+                    use_op(o, &mut x, 1);
                 }
             }
         }
         // Stores / reductions (no return): no register def; every operand
-        // read. Top-level data registers expand by the access width, split
+        // read. Top-level data registers expand by the typed access width, split
         // per printed data register for the .256 two-reg shape.
         "store" => {
+            let tw = mem_typed_width(insn);
             let ndata = insn
                 .operands
                 .iter()
                 .filter(|o| matches!(o, Operand::Reg { .. }))
                 .count();
-            let dw = if w == 8 && ndata == 2 { 4 } else { w };
+            let dw = if tw == 8 && ndata == 2 { 4 } else { tw };
             for o in &insn.operands {
                 match o {
-                    Operand::Reg { .. } => use_operand(o, &mut x, dw),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } => use_op(o, &mut x, dw),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
         // Global atomics (sig P_R_dARI_R): the register in the destination
         // slot (`dest_slot`: behind the predicate output, in front of the
-        // memory operand) is the old-value destination pair (consumers in
-        // R0b read both halves), everything else reads. BUG-490: `RZ` in the
-        // slot returns nothing and defines nothing -- the first register
-        // that is not `RZ` was taken instead, which made the DATA of
-        // `ATOMG … PT, RZ, desc[..][..], R17` a definition and no use.
+        // memory operand) is the old-value destination (4 regs for .128/.F32x4/
+        // .F16x8/.BF16x8; minimum 2 regs preserving the R0b return-pair convention
+        // pinned by tests/reg_liveness.rs & tests/bug490_zero_destination_slot.rs;
+        // SM120 32-bit narrowing happens in ra_target.rs), and data operands use
+        // exact `mem_typed_width(insn)` (1/2/4). BUG-490: `RZ` in the slot defines nothing.
         "atomg" => {
+            let tw = mem_typed_width(insn);
+            let dst_w = tw.max(2);
             let slot = dest_slot(insn, false);
             for (i, o) in insn.operands.iter().enumerate() {
                 match o {
                     Operand::Reg { num, .. } if Some(i) == slot => {
                         if *num != 255 {
-                            put(&mut x.rdefs, &mut x.spans, *num, 2, RegDom::R, 255, true);
+                            put(&mut x.rdefs, &mut x.spans, *num, dst_w, RegDom::R, 255, true);
                         }
                     }
-                    Operand::Reg { .. } => use_operand(o, &mut x, w),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } => use_op(o, &mut x, tw),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
         // Compares: no register def, all register operands read.
+        // 64-bit ISETP.{S64,U64} / UISETP.{S64,U64} read width-2 register/UR pairs.
         "cmp" => {
+            let cw = if matches!(op, "ISETP" | "UISETP")
+                && insn
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), ".S64" | ".U64" | ".64"))
+            {
+                2
+            } else {
+                1
+            };
             for o in &insn.operands {
-                use_operand(o, &mut x, 1);
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, cw),
+                    _ => use_op(o, &mut x, 1),
+                }
             }
         }
         // Shuffle (sig P_R_R_..): destination is the first REGISTER operand
@@ -815,7 +1091,7 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                     }
                     _ => {
                         if first_reg_seen || matches!(o, Operand::Addr { .. } | Operand::Desc { .. }) {
-                            use_operand(o, &mut x, 1);
+                            use_op(o, &mut x, 1);
                         }
                     }
                 }
@@ -824,81 +1100,51 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
         // Branches / dispatch: no defs; UR operands read.
         "branch" => {
             for o in &insn.operands {
-                use_operand(o, &mut x, 1);
+                use_op(o, &mut x, 1);
             }
         }
-        // MMA tuple forms (IMMA.16832-era): C-accumulator and D-dest are
-        // 4-register tuples (encoder-validated quad alignment, BUG-037);
-        // A/B source tuples are quads on the grounded sond form. v0 keeps
-        // ONE width for every position (conservative; a narrower B-pair
-        // variant must land as data with evidence first).
         // 64-bit FP ALU (DADD/DMUL/DFMA, BUG-118): the
-        // destination is a register PAIR and every register source reads a
+        // destination is a register PAIR and every Reg/UReg source reads a
         // pair (vendor anchors: ptxas 13.3 sm_103a pd64/p17_f64 nvcc
-        // cubins, "DADD R8, R4, R8" / "DFMA R4, R2, 1.5, R4", 2026-08-24).
+        // cubins, "DADD R8, R4, R8" / "DFMA R4, R2, UR4, R4", 2026-08-24).
         "f64alu" => {
             def_operand0(insn, &mut x, 2);
             for o in &insn.operands[1.min(insn.operands.len())..] {
-                if let Operand::Reg { num, .. } = *o {
-                    if num != 255 {
-                        put(&mut x.ruses, &mut x.spans, num, 2, RegDom::R, 255, false);
-                    }
+                match o {
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, 2),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
         // Float/int converts around 64-bit types (BUG-118 + SM120 .U64/.S64):
-        //   F2F.<dst>.<src>: dst type first, src second
-        //   F2I[.<dst_int>][.<src_flt>]: `.U64`/`.S64` => 64-bit int dest pair; `.F64` => 64-bit float src pair
-        //   I2F[.<dst_flt>][.<src_int>]: `.F64` first => 64-bit float dest pair; `.U64`/`.S64` => 64-bit int src pair
+        // scans data-type modifiers in order, skipping leading `.FTZ`/rounding mods.
         "fcvt" => {
-            let has_i64 = insn
-                .modifiers
-                .iter()
-                .any(|m| matches!(m.as_str(), ".U64" | ".S64"));
-            let (wd, ws) = match insn.opcode.as_str() {
-                "F2I" => (
-                    if has_i64 { 2 } else { 1 },
-                    if insn.modifiers.iter().any(|m| m == ".F64") { 2 } else { 1 },
-                ),
-                "I2F" => (
-                    if insn.modifiers.first().is_some_and(|m| m == ".F64") { 2 } else { 1 },
-                    if has_i64 { 2 } else { 1 },
-                ),
-                // F2F and any other: both sides by modifier position,
-                // conservative both-pairs when the shape is unclear.
-                _ => (
-                    if insn.modifiers.first().is_some_and(|m| m == ".F64") { 2 } else { 1 },
-                    if insn.modifiers.get(1).is_some_and(|m| m == ".F64") { 2 } else { 1 },
-                ),
-            };
+            let (wd, ws) = fcvt_widths(insn);
             def_operand0(insn, &mut x, wd);
             for o in &insn.operands[1.min(insn.operands.len())..] {
                 match o {
-                    Operand::Reg { .. } | Operand::UReg { .. } => use_operand(o, &mut x, ws),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, ws),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
         // Atomics with register return (ATOM/ATOMS, BUG-118):
         // the register in the destination slot (`dest_slot`: in front of the
-        // memory operand) is the destination (access width from
-        // the .64 modifier: ATOM.E.CAS.STRONG.GPU = 32-bit, ATOMS.*.64 =
-        // pair); every later register is a use (compare/value operands read
-        // at the same width -- conservative is correct here). BUG-490: `RZ`
-        // in the slot defines nothing; `ATOMS.MAX.S32 RZ, [..], R58` READS
-        // R58 (the first register that is not `RZ` was taken as the
-        // destination).
+        // memory operand) is the destination (access width from `mem_typed_width`);
+        // every later register is a use at the same typed width. BUG-490: `RZ`
+        // in the slot defines nothing.
         "atom" => {
+            let tw = mem_typed_width(insn);
             let slot = dest_slot(insn, false);
             for (i, o) in insn.operands.iter().enumerate() {
                 match o {
                     Operand::Reg { num, .. } if Some(i) == slot => {
                         if *num != 255 {
-                            put(&mut x.rdefs, &mut x.spans, *num, w, RegDom::R, 255, true);
+                            put(&mut x.rdefs, &mut x.spans, *num, tw, RegDom::R, 255, true);
                         }
                     }
-                    Operand::Reg { .. } => use_operand(o, &mut x, w),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } => use_op(o, &mut x, tw),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -918,36 +1164,35 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
                         }
                         ureg_dst_seen = true;
                     }
-                    _ => use_operand(o, &mut x, 1),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
-        // ldmatrix (BUG-118): destination width is a quad only
-        // SYNCS-family (BUG-118): the FIRST tracked register
-        // operand is the destination state register (SYNCS.ARRIVE.TRANS64
-        // [REDACTED-PAIR-lo|RZ], SYNCS.EXCH.64 URZ sink, ...); every later
-        // operand is a use (addr brackets, UR state inputs).
-        // BUG-490: the slot is `dest_slot` -- in front of the memory operand,
-        // `RZ` / `URZ` in it defines nothing, and a word without one
-        // (`SYNCS.PHASECHK P0, [..], R2`) defines no register: the register
-        // behind the memory operand is READ (the vendor's text: written
-        // right in front of the word with no other reader 2 502 times, read
-        // behind it before the next write 0 times, in 8 738 sites).
+        // SYNCS-family (BUG-118 + BUG-490): the destination slot (`dest_slot`) sits
+        // in front of the memory operand; `RZ` / `URZ` defines nothing.
+        // `SYNCS.EXCH.64 URd, [URa], URs`: `.64` expands `URd` and `URs` to 64-bit
+        // pairs while keeping `[URa]` smem address at width 1.
         "syncs" => {
+            let sw = if insn.modifiers.iter().any(|m| m == ".64") {
+                2
+            } else {
+                1
+            };
             let slot = dest_slot(insn, true);
             for (i, o) in insn.operands.iter().enumerate() {
                 match o {
                     Operand::Reg { num, .. } if Some(i) == slot => {
                         if *num != 255 {
-                            put(&mut x.rdefs, &mut x.spans, *num, 1, RegDom::R, 255, true);
+                            put(&mut x.rdefs, &mut x.spans, *num, sw, RegDom::R, 255, true);
                         }
                     }
                     Operand::UReg { num, is_zero, .. } if Some(i) == slot => {
                         if !is_zero && *num < 255 {
-                            put(&mut x.udefs, &mut x.spans, *num, 1, RegDom::UR, 255, true);
+                            put(&mut x.udefs, &mut x.spans, *num, sw, RegDom::UR, 255, true);
                         }
                     }
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } | Operand::UReg { .. } => use_op(o, &mut x, sw),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
@@ -957,7 +1202,7 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
             let w = crate::scheduling_pass::ldsm_stsm_width(insn) as usize;
             def_operand0(insn, &mut x, w);
             for o in &insn.operands[1.min(insn.operands.len())..] {
-                use_operand(o, &mut x, 1);
+                use_op(o, &mut x, 1);
             }
         }
         // stmatrix (mirror of ldsm): no register def; data source spans `ldsm_stsm_width(insn)`.
@@ -965,56 +1210,76 @@ pub fn reg_xfer(insn: &Instruction) -> RegXfer {
             let w = crate::scheduling_pass::ldsm_stsm_width(insn) as usize;
             for o in &insn.operands {
                 match o {
-                    Operand::Reg { .. } => use_operand(o, &mut x, w),
-                    _ => use_operand(o, &mut x, 1),
+                    Operand::Reg { .. } => use_op(o, &mut x, w),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
         "mma" => {
-            // MMA tuple quads. Alignment per operand position follows the
-            // silicon-measured BUG-037 legality table (encoder errata,
-            // for IMMA/QMMA.16832(.F32) and HMMA.16816.F32 the
-            // rule per position is D%4 A%4 B%2 C%4 (HMMA.1688.F32 has a
-            // single-register B of any alignment; unidentified families keep
-            // the encoder's previous acceptance -- mirrored loosely here as
-            // the same D/A/B/C vector, which is the measured common shape of
-            // the sond corpus IMMA.16832.S8.S8).
+            // Warp-cooperative MMA tuple spans & BUG-037 alignment:
+            //   - `HMMA.16816`: D=4(%4), A=4(%4), B=2(%2) [or 4 if .SP], C=4(%4), meta=1
+            //   - `HMMA.1688.F32.TF32`: D=4(%4), A=4(%4), B=2(%2), C=4(%4)
+            //   - `HMMA.1688` (FP16/BF16): D=4(%4), A=2(%2), B=1(%1), C=4(%4)
+            //   - `DMMA.8x8x4` (FP64): D=4(%4), A=2(%2), B=2(%2), C=4(%4)
+            //   - `QMMA`/`OMMA`: D=4(%4) [2(%2) for .F16], A=4(%4), B=2(%2) [4(%4) for .SP/.168128],
+            //     C=D, SFA/SFB/meta (`reg_ord >= 4`) = 1, scalar `UR` = 1
+            //   - `IMMA`: D=4(%4), A=4(%4), B=4(%2), C=4(%4), meta=1
             const MMA_ALIGN: [u8; 4] = [4, 4, 2, 4];
-            for (idx, o) in insn.operands.iter().enumerate() {
-                let is_dest = idx == 0;
-                let align = MMA_ALIGN.get(idx).copied().unwrap_or(4);
+            let has_mod = |m: &str| insn.modifiers.iter().any(|x| x == m);
+            let is_hmma_1688 = op == "HMMA" && has_mod(".1688");
+            let is_tf32 = has_mod(".TF32");
+            let is_sp = has_mod(".SP");
+            let is_f16_acc = matches!(op, "QMMA" | "OMMA") && has_mod(".F16") && !has_mod(".F32");
+            let mut reg_ord = 0usize;
+            for o in &insn.operands {
                 match o {
-                    Operand::Reg { num, .. } if *num != 255 => {
+                    Operand::Reg { num, .. } => {
+                        let ord = reg_ord;
+                        reg_ord += 1;
+                        if *num == 255 {
+                            continue;
+                        }
+                        let is_dest = ord == 0;
                         let set = if is_dest { &mut x.rdefs } else { &mut x.ruses };
-                        // BUG-118: HMMA.16816's B fragment is a
-                        // 64-bit PAIR (%2 align already implied this); the
-                        // lowerer emits only the pair and the b10 matrix's
-                        // mma-f16 A/B PASSes prove the pair shape on silicon.
-                        // Similarly, HMMA.1688.F32.TF32 has a 2-reg B (%2),
-                        // and HMMA.1688.F32 (FP16/BF16) has a 2-reg A (%2)
-                        // and 1-reg B (any align) — see encoder.rs BUG-037.
-                        // Other families keep the conservative quad.
-                        let is_hmma_1688 = insn.opcode == "HMMA"
-                            && insn.modifiers.iter().any(|m| m == ".1688");
-                        let is_tf32 = insn.modifiers.iter().any(|m| m == ".TF32");
-                        let (bw, eff_align) = if (insn.opcode == "HMMA"
-                            && insn.modifiers.iter().any(|m| m == ".16816")
-                            && idx == 2)
-                            || (is_hmma_1688 && ((is_tf32 && idx == 2) || (!is_tf32 && idx == 1)))
+                        let (bw, eff_align) = if ord >= 4 {
+                            // Scale-factor registers (SFA/SFB on QMMA.SF/OMMA.SF) or sparse metadata.
+                            (1, 1)
+                        } else if op == "DMMA" {
+                            match ord {
+                                1 | 2 => (2, 2),
+                                _ => (4, 4),
+                            }
+                        } else if matches!(op, "QMMA" | "OMMA") {
+                            let dc_w = if is_f16_acc { 2 } else { 4 };
+                            let dc_a = if is_f16_acc { 2 } else { 4 };
+                            match ord {
+                                0 | 3 => (dc_w, dc_a),
+                                1 => (4, 4),
+                                2 => {
+                                    if is_sp || has_mod(".168128") {
+                                        (4, 4)
+                                    } else {
+                                        (2, 2)
+                                    }
+                                }
+                                _ => (1, 1),
+                            }
+                        } else if (op == "HMMA" && has_mod(".16816") && !is_sp && ord == 2)
+                            || (is_hmma_1688 && ((is_tf32 && ord == 2) || (!is_tf32 && ord == 1)))
                         {
                             (2, 2)
-                        } else if is_hmma_1688 && !is_tf32 && idx == 2 {
+                        } else if is_hmma_1688 && !is_tf32 && ord == 2 {
                             (1, 1)
                         } else {
-                            (4, align)
+                            (4, MMA_ALIGN.get(ord).copied().unwrap_or(4))
                         };
                         put_aligned(set, &mut x.spans, *num, bw, RegDom::R, 255, is_dest, eff_align);
                     }
-                    Operand::UReg { num, is_zero, .. } if !is_zero => {
-                        let set = if is_dest { &mut x.udefs } else { &mut x.uuses };
-                        put_aligned(set, &mut x.spans, *num, 4, RegDom::UR, 255, is_dest, align);
+                    Operand::UReg { num, is_zero, .. } if !is_zero && *num < 255 => {
+                        // Scalar metadata/scale-factor selector UR on QMMA.SF / OMMA.SF is width 1.
+                        put(&mut x.uuses, &mut x.spans, *num, 1, RegDom::UR, 255, false);
                     }
-                    _ => use_operand(o, &mut x, 1),
+                    _ => use_op(o, &mut x, 1),
                 }
             }
         }
