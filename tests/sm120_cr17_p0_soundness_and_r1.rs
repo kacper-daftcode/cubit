@@ -143,10 +143,10 @@ fn cr17_p0_isetp_u64_s14_strips_operand_and_rsd_reuse() {
     let direct_src = "\
 .entry direct_isetp_u64
     .regcount 32
-    ISETP.GE.U64.AND P0, PT, R5.reuse, R15.reuse, PT ;
+    ISETP.GE.U64.AND P0, PT, R4.reuse, R14.reuse, PT ;
     @P0 BRA L_done ;
-    MOV R5, 0x1 ;
-    IADD3 R6, PT, PT, R5, R15, RZ ;
+    MOV R4, 0x1 ;
+    IADD3 R6, PT, PT, R4, R14, RZ ;
 L_done:
     EXIT ;
 .endentry
@@ -176,10 +176,10 @@ L_done:
     let rsd_src = "\
 .entry isetp_u64_rsd_reuse
     .regcount 32
-    ISETP.GE.U64.AND P0, PT, R5, R15, PT !rsd[122:1,123:1] ;
+    ISETP.GE.U64.AND P0, PT, R4, R14, PT !rsd[122:1,123:1] ;
     @P0 BRA L_done ;
-    MOV R5, 0x1 ;
-    IADD3 R6, PT, PT, R5, R15, RZ ;
+    MOV R4, 0x1 ;
+    IADD3 R6, PT, PT, R4, R14, RZ ;
 L_done:
     EXIT ;
 .endentry

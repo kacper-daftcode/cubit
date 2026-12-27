@@ -1814,29 +1814,38 @@ fn check_imad_wide_odd_pair(insn: &Instruction, table: &IsaTable) -> Result<()> 
 /// disassembles and loads, and the kernel ends at its first launch with
 /// CUDA_ERROR_ILLEGAL_INSTRUCTION (715) or a trap ("Misaligned Register", Xid 13).
 ///
-/// Measured 2026-11-10 on RTX PRO 6000 Blackwell (`tools/ra/gen_align_probes.py`,
-/// `tools/ra/align_probes_sm120_20261110.json`: one kernel per shape and base register, one
-/// process per kernel): 23 of 23 off-grid kernels fault, 15 of 15 on-grid controls store the
-/// expected words --
+/// Measured on live RTX PRO 6000 Blackwell (`sm_120`):
+/// * 2026-11-10 (`tools/ra/align_probes_sm120_20261110.json`): 23/23 off-grid kernels trap 715,
+///   15/15 on-grid controls pass.
+/// * 2026-12-27 Probe-B (310 isolated kernels across 15 families + edge probes): establishes the
+///   universal SM120 register-grid law --
+///   - Every 64-bit register operand (`R` or `UR`, excluding `RZ=255` and `URZ`) traps 715 unless
+///     `reg % 2 == 0`: `LDG`/`STG`/`LD`/`ST`/`LDL`/`STL`/`LDS`/`STS`/`LDC`/`LDCU` `.64`,
+///     `LDSM`/`STSM` with exact matrix width 2 (`ldsm_stsm_width == 2`), `ATOMG`/`ATOM`/`ATOMS`/
+///     `REDG`/`LDGMC` 64-bit forms, `desc[URn]`, `[Rn.64]`, ARURI `[Rn.U32+URm]` (`URm`),
+///     ARURI64 `[Rn.64+URm]` (BOTH `Rn` and `URm`), suffix-less `.E` global/generic `[Rn]` (`Rn`)
+///     and `[Rn+URm]` (`URm`), bare `CS2R` / `CS2UR`, `MOV64IUR`, `LEPC`, `SYNCS.EXCH.64`
+///     (`URd`/`URsrc`), `BMOV.64`, `IADD.64`, `UIADD3.64`, `UIMAD.WIDE` (`URd`/`URc`),
+///     `IMNMX`/`UIMNMX` `.64`/`.S64`/`.U64`, `DADD`/`DMUL`/`DFMA`/`DSETP`, `FRND.F64`,
+///     `MOV`/`UMOV`/`SEL`/`USEL` `.64`, `ISETP`/`UISETP` `.S64`/`.U64`, and the 64-bit operand
+///     side(s) of `F2F`/`F2I`/`I2F`.
+///   - Every 128-bit quad operand (`R` or `UR`, excluding `RZ=255` and `URZ`) traps 715 unless
+///     `reg % 4 == 0`: `.128` memory loads/stores, BOTH quad operands of `LDG.E.256`/`STG.E.256`
+///     (`%4`, NOT `%8`), `LDCU.128`, `LDSM`/`STSM` with `ldsm_stsm_width >= 4` (including
+///     `LDSM.8.MT1616.2` = 4 regs), and 128-bit atomics/reductions/`LDGMC`.
+///   - `LDCU.256` (`A111`, `0xdac`) traps 715 / Xid 13 on `sm_120` even with aligned registers and
+///     is refused directly here as well as in `check_ldcu256_sm120_erratum`.
+///   - Every 32-bit operand on wide/mixed instructions (`CS2R.32`, `CS2UR.32`, `UIMAD.WIDE` `URa`/
+///     `URb`, `F2F`/`F2I`/`I2F` 32-bit side, `FRND` non-`F64`, `[Rn.U32+URm]` `Rn.U32`, suffix-less
+///     `.E` `[Rn+URm]` 32-bit offset `Rn`, smem/lmem 32-bit address registers/offsets,
+///     `STSM`/`LDSM` width 1) and `RZ`/`URZ` are confirmed allowed (`rc=0`).
+///   - Bonus silicon finding: `ATOMG.E.ADD.S64`, `ATOM.E.ADD.S64`, and `REDG.E.ADD.S64` trap 715
+///     even on aligned registers (64-bit integer atomic add uses sign-agnostic `.ADD.64`; `.S64`
+///     is legal on `.MAX.S64`/`.MIN.S64`).
+///   - Wide `IMAD.WIDE` pairs remain refused by `check_imad_wide_odd_pair` (BUG-008).
 ///
-/// * the destination of `LDG.E.64` / `LDS.64` / `LDC.64` and the data of `STS.64`: a pair;
-/// * the destination of `LDG.E.128` / `LDS.128` and the data of `STS.128`: a quad (bases 4k+1,
-///   4k+2 and 4k+3 fault alike);
-/// * the 64-bit address pair of a global load / store (`desc[URn][Rb.64]`);
-/// * `CS2R Rd, SRZ` (it writes the pair `Rd:Rd+1`; `CS2R.32` writes one register);
-/// * `LDSM.….2` (a pair) and `LDSM.….4` (a quad);
-/// * `LDCU.64 URd` (a uniform pair);
-/// * the pairs of a wide `IMAD` -- refused by `check_imad_wide_odd_pair` (BUG-008).
-///
-/// and on the same day a probe generator's `IADD.64` with a pair on an odd register trapped the
-/// card twice. The vendor's assembler never emits any of it: 0 operands off their grid among
-/// 407 551 such operands of 1 940 116 census instructions, 0 among 43 896 of the hand-written
-/// production kernels. Not covered, because not measured on sm_120: `MOV.64`, the data of a wide
-/// `STG`, the tensor forms outside `check_mma_reg_alignment` (`.SF`, `.SP`).
-///
-/// `RZ` is exempt (the zero register is not the base of a pair). The guard refuses and never
-/// rewrites. `CUBIT_ALLOW_OFF_GRID=1` assembles the word anyway -- for a generator of probes
-/// that measures this very fault -- and so does `CUBIT_DISABLE_ERRATA=1`.
+/// The guard refuses and never rewrites. `CUBIT_ALLOW_OFF_GRID=1` assembles the word anyway --
+/// for a generator of probes that measures this very fault -- and so does `CUBIT_DISABLE_ERRATA=1`.
 /// sm_120 only: sm_103a has its own, stricter law (`check_wide_mem_reg_align_sm103`).
 ///
 /// **Where it runs: in `cubit asm`, on the instructions of a KERNEL** (the three assembly paths
@@ -1853,71 +1862,356 @@ pub fn check_register_grid_sm120(insn: &Instruction, table: &IsaTable) -> Result
         return Ok(());
     }
     let op = insn.opcode.as_str();
-    if !matches!(op, "LDG" | "STG" | "LDS" | "STS" | "LDC" | "LDCU" | "LDSM" | "CS2R" | "IADD") {
-        return Ok(());
-    }
     let mods = crate::table::extract_mod_group(&insn.raw_text);
     let has = |m: &str| mods.split(',').any(|x| x == m);
     let refuse = |what: &str, reg: String, grid: u8| -> anyhow::Error {
         anyhow::anyhow!(
             "{:?}: {what} {reg} is off its register grid -- a {} starts on {} -- and the word faults at \
-             the first launch on sm_120 silicon (BUG-488: CUDA_ERROR_ILLEGAL_INSTRUCTION 715 in 23 of 23 \
-             off-grid probe kernels, measured 2026-11-10 on RTX PRO 6000 Blackwell; the vendor's assembler \
+             the first launch on sm_120 silicon (BUG-488: CUDA_ERROR_ILLEGAL_INSTRUCTION 715 on RTX PRO \
+             6000 Blackwell, 23/23 2026-11-10 + 174/174 Probe-B off-grid kernels; the vendor's assembler \
              emits none). CUBIT_ALLOW_OFF_GRID=1 assembles the word anyway (probe generators).",
             insn.raw_text.trim(),
             if grid == 4 { "128-bit quad" } else { "64-bit pair" },
             if grid == 4 { "a multiple of four" } else { "an even register" },
         )
     };
-    // the 64-bit address pair of a global load / store
-    if matches!(op, "LDG" | "STG") {
-        for o in &insn.operands {
-            if let Operand::Desc { base_reg: Some(b), base_reg_suffix: Some(sfx), .. } = o {
-                if sfx.contains("64") && *b != 255 && b % 2 == 1 {
-                    return Err(refuse("the address pair on", format!("R{b}"), 2));
-                }
-            }
-        }
-    }
-    if op == "LDCU" {
-        if has("64") {
-            if let Some(u) = insn.operands.iter().find_map(|o| match o {
-                Operand::UReg { num, is_zero: false, .. } => Some(*num),
-                _ => None,
-            }) {
-                if u % 2 == 1 {
-                    return Err(refuse("the uniform destination pair on", format!("UR{u}"), 2));
-                }
-            }
-        }
-        return Ok(());
-    }
-    // the destination (a load, CS2R, IADD.64) or the data (a store) register: the first plain
-    // register operand -- an address register sits inside its bracket operand
-    let grid: u8 = match op {
-        "LDG" | "LDS" | "STS" if has("128") => 4,
-        "LDG" | "LDS" | "STS" | "LDC" | "IADD" if has("64") => 2,
-        "LDSM" if has("4") => 4,
-        "LDSM" if has("2") => 2,
-        "CS2R" if !has("32") => 2,
-        _ => return Ok(()),
-    };
-    let what = match op {
-        "STS" => "the data register",
-        "IADD" => "a pair of IADD.64 on",
-        _ => "the destination register",
-    };
-    for o in &insn.operands {
-        if let Operand::Reg { num, .. } = o {
+    let check_reg = |what: &str, opnd: &Operand, grid: u8| -> Result<()> {
+        if let Operand::Reg { num, .. } = opnd {
             if *num != 255 && num % grid != 0 {
                 return Err(refuse(what, format!("R{num}"), grid));
             }
-            // one register operand for a load, a store, CS2R; every one of an IADD.64 (its
-            // sources are pairs like the addend of a wide IMAD, which faults on an odd base)
-            if op != "IADD" {
-                break;
+        }
+        Ok(())
+    };
+    let check_ureg = |what: &str, opnd: &Operand, grid: u8| -> Result<()> {
+        if let Operand::UReg { num, is_zero: false, .. } = opnd {
+            if *num != 255 && num % grid != 0 {
+                return Err(refuse(what, format!("UR{num}"), grid));
             }
         }
+        Ok(())
+    };
+    let check_any_reg = |what: &str, opnd: &Operand, grid: u8| -> Result<()> {
+        check_reg(what, opnd, grid)?;
+        check_ureg(what, opnd, grid)
+    };
+
+    // 1. Descriptor & global/generic 64-bit address alignment (LDG/STG/LD/ST/ATOMG/REDG/ATOM/LDGMC).
+    //    32-bit smem/lmem addressing (LDS/STS/LDL/STL/ATOMS/SYNCS/LDSM/STSM) allows odd offsets.
+    //    Note: URZ parses/decodes to 255 in Desc::ur_idx and Addr::ur_reg (real UR63 is 63, odd).
+    if matches!(op, "LDG" | "STG" | "LD" | "ST" | "ATOMG" | "REDG" | "ATOM" | "LDGMC") {
+        for o in &insn.operands {
+            match o {
+                Operand::Desc { ur_idx, base_reg, base_reg_suffix, .. } => {
+                    if *ur_idx != 255 && ur_idx % 2 == 1 {
+                        return Err(refuse("the descriptor uniform pair on", format!("UR{ur_idx}"), 2));
+                    }
+                    if base_reg_suffix.as_deref().is_some_and(|s| s.contains("64")) {
+                        if let Some(b) = base_reg {
+                            if *b != 255 && b % 2 == 1 {
+                                return Err(refuse("the address pair on", format!("R{b}"), 2));
+                            }
+                        }
+                    }
+                }
+                Operand::Addr { base_reg, base_reg_suffix, ur_reg, .. } => {
+                    if let Some(sfx) = base_reg_suffix.as_deref() {
+                        if sfx.contains("64") {
+                            // ARI [Rn.64] or ARURI64 [Rn.64+URm]: BOTH Rn and URm are 64-bit pairs.
+                            if let Some(b) = base_reg {
+                                if *b != 255 && b % 2 == 1 {
+                                    return Err(refuse("the address pair on", format!("R{b}"), 2));
+                                }
+                            }
+                            if let Some(u) = ur_reg {
+                                if *u != 255 && u % 2 == 1 {
+                                    return Err(refuse("the uniform address offset pair on", format!("UR{u}"), 2));
+                                }
+                            }
+                        } else if sfx.contains("U32") {
+                            // ARURI [Rn.U32+URm]: URm is a 64-bit base pair; Rn.U32 is 32-bit (allowed odd).
+                            if let Some(u) = ur_reg {
+                                if *u != 255 && u % 2 == 1 {
+                                    return Err(refuse("the uniform address base pair on", format!("UR{u}"), 2));
+                                }
+                            }
+                        }
+                    } else if has("E") {
+                        // Suffix-less `.E` addressing on global/generic ops:
+                        //   - `[Rn+URm]` (ur_reg = Some(u)): URm is the 64-bit base pair;
+                        //     suffix-less Rn is a 32-bit offset (kept unconstrained).
+                        //   - `[Rn]` (ur_reg = None): Rn is a 64-bit global address pair.
+                        if let Some(u) = ur_reg {
+                            if *u != 255 && u % 2 == 1 {
+                                return Err(refuse("the uniform address base pair on", format!("UR{u}"), 2));
+                            }
+                        } else if let Some(b) = base_reg {
+                            if *b != 255 && b % 2 == 1 {
+                                return Err(refuse("the address pair on", format!("R{b}"), 2));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Bonus SM120 silicon Trap-715 check: .ADD.S64 on ATOMG/ATOM/REDG traps even on aligned regs.
+    if matches!(op, "ATOMG" | "ATOM" | "REDG") && has("ADD") && has("S64") {
+        anyhow::bail!(
+            "{:?}: {op}.*.ADD.S64 traps CUDA_ERROR_ILLEGAL_INSTRUCTION (715) on sm_120 silicon even \
+             with aligned registers (BUG-488 / Probe-B, RTX PRO 6000 Blackwell): use .ADD.64 for \
+             64-bit integer atomic add; .S64 is only valid on .MAX.S64/.MIN.S64. \
+             CUBIT_ALLOW_OFF_GRID=1 assembles the word anyway (probe generators).",
+            insn.raw_text.trim()
+        );
+    }
+
+    // 3. Data / destination / source register grid alignment (%2 for pairs, %4 for quads).
+    match op {
+        "LDG" | "STG" => {
+            let grid = if has("256") || has("128") {
+                4
+            } else if has("64") {
+                2
+            } else {
+                0
+            };
+            if grid > 0 {
+                let what = if op == "STG" { "the data register" } else { "the destination register" };
+                for o in &insn.operands {
+                    check_reg(what, o, grid)?;
+                }
+            }
+        }
+        "LD" | "ST" | "LDL" | "STL" | "LDS" | "STS" => {
+            let grid = if has("128") {
+                4
+            } else if has("64") {
+                2
+            } else {
+                0
+            };
+            if grid > 0 {
+                let what = if matches!(op, "ST" | "STL" | "STS") {
+                    "the data register"
+                } else {
+                    "the destination register"
+                };
+                for o in &insn.operands {
+                    check_reg(what, o, grid)?;
+                }
+            }
+        }
+        "LDC" => {
+            if has("64") {
+                for o in &insn.operands {
+                    check_reg("the destination register", o, 2)?;
+                }
+            }
+        }
+        "LDCU" => {
+            if has("256") {
+                anyhow::bail!(
+                    "{:?}: LDCU.256 (0xdac) is SILICON-ILLEGAL on sm_120 (A111 / BUG-488: GB202GL \
+                     traps CUDA_ERROR_ILLEGAL_INSTRUCTION (715) / Xid 13 even with aligned \
+                     registers; decode and printing remain intact for reverse engineering). Use \
+                     LDCU.128 (0x77ac) on sm_120 instead. CUBIT_ALLOW_OFF_GRID=1 lifts this grid \
+                     check (CUBIT_DISABLE_ERRATA=1 also lifts the word-level encoder guard).",
+                    insn.raw_text.trim()
+                );
+            } else if has("128") {
+                for o in &insn.operands {
+                    check_ureg("the uniform destination quad on", o, 4)?;
+                }
+            } else if has("64") {
+                for o in &insn.operands {
+                    check_ureg("the uniform destination pair on", o, 2)?;
+                }
+            }
+        }
+        "LDSM" | "STSM" => {
+            let w = crate::scheduling_pass::ldsm_stsm_width(insn);
+            let grid = if w >= 4 {
+                4
+            } else if w == 2 {
+                2
+            } else {
+                0
+            };
+            if grid > 0 {
+                let what = if op == "STSM" { "the data register" } else { "the destination register" };
+                for o in &insn.operands {
+                    check_reg(what, o, grid)?;
+                }
+            }
+        }
+        "ATOMG" | "ATOM" | "ATOMS" | "REDG" | "LDGMC" => {
+            let grid = if has("128") || has("F32x4") || has("F16x8") || has("BF16x8") {
+                4
+            } else if has("64")
+                || has("S64")
+                || has("U64")
+                || has("F64")
+                || has("F32x2")
+                || has("F16x4")
+                || has("BF16x4")
+            {
+                2
+            } else {
+                0
+            };
+            if grid > 0 {
+                let what = if op == "REDG" {
+                    "the data register"
+                } else if op == "LDGMC" {
+                    "the destination register"
+                } else {
+                    "the atomic register"
+                };
+                for o in &insn.operands {
+                    check_reg(what, o, grid)?;
+                }
+            }
+        }
+        "CS2R" => {
+            if !has("32") {
+                for o in &insn.operands {
+                    check_reg("the destination register", o, 2)?;
+                }
+            }
+        }
+        "CS2UR" => {
+            if !has("32") {
+                for o in &insn.operands {
+                    check_ureg("the uniform destination pair on", o, 2)?;
+                }
+            }
+        }
+        "MOV64IUR" | "LEPC" => {
+            for o in &insn.operands {
+                check_reg("the destination register", o, 2)?;
+            }
+        }
+        "SYNCS" => {
+            if has("EXCH") && has("64") {
+                // Address [URa] is Operand::Addr (32-bit smem offset, allowed odd);
+                // only URd and URsrc are Operand::UReg (64-bit pairs).
+                for o in &insn.operands {
+                    check_ureg("a uniform pair of SYNCS.EXCH.64 on", o, 2)?;
+                }
+            }
+        }
+        "BMOV" => {
+            if has("64") {
+                for o in &insn.operands {
+                    check_ureg("a uniform pair of BMOV.64 on", o, 2)?;
+                }
+            }
+        }
+        "IADD" => {
+            if has("64") {
+                for o in &insn.operands {
+                    check_any_reg("a pair of IADD.64 on", o, 2)?;
+                }
+            }
+        }
+        "UIADD3" => {
+            if has("64") {
+                for o in &insn.operands {
+                    check_ureg("a uniform pair of UIADD3.64 on", o, 2)?;
+                }
+            }
+        }
+        "UIMAD" => {
+            if has("WIDE") {
+                if let Some(dst) = insn.operands.first() {
+                    check_ureg("the uniform destination pair of UIMAD.WIDE on", dst, 2)?;
+                }
+                // Non-predicate sources: [URa, URb/imm, URc]. URa and URb are 32-bit
+                // multiplicands (allowed odd); URc (the 3rd source) is a 64-bit addend pair.
+                let srcs: Vec<&Operand> = insn.operands[1..]
+                    .iter()
+                    .filter(|o| !matches!(o, Operand::Pred { .. } | Operand::UPred { .. }))
+                    .collect();
+                if srcs.len() >= 3 {
+                    check_ureg("the uniform addend pair of UIMAD.WIDE on", srcs[srcs.len() - 1], 2)?;
+                }
+            }
+        }
+        "IMNMX" | "UIMNMX" => {
+            if has("64") || has("S64") || has("U64") {
+                for o in &insn.operands {
+                    check_any_reg("a 64-bit pair on", o, 2)?;
+                }
+            }
+        }
+        "DADD" | "DMUL" | "DFMA" | "DSETP" => {
+            for o in &insn.operands {
+                check_any_reg("an FP64 pair on", o, 2)?;
+            }
+        }
+        "FRND" => {
+            if has("F64") {
+                for o in &insn.operands {
+                    check_any_reg("an FP64 pair on", o, 2)?;
+                }
+            }
+        }
+        "MOV" | "UMOV" | "SEL" | "USEL" => {
+            if has("64") {
+                for o in &insn.operands {
+                    check_any_reg("a 64-bit pair on", o, 2)?;
+                }
+            }
+        }
+        "ISETP" | "UISETP" => {
+            if has("S64") || has("U64") {
+                for o in &insn.operands {
+                    check_any_reg("a 64-bit comparison pair on", o, 2)?;
+                }
+            }
+        }
+        "F2F" | "F2I" | "I2F" => {
+            let (dst_64, src_64) = match op {
+                "F2F" => {
+                    let ftypes: Vec<&str> = insn
+                        .modifiers
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|m| {
+                            matches!(
+                                *m,
+                                ".F64" | ".F32" | ".F16" | ".BF16" | ".TF32"
+                                    | ".E4M3" | ".E5M2" | ".E2M1" | ".E2M3" | ".E3M2" | ".E3M4"
+                            )
+                        })
+                        .collect();
+                    match ftypes.as_slice() {
+                        [dst_t, src_t, ..] => (*dst_t == ".F64", *src_t == ".F64"),
+                        [t] => (*t == ".F64", *t == ".F64"),
+                        [] => (false, false),
+                    }
+                }
+                // F2I: integer type is always dst (default S32), float type is always src (default F32).
+                "F2I" => (has("S64") || has("U64"), has("F64")),
+                // I2F: float type is always dst (default F32), integer type is always src (default S32).
+                "I2F" => (has("F64"), has("S64") || has("U64")),
+                _ => unreachable!(),
+            };
+            if dst_64 {
+                if let Some(dst) = insn.operands.first() {
+                    check_any_reg("the 64-bit destination pair on", dst, 2)?;
+                }
+            }
+            if src_64 {
+                if let Some(src) = insn.operands.get(1) {
+                    check_any_reg("the 64-bit source pair on", src, 2)?;
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
