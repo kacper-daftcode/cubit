@@ -363,7 +363,7 @@ fn to_sass_impl(insn: &DecodedInst, all_reuse: bool) -> String {
         return format!("{guard_prefix}{opcode} {target}");
     }
 
-    let is_s2r = matches!(insn.opcode.as_str(), "S2R" | "S2UR" | "CS2R");
+    let is_s2r = matches!(insn.base_opcode(), "S2R" | "S2UR" | "CS2R" | "CS2UR");
 
     // Instruction-level descriptor-family marker: true when ANY token carries
     // a tcgen05 descriptor field (used to route the field-less UTC idesc tok5).
@@ -837,7 +837,7 @@ fn to_sass_impl(insn: &DecodedInst, all_reuse: bool) -> String {
     // UNPACK_B mieszka tam pod F2FP_R_R). Kolaps 'Rd, RZ, Rb, RZ' -> [op0, op2]
     // verbatim (niosa .reuse/.H*); encode nietkniety (mint routuje do
     // era-wierszy *_R_R; mint==korpus EXACT 386/386 x2 na [0:96)).
-    if insn.opcode == "F2FP"
+    if insn.base_opcode() == "F2FP"
         && insn.key.ends_with("_R_R_R_R")
         && insn.mod_group.split(',').any(|m| m.trim() == "UNPACK_B")
         && operands.len() == 4
@@ -854,7 +854,7 @@ fn to_sass_impl(insn: &DecodedInst, all_reuse: bool) -> String {
     // (f2fp_sign_arm bit72 -> suppress wszedzie); tu doklejamy glyph.
     // Encode-side '.H1' mint = HOLE standing (128/128 None na det458b --
     // ledger D1-L1, era-encoder hsel brak pola; nie zakres armu).
-    if insn.opcode == "F2FP"
+    if insn.base_opcode() == "F2FP"
         && (insn.key.contains("MERGE_C") || insn.mod_group.contains("MERGE_C"))
         && ((insn.raw_code >> 72) & 1) == 1
     {

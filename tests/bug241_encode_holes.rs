@@ -239,7 +239,7 @@ fn t241_2_decode_anchors_vendor_true() {
     }
     // UI2F crafted (arb law; zero corpus exposure)
     let ut = &t120.entries["UI2F_UR_UR"].mod_groups["RP,U32"];
-    let w = (ut.and_base & !(0xff << 16) & !(0xff << 32)) | (8 << 16) | (4 << 32);
+    let w = (ut.and_base & !(0xff << 16) & !(0xff << 32)) | (7 << 12) | (8 << 16) | (4 << 32);
     assert_eq!(dec(&t120, w), "UI2F.U32.RP UR8, UR4");
 }
 

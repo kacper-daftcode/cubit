@@ -186,6 +186,7 @@ fn a5_6_sm120_fhfma_fp16_and_bf16_roundtrip_bit_exact() {
 
 #[test]
 fn a5_7_sm120_ldg_el_ui2fp_uf2i_roundtrip_bit_exact() {
+    // Served natively from canonical blackwell-isa@isa14 JSON (zero runtime supplemental_entries).
     let table = cubit::table::IsaTable::load_default().unwrap();
     let index = table.decode_index();
     let cases: &[(u128, &str)] = &[
@@ -359,5 +360,210 @@ fn a5_9_relocate_positional_metadata_refuses_pc_sensitive_offset_shift() {
             err.contains(&format!("PC-sensitive instruction {expected_name}")),
             "expected {expected_name} refusal, got: {err}"
         );
+    }
+}
+
+#[test]
+fn a5_9_canonical_isa14_no_supplemental_and_sm121a_repair() {
+    use cubit::decoder::DecodedInst;
+    use cubit::table::IsaTable;
+    use std::path::Path;
+
+    let sm120 = IsaTable::load(Path::new("tables/sm120.json.gz")).unwrap();
+    let sm121a = IsaTable::load(Path::new("tables/sm121a.json.gz")).unwrap();
+    let sm103a = IsaTable::load(Path::new("tables/sm103a.json.gz")).unwrap();
+    let sm100a = IsaTable::load(Path::new("tables/sm100a.json.gz")).unwrap();
+
+    let roundtrip = |table: &IsaTable, sass: &str| -> (u128, DecodedInst, String) {
+        let line = format!("[B------:R-:W-:Y:S05] {sass} ;");
+        let parsed = cubit::parse_cuasm_line(&line, 0)
+            .unwrap_or_else(|e| panic!("parse '{sass}' failed: {e}"));
+        let word = cubit::encoder::encode_instruction(&parsed, table)
+            .unwrap_or_else(|e| panic!("encode '{sass}' failed: {e}"));
+        let dec = table
+            .decode_index_ref()
+            .decode(word, 0, table)
+            .unwrap_or_else(|e| panic!("decode '{sass}' ({word:032x}) failed: {e}"));
+        let rendered = cubit::printer::to_sass_lossless(&dec);
+        let ctrl = cubit::scheduling::format_control_code(
+            &cubit::scheduling::decode_sched_upper32((word >> 96) as u32),
+        );
+        let line2 = format!("[{ctrl}] {rendered} ;");
+        let parsed2 = cubit::parse_cuasm_line(&line2, 0)
+            .unwrap_or_else(|e| panic!("re-parse '{line2}' failed: {e}"));
+        let word2 = cubit::encoder::encode_instruction(&parsed2, table)
+            .unwrap_or_else(|e| panic!("re-encode '{line2}' failed: {e}"));
+        assert_eq!(word2, word, "bit-exact re-encode mismatch: '{sass}' -> '{rendered}'");
+        (word, dec, rendered)
+    };
+
+    // 1. SM120 LDG_R_dARI native canonical coverage (EL/LU/EU + UR6 desc uncorrupted + @P1 unbaked)
+    let sm120_ldg = &sm120
+        .entries
+        .get("LDG_R_dARI")
+        .expect("LDG_R_dARI in canonical sm120.entries")
+        .mod_groups;
+    for mg in [
+        "E,EL",
+        "64,E,EL",
+        "128,E,EL",
+        "E,LU",
+        "64,E,LU",
+        "E,EU",
+        "64,E,EU",
+        "128,E,EU",
+        "E,GPU,LTC64B,STRONG,U16",
+        "128,E,LTC64B,STRONG,SYS",
+    ] {
+        assert!(
+            sm120_ldg.contains_key(mg),
+            "sm120 LDG_R_dARI missing native canonical mod_group '{mg}'"
+        );
+    }
+
+    for sass in [
+        "LDG.E.EL R8, desc[UR6][R12.64]",
+        "LDG.E.EL.64 R8, desc[UR6][R12.64]",
+        "LDG.E.EL.128 R8, desc[UR6][R12.64]",
+        "LDG.E.LU R8, desc[UR6][R12.64]",
+        "LDG.E.LU.64 R8, desc[UR6][R12.64]",
+        "LDG.E.EU R8, desc[UR6][R12.64]",
+        "LDG.E.EU.64 R8, desc[UR6][R12.64]",
+        "LDG.E.EU.128 R8, desc[UR6][R12.64]",
+    ] {
+        let (word, _, rendered) = roundtrip(&sm120, sass);
+        assert_eq!((word >> 32) & 0xFF, 6, "{sass}: desc UR must remain UR6");
+        assert!(rendered.contains("desc[UR6][R12.64]"), "{sass} -> {rendered}");
+    }
+
+    let (w_gpu, _, s_gpu) = roundtrip(&sm120, "LDG.E.U16.LTC64B.STRONG.GPU R9, desc[UR6][R12.64]");
+    assert_eq!(
+        (w_gpu >> 32) & 0xFF,
+        6,
+        "sm120 LDG_R_dARI::E,GPU,LTC64B,STRONG,U16 must encode UR6 (not corrupt to UR14)"
+    );
+    assert!(s_gpu.contains("desc[UR6][R12.64]") && !s_gpu.contains("UR14"), "got: {s_gpu}");
+
+    let (w_sys, _, s_sys) = roundtrip(&sm120, "@P1 LDG.E.128.LTC64B.STRONG.SYS R8, desc[UR6][R12.64]");
+    assert_eq!(
+        (w_sys >> 12) & 0xF,
+        1,
+        "sm120 LDG_R_dARI::128,E,LTC64B,STRONG,SYS must encode @P1 (guard unbaked)"
+    );
+    assert!(s_sys.starts_with("@P1 ") && s_sys.contains("desc[UR6][R12.64]"), "got: {s_sys}");
+
+    // 2. SM103a and SM100a: LDG_R_dARI::E,SM,STRONG,U16 (UR6 not UR22) + IMAD_R_R_R_II::U32 (@P1)
+    for (arch, tbl) in [("sm103a", &sm103a), ("sm100a", &sm100a)] {
+        assert!(
+            tbl.entries
+                .get("LDG_R_dARI")
+                .is_some_and(|e| e.mod_groups.contains_key("E,SM,STRONG,U16")),
+            "{arch} LDG_R_dARI missing E,SM,STRONG,U16"
+        );
+        let (w_sm, _, s_sm) = roundtrip(tbl, "LDG.E.U16.STRONG.SM R9, desc[UR6][R12.64]");
+        assert_eq!(
+            (w_sm >> 32) & 0xFF,
+            6,
+            "{arch} LDG_R_dARI::E,SM,STRONG,U16 must encode UR6 (not corrupt to UR22)"
+        );
+        assert!(
+            s_sm.contains("desc[UR6][R12.64]") && !s_sm.contains("UR22"),
+            "{arch} got: {s_sm}"
+        );
+
+        assert!(
+            tbl.entries
+                .get("IMAD_R_R_R_II")
+                .is_some_and(|e| e.mod_groups.contains_key("U32")),
+            "{arch} IMAD_R_R_R_II missing U32"
+        );
+        let (w_imad, _, s_imad) = roundtrip(tbl, "@P1 IMAD.U32 R4, R8, R12, 0x10");
+        assert_eq!((w_imad >> 12) & 0xF, 1, "{arch} IMAD.U32 must encode @P1 guard cleanly");
+        assert_eq!(s_imad, "@P1 IMAD.U32 R4, R8, R12, 0x10", "{arch} IMAD.U32 mismatch");
+    }
+
+    // 3. SM120 and SM121a: UI2FP_UR_UR (all 4 rows) + UF2I_UR_UR + UF2I.FTZ.U32.TRUNC.NTZ_UR_UR
+    for (arch, tbl) in [("sm120", &sm120), ("sm121a", &sm121a)] {
+        let ui2fp = &tbl
+            .entries
+            .get("UI2FP_UR_UR")
+            .unwrap_or_else(|| panic!("{arch} missing canonical UI2FP_UR_UR"))
+            .mod_groups;
+        for mg in ["F32,S32", "F32,U32", "F32,RZ,U32", "F32,RZ,S32"] {
+            assert!(ui2fp.contains_key(mg), "{arch} UI2FP_UR_UR missing '{mg}'");
+        }
+        for sass in [
+            "UI2FP.F32.S32 UR7, UR10",
+            "UI2FP.F32.U32 UR7, UR10",
+            "UI2FP.F32.U32.RZ UR7, UR10",
+            "UI2FP.F32.S32.RZ UR7, UR10",
+        ] {
+            let (_, _, rendered) = roundtrip(tbl, sass);
+            assert_eq!(rendered, sass, "{arch} UI2FP roundtrip mismatch");
+        }
+
+        let uf2i = &tbl
+            .entries
+            .get("UF2I_UR_UR")
+            .unwrap_or_else(|| panic!("{arch} missing canonical UF2I_UR_UR"))
+            .mod_groups;
+        assert!(uf2i.contains_key("NTZ,TRUNC,U32"), "{arch} UF2I_UR_UR missing NTZ,TRUNC,U32");
+        assert!(uf2i.contains_key("FLOOR,S16"), "{arch} UF2I_UR_UR missing FLOOR,S16");
+        assert!(
+            tbl.entries
+                .get("UF2I.FTZ.U32.TRUNC.NTZ_UR_UR")
+                .is_some_and(|e| e.mod_groups.contains_key("")),
+            "{arch} missing UF2I.FTZ.U32.TRUNC.NTZ_UR_UR"
+        );
+
+        for sass in [
+            "UF2I.U32.TRUNC.NTZ UR4, UR6",
+            "UF2I.S16.FLOOR UR4, UR6",
+            "@UP1 UF2I.FTZ.U32.TRUNC.NTZ UR20, -|UR22|",
+        ] {
+            let (word, _, rendered) = roundtrip(tbl, sass);
+            assert_eq!(rendered, sass, "{arch} UF2I roundtrip mismatch");
+            if sass.starts_with("@UP1") {
+                assert_eq!((word >> 12) & 0xF, 1, "{arch} @UP1 guard bit");
+                assert_eq!((word >> 16) & 0xFF, 20, "{arch} UR20 dst");
+                assert_eq!((word >> 32) & 0xFF, 22, "{arch} UR22 src");
+                assert_eq!((word >> 62) & 0x3, 3, "{arch} abs+neg bits");
+            }
+        }
+    }
+
+    // 4. DecodedInst::base_opcode() parity with parser::parse_sass().opcode on dotted keys
+    //    (and underscore-preserving UCGABAR_ARV)
+    let sm120_cases: &[(&str, &str, Option<&str>)] = &[
+        ("MEMBAR.ALL.GPU", "MEMBAR", None),
+        ("HMMA.16816.F32 R4, R8, R12, R4", "HMMA", Some("HMMA.16816.F32")),
+        ("WARPSYNC.COLLECTIVE R4, 0x20", "WARPSYNC", None),
+        ("UF2I.FTZ.U32.TRUNC.NTZ UR20, UR22", "UF2I", Some("UF2I.FTZ.U32.TRUNC.NTZ")),
+        ("UCGABAR_ARV", "UCGABAR_ARV", Some("UCGABAR_ARV")),
+    ];
+    for &(sass, expected_base, expected_raw_opcode) in sm120_cases {
+        let parsed = cubit::parser::parse_sass(sass, 0).unwrap();
+        let (_, dec, _) = roundtrip(&sm120, sass);
+        assert_eq!(parsed.opcode, expected_base, "parser opcode for '{sass}'");
+        assert_eq!(
+            dec.base_opcode(),
+            parsed.opcode.as_str(),
+            "DecodedInst::base_opcode() must match parse_sass().opcode for '{sass}'"
+        );
+        if let Some(raw_op) = expected_raw_opcode {
+            assert_eq!(dec.opcode, raw_op, "DecodedInst.opcode key prefix for '{sass}'");
+        }
+    }
+    // Also verify dotted MEMBAR.ALL.GPU and WARPSYNC.COLLECTIVE keys on sm121a where
+    // DecodedInst.opcode itself carries key-baked modifiers while base_opcode() strips them.
+    for &(sass, expected_raw_opcode, expected_base) in &[
+        ("MEMBAR.ALL.GPU", "MEMBAR.ALL.GPU", "MEMBAR"),
+        ("WARPSYNC.COLLECTIVE R4, 0x20", "WARPSYNC.COLLECTIVE", "WARPSYNC"),
+    ] {
+        let parsed = cubit::parser::parse_sass(sass, 0).unwrap();
+        let (_, dec, _) = roundtrip(&sm121a, sass);
+        assert_eq!(dec.opcode, expected_raw_opcode, "sm121a raw opcode for '{sass}'");
+        assert_eq!(dec.base_opcode(), parsed.opcode.as_str(), "sm121a base_opcode parity for '{sass}'");
+        assert_eq!(dec.base_opcode(), expected_base);
     }
 }

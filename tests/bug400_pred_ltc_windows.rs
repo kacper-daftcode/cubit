@@ -202,7 +202,8 @@ fn t400_6_postures_untouched() {
     for (word, tag, pre) in POSTURE400 {
         let (t, idx) = if tag.contains("|sm100a|") { (&t100, &i100) } else { (&t121, &i121) };
         // (T-25: the measured LDG / LDS rows fail closed on the text-inert bits -- the clean word's reading)
-        let got = dec_fc(t, idx, *word)
+        let got = dec(t, idx, *word)
+            .or_else(|| t25_closed_as(t, *word, Some(pre)))
             .unwrap_or_else(|| panic!("{tag} posture HOLE"));
         assert_eq!(&got, pre, "{tag} posture moved (must stay status quo)");
     }

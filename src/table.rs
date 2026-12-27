@@ -664,11 +664,6 @@ pub struct InsKeyEntry {
 pub struct IsaTable {
     /// Map from InsKey to modifier groups.
     pub entries: HashMap<String, InsKeyEntry>,
-    /// Verified supplemental codec entries (e.g. SM120/SM103a `FHFMA_R_R_R_R`
-    /// FP16/BF16 rows absent from older vendored JSON snapshots). Kept separate
-    /// from `entries` so canonical JSON census counts (`num_keys` / `num_groups`)
-    /// stay byte-exact while the decoder and encoder support them first-class.
-    pub supplemental_entries: HashMap<String, InsKeyEntry>,
     /// ELF e_flags for the target architecture (from _meta.architecture).
     pub ef_flags: u32,
     /// Aux sections carried inside the canonical table (O2 layout: one table
@@ -683,7 +678,6 @@ pub struct IsaTable {
 impl Default for IsaTable {
     fn default() -> Self {
         Self { entries: HashMap::new(),
-               supplemental_entries: HashMap::new(),
                ef_flags: crate::elf_builder::EF_CUDA_SM120,
                aux: HashMap::new(),
                decode_index_cache: DecodeIndexCache::default() }
@@ -958,267 +952,12 @@ impl IsaTable {
             .iter()
             .filter_map(|k| raw.get(*k).map(|v| (k.to_string(), v.clone())))
             .collect();
-        let supplemental_entries = Self::build_supplemental_entries(&entries, ef_flags);
         Ok(IsaTable {
             entries,
-            supplemental_entries,
             ef_flags,
             aux,
             decode_index_cache: DecodeIndexCache::default(),
         })
-    }
-
-    /// Populate verified supplemental codec rows absent from older vendored JSON snapshots
-    /// without altering `self.entries` (so `num_keys()` / `num_groups()` / `SOURCE.json` pins
-    /// stay byte-exact).
-    ///
-    /// Note: `FHFMA_R_R_R_R` (opcode `0x223`, all 16 FP16 + BF16 variants) is served natively
-    /// from all four canonical JSON tables (`sm120`, `sm121a`, `sm103a`, `sm100a`) since `isa12`,
-    /// so its runtime supplemental branch is retired. Retains verified SM120-family supplemental
-    /// rows for `LDG_R_dARI` (cache-policy x width x LTC x scope), `UI2FP_UR_UR`, and `UF2I_UR_UR`.
-    fn build_supplemental_entries(
-        entries: &HashMap<String, InsKeyEntry>,
-        ef_flags: u32,
-    ) -> HashMap<String, InsKeyEntry> {
-        let mut out = HashMap::new();
-        if !is_sm120_encoding_family(ef_flags) {
-            return out;
-        }
-        // Only add when the table actually carries FFMA_R_R_R_R (avoids polluting tiny unit-test tables).
-        if !entries.contains_key("FFMA_R_R_R_R") {
-            return out;
-        }
-
-        // Collect `and_base` values already owned by non-`encode_only` entries in the base table
-        // for the supplemented families so synthesized rows never shadow measured dotted keys
-        // (e.g. `sm121a` `LDG.E.EF.S8_R_dARI` and `LDG.E.EF.U16_R_dARI`).
-        let mut owned_bases: std::collections::HashSet<u128> = std::collections::HashSet::new();
-        for (k, ike) in entries {
-            if ike.encode_only
-                || !(k.starts_with("LDG")
-                    || k.starts_with("UI2FP")
-                    || k.starts_with("UF2I"))
-            {
-                continue;
-            }
-            for mg in ike.mod_groups.values() {
-                if !mg.encode_only {
-                    owned_bases.insert(mg.and_base);
-                }
-            }
-        }
-
-        // 1. LDG_R_dARI: missing cache-policy (.EF, .EL, .LU) x width (U8..128) x LTC x scope
-        //    variants verified bit-for-bit against `nvdisasm 13.0 -b SM120`.
-        //    Bits [85:84] = cache policy (0=.EF, 1=default, 2=.EL, 3=.LU);
-        //    Bits [75:73] = width (0=U8..6=128); Bits [69:68] = LTC; Bits [80:76] = scope/strength.
-        if let Some(ldg_ref) = entries.get("LDG_R_dARI") {
-            if let Some(ldg_e) = ldg_ref.mod_groups.get("E") {
-                const BASE_LDG_DESC: u128 = 0x0000_0000_0c0e_1100_0000_0000_0000_0981;
-                const POLICIES: [(&str, u128); 3] = [
-                    ("EF", 0u128 << 84),
-                    ("EL", 2u128 << 84),
-                    ("LU", 3u128 << 84),
-                ];
-                const WIDTHS: [(&str, u128); 7] = [
-                    ("U8",  0u128 << 73),
-                    ("S8",  1u128 << 73),
-                    ("U16", 2u128 << 73),
-                    ("S16", 3u128 << 73),
-                    ("",    4u128 << 73),
-                    ("64",  5u128 << 73),
-                    ("128", 6u128 << 73),
-                ];
-                const LTCS: [(&str, u128); 4] = [
-                    ("",        0x00u128 << 64),
-                    ("LTC64B",  0x10u128 << 64),
-                    ("LTC128B", 0x20u128 << 64),
-                    ("LTC256B", 0x30u128 << 64),
-                ];
-                const SCOPES: [(&[&str], u128); 5] = [
-                    (&[],                0x0000u128 << 64),
-                    (&["CONSTANT"],      0x8000u128 << 64),
-                    (&["SM", "STRONG"],  0xa000u128 << 64),
-                    (&["GPU", "STRONG"], 0xe000u128 << 64),
-                    (&["STRONG", "SYS"], 0x1_4000u128 << 64),
-                ];
-                let mut ldg_mgs: HashMap<String, ModGroupEntry> = HashMap::new();
-                for &(cp_name, cp_bits) in &POLICIES {
-                    for &(w_name, w_bits) in &WIDTHS {
-                        for &(ltc_name, ltc_bits) in &LTCS {
-                            for &(sc_names, sc_bits) in &SCOPES {
-                                let mut parts: Vec<&str> = Vec::with_capacity(6);
-                                parts.push("E");
-                                parts.push(cp_name);
-                                if !w_name.is_empty() {
-                                    parts.push(w_name);
-                                }
-                                if !ltc_name.is_empty() {
-                                    parts.push(ltc_name);
-                                }
-                                parts.extend_from_slice(sc_names);
-                                parts.sort_unstable();
-                                let mg_key = parts.join(",");
-                                let and_base = BASE_LDG_DESC | cp_bits | w_bits | ltc_bits | sc_bits;
-                                if ldg_ref.mod_groups.contains_key(&mg_key)
-                                    || owned_bases.contains(&and_base)
-                                {
-                                    continue;
-                                }
-                                ldg_mgs.insert(
-                                    mg_key,
-                                    ModGroupEntry {
-                                        and_base,
-                                        claim_forbid: Vec::new(),
-                                        variable_mask: ldg_e.variable_mask,
-                                        fields: ldg_e.fields.clone(),
-                                        encode_only: false,
-                                        addr_width: ldg_e.addr_width.clone(),
-                                        row_probe: true,
-                                        silicon_status: None,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                if !ldg_mgs.is_empty() {
-                    out.insert(
-                        "LDG_R_dARI".to_string(),
-                        InsKeyEntry {
-                            mod_groups: ldg_mgs.into(),
-                            ctrl_class: ldg_ref.ctrl_class.clone(),
-                            epoch_upper32: ldg_ref.epoch_upper32,
-                            encode_only: false,
-                            silicon_status: None,
-                        },
-                    );
-                }
-            }
-        }
-
-        // 3. UI2FP_UR_UR (opcode 0x25e): missing F32.U32, F32.U32.RZ, F32.S32.RZ
-        //    (complementing existing F32.S32; verified against `nvdisasm 13.0 -b SM120`).
-        if let Some(ui2fp_ref) = entries.get("UI2FP_UR_UR") {
-            if let Some(ui2fp_base) = ui2fp_ref.mod_groups.get("F32,S32") {
-                const UI2FP_ROWS: [(&str, u128); 3] = [
-                    ("F32,U32",    0x0000_0000_0820_1000_0000_0000_0000_025e),
-                    ("F32,RZ,U32", 0x0000_0000_0820_d000_0000_0000_0000_025e),
-                    ("F32,RZ,S32", 0x0000_0000_0820_d400_0000_0000_0000_025e),
-                ];
-                let mut ui2fp_mgs: HashMap<String, ModGroupEntry> = HashMap::new();
-                for &(mg_key, and_base) in &UI2FP_ROWS {
-                    if ui2fp_ref.mod_groups.contains_key(mg_key)
-                        || owned_bases.contains(&and_base)
-                    {
-                        continue;
-                    }
-                    ui2fp_mgs.insert(
-                        mg_key.to_string(),
-                        ModGroupEntry {
-                            and_base,
-                            claim_forbid: Vec::new(),
-                            variable_mask: ui2fp_base.variable_mask,
-                            fields: ui2fp_base.fields.clone(),
-                            encode_only: false,
-                            addr_width: ui2fp_base.addr_width.clone(),
-                            row_probe: true,
-                            silicon_status: None,
-                        },
-                    );
-                }
-                if !ui2fp_mgs.is_empty() {
-                    out.insert(
-                        "UI2FP_UR_UR".to_string(),
-                        InsKeyEntry {
-                            mod_groups: ui2fp_mgs.into(),
-                            ctrl_class: ui2fp_ref.ctrl_class.clone(),
-                            epoch_upper32: ui2fp_ref.epoch_upper32,
-                            encode_only: false,
-                            silicon_status: None,
-                        },
-                    );
-                }
-            }
-        }
-
-        // 4. UF2I_UR_UR (opcode 0x25c): uniform float->int conversions across FTZ, dst type
-        //    (U8/S8/U16/S16/U32/S32-default), rounding (RN/FLOOR/CEIL/TRUNC), and NTZ.
-        //    Skips `FTZ,NTZ,TRUNC,U32` already covered by `UF2I.FTZ.U32.TRUNC.NTZ_UR_UR`.
-        if let Some(uf2i_ref) = entries.get("UF2I.FTZ.U32.TRUNC.NTZ_UR_UR") {
-            if let Some(uf2i_base) = uf2i_ref.mod_groups.get("") {
-                const BASE_UF2I: u128 = 0x0000_0000_0820_0000_0000_0000_0000_025c;
-                const FTZ_OPT: [(&str, u128); 2] = [("", 0), ("FTZ", 1u128 << 80)];
-                const DST_TYPES: [(&str, u128); 6] = [
-                    ("U8",  0x00u128 << 72),
-                    ("S8",  0x01u128 << 72),
-                    ("U16", 0x08u128 << 72),
-                    ("S16", 0x09u128 << 72),
-                    ("U32", 0x10u128 << 72),
-                    ("",    0x11u128 << 72),
-                ];
-                const ROUNDS: [(&str, u128); 4] = [
-                    ("",      0u128 << 78),
-                    ("FLOOR", 1u128 << 78),
-                    ("CEIL",  2u128 << 78),
-                    ("TRUNC", 3u128 << 78),
-                ];
-                const NTZ_OPT: [(&str, u128); 2] = [("", 0), ("NTZ", 1u128 << 77)];
-                let existing_uf2i = entries.get("UF2I_UR_UR");
-                let mut uf2i_mgs: HashMap<String, ModGroupEntry> = HashMap::new();
-                for &(ftz_name, ftz_bits) in &FTZ_OPT {
-                    for &(dt_name, dt_bits) in &DST_TYPES {
-                        for &(rnd_name, rnd_bits) in &ROUNDS {
-                            for &(ntz_name, ntz_bits) in &NTZ_OPT {
-                                // Skip the exact row already provided by `UF2I.FTZ.U32.TRUNC.NTZ_UR_UR`
-                                if ftz_name == "FTZ" && dt_name == "U32" && rnd_name == "TRUNC" && ntz_name == "NTZ" {
-                                    continue;
-                                }
-                                let mut parts: Vec<&str> = Vec::with_capacity(4);
-                                if !ftz_name.is_empty() { parts.push(ftz_name); }
-                                if !dt_name.is_empty() { parts.push(dt_name); }
-                                if !rnd_name.is_empty() { parts.push(rnd_name); }
-                                if !ntz_name.is_empty() { parts.push(ntz_name); }
-                                parts.sort_unstable();
-                                let mg_key = parts.join(",");
-                                let and_base = BASE_UF2I | ftz_bits | dt_bits | rnd_bits | ntz_bits;
-                                if existing_uf2i.is_some_and(|e| e.mod_groups.contains_key(&mg_key))
-                                    || owned_bases.contains(&and_base)
-                                {
-                                    continue;
-                                }
-                                uf2i_mgs.insert(
-                                    mg_key,
-                                    ModGroupEntry {
-                                        and_base,
-                                        claim_forbid: Vec::new(),
-                                        variable_mask: uf2i_base.variable_mask,
-                                        fields: uf2i_base.fields.clone(),
-                                        encode_only: false,
-                                        addr_width: uf2i_base.addr_width.clone(),
-                                        row_probe: true,
-                                        silicon_status: None,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                if !uf2i_mgs.is_empty() {
-                    out.insert(
-                        "UF2I_UR_UR".to_string(),
-                        InsKeyEntry {
-                            mod_groups: uf2i_mgs.into(),
-                            ctrl_class: uf2i_ref.ctrl_class.clone(),
-                            epoch_upper32: uf2i_ref.epoch_upper32,
-                            encode_only: false,
-                            silicon_status: None,
-                        },
-                    );
-                }
-            }
-        }
-        out
     }
 
     /// Resolve _meta.ctrl_classes + _meta.ctrl_epochs into a map from
@@ -1314,7 +1053,7 @@ impl IsaTable {
             entries.insert(key, InsKeyEntry { mod_groups: mod_groups.into(), ctrl_class: None, epoch_upper32: None, encode_only: jik.encode_only, silicon_status: jik.silicon_status });
         }
 
-        Ok(IsaTable { entries, supplemental_entries: HashMap::new(), ef_flags: crate::elf_builder::EF_CUDA_SM120, aux: HashMap::new(),
+        Ok(IsaTable { entries, ef_flags: crate::elf_builder::EF_CUDA_SM120, aux: HashMap::new(),
                       decode_index_cache: DecodeIndexCache::default() })
     }
 
@@ -1323,18 +1062,11 @@ impl IsaTable {
         self.entries
             .get(key)
             .and_then(|e| e.mod_groups.get(mod_group))
-            .or_else(|| {
-                self.supplemental_entries
-                    .get(key)
-                    .and_then(|e| e.mod_groups.get(mod_group))
-            })
     }
 
     /// Get the InsKey entry (all modifier groups).
     pub fn get_key(&self, key: &str) -> Option<&InsKeyEntry> {
-        self.entries
-            .get(key)
-            .or_else(|| self.supplemental_entries.get(key))
+        self.entries.get(key)
     }
 
     /// Resolve effective `"silicon_status"` for `(key, mod_group)` (mod-group status takes

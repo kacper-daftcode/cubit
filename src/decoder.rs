@@ -92,7 +92,10 @@ pub struct DecodedInst {
     pub key: String,
     /// Modifier group (e.g., "X", "64,E", "").
     pub mod_group: String,
-    /// Base opcode (e.g., "IADD3").
+    /// Mnemonic prefix extracted from `key` (may include key-baked modifiers such as
+    /// `"HMMA.16816.F32"` required by `crate::printer::format_opcode`).
+    /// Callers wanting the parser-parity undotted base opcode should use
+    /// [`DecodedInst::base_opcode`].
     pub opcode: String,
     /// Decoded fields with values.
     pub fields: Vec<DecodedField>,
@@ -105,6 +108,15 @@ pub struct DecodedInst {
     /// Table ef_flags this instruction was decoded against (BUG-181: per-arch
     /// printer laws, e.g. ATOMS ARI glyph split sm120 vs sm103a-family).
     pub ef_flags: u32,
+}
+
+impl DecodedInst {
+    /// Dot-stripped base opcode matching `Instruction::opcode` / `parser::parse_sass`
+    /// (e.g. `"HMMA.16816.F32"` -> `"HMMA"`, while preserving underscore mnemonics
+    /// such as `"UCGABAR_ARV"`).
+    pub fn base_opcode(&self) -> &str {
+        self.opcode.split('.').next().unwrap_or(&self.opcode)
+    }
 }
 
 /// Result of [`DecodeIndex::decode_to_instruction_fast`].
@@ -350,21 +362,6 @@ impl DecodeIndex {
                 // BUG-092: mod-group-level encode_only retention rows are
                 // likewise decode-invisible.
                 if mg.encode_only {
-                    continue;
-                }
-                ordered.push((key, ike, mods, mg));
-            }
-        }
-        for (key, ike) in &table.supplemental_entries {
-            if ike.encode_only {
-                continue;
-            }
-            for (mods, mg) in &ike.mod_groups {
-                if mg.encode_only {
-                    continue;
-                }
-                // Canonical JSON table rows always take priority over supplemental rows.
-                if table.entries.get(key).is_some_and(|e| e.mod_groups.contains_key(mods)) {
                     continue;
                 }
                 ordered.push((key, ike, mods, mg));

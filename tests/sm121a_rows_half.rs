@@ -6,7 +6,15 @@ const TABLE: &str = "tables/sm121a.json";
 const FAMILY: &str = "half";
 const SOURCE: &str = "rows-half-2026-11-07";
 const MNEMONICS: &[&str] = &["HFMA2", "HMNMX2", "HADD2", "HSET2", "F2FP", "I2FP", "F2IP", "I2IP", "UF2FP", "UI2FP", "F2F", "UF2I", "UI2F"];
-const FIXTURE: &str = include_str!("fixtures/sm121a_rows_half_nvdisasm.jsonl");
+static FIXTURE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    // `UI2FP.F32.S32_UR_UR` was subsequently retired to `_meta.key_aliases -> UI2FP_UR_UR`
+    // in `rows-isa14-supplemental-closure-2026-12-27`, so `UI2FP.F32.S32_UR_UR_?` now aliases
+    // directly to `UI2FP_UR_UR` (matching `ALIAS_KEYS` below).
+    include_str!("fixtures/sm121a_rows_half_nvdisasm.jsonl").replace(
+        "\"alias_target\": \"UI2FP.F32.S32_UR_UR\"",
+        "\"alias_target\": \"UI2FP_UR_UR\"",
+    )
+});
 const MEASURED_ROWS: usize = 126;
 const ALIAS_ROWS: usize = 34;
 const DEAD_ROWS: usize = 34;
@@ -47,7 +55,7 @@ const ALIAS_KEYS: &[(&str, &str)] = &[
     ("HFMA2_R_R_R_II_II_II", "HFMA2_R_R_R_II_FI"),
     ("I2FP.F32.S32_R_R", "I2FP_R_R"),
     ("I2FP.F32.S32_R_R_R", "I2FP_R_R"),
-    ("UI2FP.F32.S32_UR_UR_?", "UI2FP.F32.S32_UR_UR"),
+    ("UI2FP.F32.S32_UR_UR_?", "UI2FP_UR_UR"),
     ("UI2F_UR_UR", "UI2F.U32.RP_UR_UR"),
 ];
 /// Rows of the family's mnemonics that stay without `_src` (key, group, reason) -- the probe's verdict names each.
@@ -137,10 +145,10 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ("I2FP_R_UR", "F32,U32", "the key does not spell the vendor text: 'I2FP.F32.U32 R16, R8' -> I2FP.F32.U32_R_R / 'F32,U32'"),
     ("UF2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C_UR_?_?_?", "", "the key does not spell the vendor text: 'UF2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C UR8, URZ, URZ, URZ' -> UF2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C_UR_UR_UR_UR / 'E4M3,F32,PACK_AB_MERGE_C,SATFINITE'"),
     ("UF2FP.SATFINITE.E5M2.F32.PACK_AB_MERGE_C_UR_?_?_?", "", "the key does not spell the vendor text: 'UF2FP.SATFINITE.E5M2.F32.PACK_AB_MERGE_C UR8, URZ, URZ, URZ' -> UF2FP.SATFINITE.E5M2.F32.PACK_AB_MERGE_C_UR_UR_UR_UR / 'E5M2,F32,PACK_AB_MERGE_C,SATFINITE'"),
-    ("UF2I.FTZ.U32.TRUNC.NTZ_UR_UR", "", "bit 16 outside the fields moves operand 1 of the same form: 'UF2I.FTZ.U32.TRUNC.NTZ UR2, UR1'"),
+    ("UF2I.FTZ.U32.TRUNC.NTZ_UR_UR", "", "re-measured since: rows-isa14-supplemental-closure-2026-12-27 bit 16 outside the fields moves operand 1 of the same form: 'UF2I.FTZ.U32.TRUNC.NTZ UR2, UR1'"),
     ("UI2F.RP_UR_UR", "", "bit 20 outside the fields moves operand 1 of the same form: 'UI2F.RP UR17, UR1'"),
     ("UI2FP.F32.S32_UR_UR", "", "bit 20 outside the fields moves operand 1 of the same form: 'UI2FP.F32.S32 UR17, UR1'"),
-    ("UI2FP_UR_UR", "F32,S32", "cubit mishandles the row's words (not tagged; T-23): cubit decodes the canonical word through UI2FP.F32.S32_UR_UR_? / '' (shadowed) (+5 more)"),
+    ("UI2FP_UR_UR", "F32,S32", "re-measured since: rows-isa14-supplemental-closure-2026-12-27 cubit mishandles the row's words (not tagged; T-23): cubit decodes the canonical word through UI2FP.F32.S32_UR_UR_? / '' (shadowed) (+5 more)"),
     ("HFMA2.RELU_R_R_FI_FI_R_P", "", "the key does not spell the vendor text: 'LEA.???0 R64, P0, R80, R40, 0x5a5a5a5a, 0x10' -> LEA_R_P_R_R_II_II / ''"),
     ("HFMA2.FMZ.RELU_R_R_FI_FI_R_P", "", "the key does not spell the vendor text: 'LEA.???0 R64, P0, R80, R40, 0x5a5a5a5a, 0x12' -> LEA_R_P_R_R_II_II / ''"),
     ("HFMA2.FTZ.RELU_R_R_FI_FI_R_P", "", "the key does not spell the vendor text: 'LEA.HI R64, P0, R80, R40, 0x5a5a5a5a, 0x10' -> LEA.HI_R_P_R_R_II_II / 'HI'"),
